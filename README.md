@@ -334,13 +334,14 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_COOKIE_SECURE` | `false` | Set to `true` when serving over HTTPS |
 | `TGDRIVE_SESSION_IDLE_MINUTES` | `30` | Idle time before a session's drives lock |
 | `TGDRIVE_THUMB_CACHE_MB` | `512` | Size limit of the local thumbnail cache; `0` for no limit. Thumbnails are also kept in the channel, so evicted ones come back |
-| `TGDRIVE_CHUNK_CACHE_MB` | `128` | Recently read chunks kept in memory, still encrypted, so many small range reads of one chunk fetch it from Telegram once; `0` turns it off. Less than 128 can make **Make thumbnails** fetch some chunks twice |
+| `TGDRIVE_CHUNK_CACHE_MB` | `128` | Chunks read whole kept in memory, still encrypted, so many small range reads of one chunk fetch it from Telegram once; `0` turns it off. Less than 128 can make **Make thumbnails** fetch some chunks twice |
 | `TGDRIVE_BACKUP_DEBOUNCE_SECONDS` | `30` | Delay between a change and its backup |
 | `TGDRIVE_CHUNK_SIZE` | `16777216` | Chunk size in bytes (16 MB) |
 | `TGDRIVE_PACK_SMALL_FILES` | `true` | Small files share Telegram messages, so many of them upload far faster under Telegram's limit of about 20 messages a minute. `false` sends one message per file |
 | `TGDRIVE_PACK_MAX_FILE_MB` | `4` | Files up to this size are packed (at most the chunk size) |
 | `TGDRIVE_PACK_WAIT_SECONDS` | `5` | How long a pack that isn't full waits for more files before it is sent |
 | `TGDRIVE_THUMB_PACK_WAIT_SECONDS` | `60` | The same for thumbnails, which go to the channel in packs of their own |
+| `TGDRIVE_REFORMAT_ON_READ` | `true` | Files uploaded before chunks were sealed in segments are rewritten in the new format, chunk by chunk, as they are read. Costs one upload per chunk read; `false` leaves them until you choose **Storage format** in a drive's menu |
 | `TGDRIVE_TRANSPORT` | `telegram` | `local` stores chunks on disk instead, for trying tgdrive without Telegram |
 | `TGDRIVE_LOCAL_DIR` | `./data/blobs` | Where chunks go with `TGDRIVE_TRANSPORT=local` |
 | `TGDRIVE_DB` | `./data/tgdrive.db` | Database path (fixed to `/data` in Docker) |
@@ -355,7 +356,11 @@ A summary follows. For diagrams and a walkthrough of every module, see
 **Storage.** Every file is split into chunks, each encrypted with a key
 unique to that file, and sent to the channel as a document message. The
 local SQLite database records which messages make up which file, along with
-the encrypted file names and wrapped keys.
+the encrypted file names and wrapped keys. Within a chunk, every 64 KB is
+sealed on its own, so downloads and videos start streaming as soon as the
+first 64 KB has arrived and been checked, and a seek fetches only the part
+it needs. Files uploaded before this change are rewritten into this format
+as they are read, or all at once from **Storage format** in a drive's menu.
 
 **Passwords.** Nothing opens until the master password is entered. Drives
 without a password then open straight away. Drives with a password also need
@@ -451,6 +456,9 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · PUT · DELETE | `/api/drives/{name}/files/{id}/thumbnail` | Get, upload, or forget (to make a new one) a 320px WebP thumbnail |
 | GET | `/api/drives/{name}/files/{id}/preview` | A HEIC/HEIF image (up to 50 MB) converted to JPEG for viewing |
 | GET · PUT | `/api/drives/{name}/files/{id}/info` | Get or merge a file's details (dimensions, length, dates, camera) |
+| GET | `/api/drives/{name}/files/{id}/chunks` | How many of the file's chunks are still in the old storage format |
+| GET · POST · DELETE | `/api/drives/{name}/reformat` | Old-format chunks left and the rewrite in progress / rewrite those of `ids` (files and folders) or the whole drive / stop |
+| POST | `/api/drives/{name}/reformat/pause` · `/resume` | Pause or resume the rewrite |
 
 Drive routes answer 401 with `"locked": "vault"` or `"locked": "drive"` to
 say which password is needed.

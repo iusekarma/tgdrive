@@ -1,5 +1,5 @@
 """SQLite metadata store: the vault, drives, the folder tree, the chunk map,
-and where thumbnails are in Telegram."""
+where thumbnails are in Telegram, and replaced messages still to delete."""
 from __future__ import annotations
 
 import gzip
@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS webdav (
 
 -- pack_offset and pack_length are set when the chunk shares its message with
 -- other small files' chunks (a pack), and say where in the message it is.
+-- format is how the chunk is sealed (see crypto.py): 1 all at once, 2 in
+-- 64 KiB segments. One file's chunks can be in different formats.
 CREATE TABLE IF NOT EXISTS chunks (
     node_id     TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     idx         INTEGER NOT NULL,
@@ -68,9 +70,20 @@ CREATE TABLE IF NOT EXISTS chunks (
     size        INTEGER NOT NULL,
     pack_offset INTEGER,
     pack_length INTEGER,
+    format      INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (node_id, idx)
 );
 CREATE INDEX IF NOT EXISTS chunks_by_message ON chunks(chat_id, message_id);
+
+-- Messages whose chunk was rewritten in a new message. Nothing points at
+-- them now, but the snapshot in the channel still may: each is deleted once
+-- a snapshot taken after it was replaced has been uploaded.
+CREATE TABLE IF NOT EXISTS retired (
+    id         INTEGER PRIMARY KEY,
+    chat_id    TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    file_id    TEXT NOT NULL
+);
 
 -- Thumbnails kept in Telegram, always in a pack of thumbnails (never with
 -- file chunks). The bytes at pack_offset are the thumbnail sealed with its
@@ -101,9 +114,13 @@ def connect(path: str) -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     if "info_enc" not in [r["name"] for r in conn.execute("PRAGMA table_info(nodes)")]:
         conn.execute("ALTER TABLE nodes ADD COLUMN info_enc BLOB")   # databases from before file details
-    if "pack_offset" not in [r["name"] for r in conn.execute("PRAGMA table_info(chunks)")]:
+    chunk_cols = [r["name"] for r in conn.execute("PRAGMA table_info(chunks)")]
+    if "pack_offset" not in chunk_cols:
         conn.execute("ALTER TABLE chunks ADD COLUMN pack_offset INTEGER")   # databases from before packs
         conn.execute("ALTER TABLE chunks ADD COLUMN pack_length INTEGER")
+    if "format" not in chunk_cols:
+        # Databases from before segments: every chunk in them is format 1.
+        conn.execute("ALTER TABLE chunks ADD COLUMN format INTEGER NOT NULL DEFAULT 1")
     conn.commit()
     return conn
 

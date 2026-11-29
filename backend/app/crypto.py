@@ -14,7 +14,7 @@
     WebDAV password (random) -----wraps--> drive master key  (drives with WebDAV on)
 
     drive master key --HKDF--> file-key wrapping key, name key
-    per-file random key --AES-256-GCM--> chunks and the thumbnail
+    per-file random key --AES-256-GCM--> chunks (in 64 KiB segments) and the thumbnail
 
 Nothing here is ever stored unwrapped. The passwords and recovery keys
 exist only outside the system.
@@ -264,6 +264,18 @@ def decrypt_info(file_key: bytes, node_id: str, blob: bytes) -> bytes:
 
 
 # --- chunks -----------------------------------------------------------------
+#
+# Two formats, recorded per chunk in the database:
+#
+#   1  the whole chunk sealed at once: nonce | ciphertext | tag. Nothing can
+#      be released until all of it has arrived and the tag is checked.
+#   2  the chunk cut into SEGMENT_SIZE pieces, each sealed on its own. A
+#      reader checks and releases each piece as it arrives, and a range read
+#      fetches only the pieces it covers. Every new chunk is written this way.
+
+SEGMENT_SIZE = 64 * 1024
+SEGMENT_STRIDE = SEGMENT_SIZE + CHUNK_OVERHEAD   # a whole segment, sealed
+
 
 def _chunk_aad(node_id: str, idx: int, final: bool) -> bytes:
     # Binds each chunk to its file, its position, and whether it is the last
@@ -271,12 +283,76 @@ def _chunk_aad(node_id: str, idx: int, final: bool) -> bytes:
     return b"tgdrive/chunk|" + node_id.encode() + b"|" + struct.pack(">QB", idx, int(final))
 
 
+def _segment_aad(node_id: str, idx: int, final: bool, seg: int, last: bool) -> bytes:
+    # As a chunk's, plus the segment's place in the chunk and whether it is the
+    # chunk's last, so segments can't be moved, dropped from the end, or passed
+    # off as part of a format 1 chunk (a different prefix).
+    return (b"tgdrive/chunk2|" + node_id.encode() + b"|"
+            + struct.pack(">QBQB", idx, int(final), seg, int(last)))
+
+
+def segment_count(size: int) -> int:
+    """Segments in a format 2 chunk of `size` plaintext bytes; an empty chunk has one."""
+    return max(1, -(-size // SEGMENT_SIZE))
+
+
+def sealed_size(fmt: int, size: int) -> int:
+    """How many bytes a chunk of `size` plaintext bytes takes up in a message."""
+    return size + CHUNK_OVERHEAD * (1 if fmt == 1 else segment_count(size))
+
+
 def encrypt_chunk(file_key: bytes, node_id: str, idx: int, final: bool, data: bytes) -> bytes:
+    """Format 1. Only tests still write it; see encrypt_segments."""
     return _seal(file_key, data, _chunk_aad(node_id, idx, final))
 
 
 def decrypt_chunk(file_key: bytes, node_id: str, idx: int, final: bool, blob: bytes) -> bytes:
+    """Format 1."""
     return _open(file_key, blob, _chunk_aad(node_id, idx, final))
+
+
+def encrypt_segments(file_key: bytes, node_id: str, idx: int, final: bool, data: bytes) -> bytes:
+    """Format 2: each segment with its own random nonce."""
+    aead = AESGCM(file_key)
+    n = segment_count(len(data))
+    out = bytearray()
+    for seg in range(n):
+        nonce = os.urandom(NONCE_LEN)
+        piece = data[seg * SEGMENT_SIZE:(seg + 1) * SEGMENT_SIZE]
+        out += nonce + aead.encrypt(nonce, piece, _segment_aad(node_id, idx, final, seg, seg == n - 1))
+    return bytes(out)
+
+
+def segment_opener(file_key: bytes, node_id: str, idx: int, final: bool):
+    """For a format 2 chunk: a function (seg, last, sealed) -> plaintext that
+    checks one segment, so a reader can release each as it arrives."""
+    aead = AESGCM(file_key)
+
+    def open_segment(seg: int, last: bool, sealed: bytes) -> bytes:
+        try:
+            return aead.decrypt(sealed[:NONCE_LEN], sealed[NONCE_LEN:],
+                                _segment_aad(node_id, idx, final, seg, last))
+        except (InvalidTag, ValueError):
+            raise BadKey("decryption failed") from None
+    return open_segment
+
+
+def decrypt_segments(file_key: bytes, node_id: str, idx: int, final: bool, blob: bytes) -> bytes:
+    """Format 2, all at once. The segment count comes from the blob's length,
+    so a blob cut short or extended fails on the segment that is wrongly last."""
+    open_segment = segment_opener(file_key, node_id, idx, final)
+    n = max(1, -(-len(blob) // SEGMENT_STRIDE))
+    return b"".join(open_segment(seg, seg == n - 1, blob[seg * SEGMENT_STRIDE:(seg + 1) * SEGMENT_STRIDE])
+                    for seg in range(n))
+
+
+def open_chunk(fmt: int, file_key: bytes, node_id: str, idx: int, final: bool, blob: bytes) -> bytes:
+    """A whole chunk of either format."""
+    if fmt == 1:
+        return decrypt_chunk(file_key, node_id, idx, final, blob)
+    if fmt == 2:
+        return decrypt_segments(file_key, node_id, idx, final, blob)
+    raise ValueError(f"unknown chunk format: {fmt}")
 
 
 # --- database snapshot ------------------------------------------------------

@@ -191,18 +191,22 @@ sequenceDiagram
     API->>API: parse_range → (3.5 GB, size)<br/>inline only for safe types
     API->>St: download(drive, id, start, end)
     St->>St: check chunk map is complete<br/>first = start // chunk_size
-    St->>TG: getFile + download chunk 208 only
-    St->>St: decrypt (AAD checks node, index, final)
-    St-->>API: first slice
-    Note over API: first piece pulled before the status line,<br/>so a broken chunk becomes a real error
-    API-->>V: 206 Partial Content, Content-Range
+    St->>TG: getFile, then GET Range: the segments of chunk 208 from that byte on
+    loop each 64 KiB segment as it arrives
+        St->>St: check and decrypt it (AAD: node, chunk, final, segment, last)
+        St-->>V: its slice (the first is pulled before the status line,<br/>so a broken chunk becomes a real error)
+    end
     loop remaining chunks in range
-        St->>TG: download next chunk
-        St-->>V: decrypted slice
+        St->>TG: GET Range of the next chunk
+        St-->>V: decrypted segments, as they arrive
     end
 ```
 
-Only chunks overlapping the requested range are fetched from Telegram. The
+Only chunks overlapping the requested range are fetched from Telegram, and
+of those only the segments that overlap it. A chunk uploaded before
+segments (format 1) is fetched whole and decrypted before any of it goes
+out, as every chunk used to be, and is then rewritten in the background
+(see [backend.md](backend.md#reformatting)). The
 player asks for at most one chunk's worth at a time and stops about 60 s ahead
 of the playhead (see [the player](frontend.md#componentsplayertsx-and-player)).
 

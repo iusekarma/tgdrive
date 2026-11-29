@@ -27,6 +27,7 @@ class Config:
     pack_max_file_mb: float = 4.0       # what counts as small (at most the chunk size)
     pack_wait: float = 5.0              # seconds a pack that isn't full waits for more
     thumb_pack_wait: float = 60.0       # the same for thumbnails, which are in no hurry
+    reformat_on_read: bool = True       # rewrite old-format chunks in the new format as they are read
 
     @property
     def pack_dir(self) -> str:
@@ -61,6 +62,7 @@ class Config:
             pack_max_file_mb=float(os.environ.get("TGDRIVE_PACK_MAX_FILE_MB", "4")),
             pack_wait=float(os.environ.get("TGDRIVE_PACK_WAIT_SECONDS", "5")),
             thumb_pack_wait=float(os.environ.get("TGDRIVE_THUMB_PACK_WAIT_SECONDS", "60")),
+            reformat_on_read=os.environ.get("TGDRIVE_REFORMAT_ON_READ", "true").lower() in ("1", "true", "yes"),
         )
 
     def make_transport(self):

@@ -8,6 +8,7 @@ import {
   Images,
   Info,
   KeyRound,
+  Layers,
   Lock,
   LockOpen,
   MoreHorizontal,
@@ -31,6 +32,7 @@ import {
   DeleteDriveDialog,
   DrivePasswordDialog,
   RecoveryKeyDialog,
+  ReformatDialog,
   RenameDriveDialog,
   WebDavDialog,
   type PasswordAction,
@@ -69,6 +71,7 @@ type Open =
   | { type: "renameDrive" }
   | { type: "deleteDrive" }
   | { type: "webdav" }
+  | { type: "reformat" }
   | { type: "shortcuts" }
   | null;
 
@@ -838,6 +841,10 @@ export default function BrowserPage() {
                 <Network size={16} />
                 WebDAV access
               </MenuItem>
+              <MenuItem onSelect={pick({ type: "reformat" })}>
+                <Layers size={16} />
+                Storage format
+              </MenuItem>
               <MenuItem onSelect={pick({ type: "shortcuts" })}>
                 <CircleHelp size={16} />
                 Keyboard shortcuts
@@ -1283,6 +1290,7 @@ export default function BrowserPage() {
           onChanged={() => void queryClient.invalidateQueries({ queryKey: ["drives"] })}
         />
       )}
+      {open?.type === "reformat" && <ReformatDialog drive={drive} onClose={close} />}
       {open?.type === "deleteDrive" && (
         <DeleteDriveDialog drive={drive} isProtected={info?.protected ?? true} onClose={close} onDeleted={leaveDrive} />
       )}

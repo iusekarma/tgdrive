@@ -111,7 +111,8 @@ around without detection:
 | Name | `tgdrive/name\|<node id>` |
 | Thumbnail | `tgdrive/thumbnail\|<node id>` |
 | File details | `tgdrive/info\|<node id>` |
-| Chunk | `tgdrive/chunk\|<node id>\|<index: 8 bytes>\|<final: 1 byte>` |
+| Chunk, format 1 | `tgdrive/chunk\|<node id>\|<index: 8 bytes>\|<final: 1 byte>` |
+| Chunk segment, format 2 | `tgdrive/chunk2\|<node id>\|<index: 8 bytes>\|<final: 1 byte>\|<segment: 8 bytes>\|<last segment: 1 byte>` |
 | Snapshot | `tgdrive/snapshot` |
 
 The chunk AAD matters most. Binding the node id, the position and a
@@ -122,6 +123,29 @@ cannot:
 - reorder chunks (index),
 - cut a file short by dropping its tail (only the real last chunk has
   `final = 1`, and an empty file still gets one empty, final chunk).
+
+### Chunk formats
+
+Each chunk row records how its chunk is sealed (`chunks.format`):
+
+| Format | In the message | Reading it |
+|---|---|---|
+| 1 (before segments) | `nonce ‖ ciphertext ‖ tag` over the whole chunk (up to 16 MiB) | All of it must arrive before the tag can be checked, so nothing is released before then |
+| 2 (every new chunk) | The chunk cut into 64 KiB segments, each `nonce ‖ ciphertext ‖ tag` with its own random nonce | Each segment is checked and released as soon as it has arrived; a range read fetches only the segments it covers |
+
+Format 2 costs 28 bytes per 64 KiB (0.04%). Its segment AAD carries the
+chunk's AAD fields plus the segment's index and a "last segment of this
+chunk" flag, with a different prefix. So on top of the chunk guarantees,
+segments cannot be reordered, dropped from the end of a chunk, moved to
+another chunk, or passed off as a format 1 chunk (or the reverse). Only
+checked plaintext is ever released: a reader stops at the first segment
+that fails, having sent only the segments before it, all of which passed.
+
+Rewriting a format 1 chunk as format 2 (see
+[backend.md](backend.md#reformatting)) decrypts and checks it whole, then
+seals the same plaintext under the same file key with fresh nonces. Random
+96-bit nonces stay far from the GCM limit even counting both copies: a
+1 TB file is about 16 million segments, a collision chance near 2^-49.
 
 Any such tampering makes decryption raise `BadKey`, which the API reports as
 500 "stored data failed its integrity check" rather than serving wrong

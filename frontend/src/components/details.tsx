@@ -10,13 +10,14 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
 
-import { type Entry } from "../api";
+import { api, type Entry } from "../api";
 import { useFileInfo } from "../fileinfo";
 import { formatDateTime, formatLength, formatSize, previewKind, typeName, type PreviewKind } from "../format";
 import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
-import { Dialog, ICON_BUTTON } from "./ui";
+import { Button, Dialog, ICON_BUTTON, useSubmit } from "./ui";
 
 const KIND_ICONS: Record<PreviewKind, LucideIcon> = {
   image: ImageIcon,
@@ -65,6 +66,62 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+/** Whether the file is in the current storage format, with a way to rewrite it
+ * if not. Only asks the server's database; nothing is fetched from Telegram. */
+function StorageRow({ drive, entry }: { drive: string; entry: Entry }) {
+  const queryClient = useQueryClient();
+  const [queued, setQueued] = useState(false);
+  const formats = useQuery({
+    queryKey: ["chunks", drive, entry.id],
+    queryFn: () => api.chunkFormats(drive, entry.id),
+    staleTime: 30_000,
+    refetchInterval: (query) => (queued && (query.state.data?.legacy ?? 0) > 0 ? 2000 : false),
+  });
+  const { busy, error, run } = useSubmit();
+  useEffect(() => setQueued(false), [drive, entry.id]);
+  const f = formats.data;
+  if (!f) return null;
+  return (
+    <Row label="Storage">
+      {f.legacy === 0 && f.packed === 0 && "Current format"}
+      {f.legacy === 0 && f.packed > 0 && (
+        <>
+          Older format
+          <span className="block text-xs text-muted">A small file sharing a message with others, so it is kept as it is.</span>
+        </>
+      )}
+      {f.legacy > 0 && (
+        <>
+          Older format
+          <span className="block text-xs text-muted">
+            {f.chunks > 1 && `${f.legacy.toLocaleString()} of ${f.chunks.toLocaleString()} pieces. `}
+            Has to arrive in full before it plays; rewriting lets it stream.
+          </span>
+          {queued ? (
+            <span className="mt-1.5 block text-xs text-muted">Rewriting in the background…</span>
+          ) : (
+            <Button
+              size="sm"
+              className="mt-1.5 -ml-2.5"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  const next = await api.startReformat(drive, [entry.id]);
+                  queryClient.setQueryData(["reformat", drive], next);
+                  setQueued(true);
+                })
+              }
+            >
+              Rewrite
+            </Button>
+          )}
+          {error && <span className="block text-xs text-danger">{error}</span>}
+        </>
+      )}
+    </Row>
+  );
+}
+
 const bytes = (n: number) => `${n.toLocaleString()} ${n === 1 ? "byte" : "bytes"}`;
 
 /** "2024-05-01 12:30:00", camera-local, shown as is in the viewer's format. */
@@ -109,6 +166,7 @@ export function EntryDetails({ drive, entry, location }: { drive: string; entry:
         {info?.camera && <Row label="Camera">{info.camera}</Row>}
         {info?.modified !== undefined && <Row label="Modified">{formatDateTime(new Date(info.modified * 1000))}</Row>}
         <Row label="Added">{formatDateTime(new Date(entry.created_at * 1000))}</Row>
+        {entry.kind === "file" && <StorageRow drive={drive} entry={entry} />}
         <Row label="Location">{location}</Row>
       </dl>
       {media && info && !shape && (

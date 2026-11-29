@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, TriangleAlert } from "lucide-react";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 
-import { api, type WebDavStatus } from "../api";
+import { api, type ReformatStatus, type WebDavStatus } from "../api";
 import { DRIVE_NAME, formatDate, PASSWORD_MIN } from "../format";
 import { Button, Dialog, DialogActions, ErrorNote, Field, useSubmit } from "./ui";
 
@@ -718,6 +718,115 @@ export function WebDavDialog({
               </DialogActions>
             </form>
           )}
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+const WAIT_REASONS = { rate_limited: "Telegram asked to slow down", unreachable: "Telegram can't be reached", server_error: "Telegram had an error" };
+
+const plural = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
+
+/** Rewriting a drive's old-format chunks. Files uploaded before chunks were
+ * sealed in segments have to arrive whole before any of them can be shown;
+ * rewritten, they stream and seek like new uploads. Runs on the server, so
+ * this dialog can be closed while it works. */
+export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () => void }) {
+  const queryClient = useQueryClient();
+  const status = useQuery({
+    queryKey: ["reformat", drive],
+    queryFn: () => api.reformat(drive),
+    refetchInterval: (query) => {
+      const state = query.state.data?.job?.state;
+      return state === "running" || state === "waiting" ? 1000 : false;
+    },
+  });
+  const { busy, error, run } = useSubmit();
+  const act = (call: () => Promise<ReformatStatus | void>) =>
+    void run(async () => {
+      const next = await call();
+      if (next) queryClient.setQueryData(["reformat", drive], next);
+      else await queryClient.invalidateQueries({ queryKey: ["reformat", drive] });
+      void queryClient.invalidateQueries({ queryKey: ["chunks", drive] });
+    });
+
+  const job = status.data?.job ?? null;
+  const legacy = status.data?.legacy ?? 0;
+  const active = job?.state === "running" || job?.state === "waiting";
+  const handled = job ? job.done + job.skipped + job.failed : 0;
+  const percent = job && job.total ? Math.round((handled / job.total) * 100) : 0;
+
+  return (
+    <Dialog title={`Storage format of ${drive}`} onClose={onClose}>
+      {status.isPending && <p className="text-sm text-muted">Loading…</p>}
+      {status.error && <ErrorNote>{status.error.message}</ErrorNote>}
+      {status.data && (
+        <div className="space-y-4">
+          <p className="text-sm text-muted">
+            Files uploaded before an update are stored in an older format: each 16 MB piece has to arrive from Telegram
+            in full before any of it plays. Rewriting them lets them stream and seek like new uploads. Nothing about the
+            files changes, and it can be stopped at any time.
+          </p>
+          <p className="text-sm">
+            {legacy === 0 ? "Every file in this drive is in the current format." : `${plural(legacy, "piece")} left in the old format.`}
+          </p>
+
+          {job && job.state !== "done" && (
+            <div>
+              <div
+                className="h-1.5 overflow-hidden rounded-full bg-ink/10"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={percent}
+                aria-label="Rewritten"
+              >
+                <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${percent}%` }} />
+              </div>
+              <p className="mt-2 text-[13px] text-muted">
+                {handled.toLocaleString()} of {plural(job.total, "piece")}
+                {job.state === "paused" && " · paused"}
+                {job.state === "waiting" && job.wait && ` · ${WAIT_REASONS[job.wait.reason]}, trying again in ${Math.ceil(job.wait.retry_in)} s`}
+              </p>
+            </div>
+          )}
+          {job?.state === "done" && job.total > 0 && (
+            <p className="text-[13px] text-muted">
+              Last run: {plural(job.done, "piece")} rewritten
+              {job.skipped > 0 && `, ${job.skipped.toLocaleString()} no longer needed it`}.
+            </p>
+          )}
+          {job && job.failed > 0 && (
+            <ErrorNote>
+              {plural(job.failed, "piece")} failed the integrity check and {job.failed === 1 ? "was" : "were"} left as{" "}
+              {job.failed === 1 ? "it is" : "they are"}. Those files can't be read in full.
+            </ErrorNote>
+          )}
+          {job?.error && <ErrorNote>{job.error}</ErrorNote>}
+          <ErrorNote>{error}</ErrorNote>
+
+          <DialogActions>
+            {job && job.state !== "done" && (
+              <Button variant="danger" className="mr-auto" disabled={busy} onClick={() => act(() => api.cancelReformat(drive))}>
+                Stop
+              </Button>
+            )}
+            <Button onClick={onClose}>Close</Button>
+            {active ? (
+              <Button disabled={busy} onClick={() => act(() => api.pauseReformat(drive))}>
+                Pause
+              </Button>
+            ) : job?.state === "paused" ? (
+              <Button variant="primary" disabled={busy} onClick={() => act(() => api.resumeReformat(drive))}>
+                Resume
+              </Button>
+            ) : (
+              <Button variant="primary" disabled={busy || legacy === 0} onClick={() => act(() => api.startReformat(drive, null))}>
+                Rewrite all
+              </Button>
+            )}
+          </DialogActions>
         </div>
       )}
     </Dialog>

@@ -15,6 +15,8 @@ flowchart TD
     server --> thumbs
     server --> webdav
     server --> zipstream
+    server --> reformat
+    reformat --> storage
     webdav --> storage
     webdav --> httprange
     cli --> storage
@@ -34,6 +36,7 @@ flowchart TD
 - [crypto.py](#cryptopy)
 - [db.py](#dbpy)
 - [storage.py](#storagepy)
+- [reformat.py](#reformatpy)
 - [transport/](#transport)
 - [sessions.py](#sessionspy)
 - [uploadqueue.py](#uploadqueuepy)
@@ -73,7 +76,8 @@ no I/O, so they are safe to run in worker threads. Explained in full in
 | `VaultKeys` | An unlocked vault. Derives the open-drive key and binding key; `wrap_open`/`unwrap_open`, `bind` |
 | Drive master key | `new_master_key`, `wrap_with_password`, `unwrap_with_password` (vault-bound, or legacy without a vault), `wrap_with_recovery`, `unwrap_with_recovery` |
 | `DriveKeys` | An unlocked drive. `new_file_key`, `unwrap_file_key`, `encrypt_name`, `decrypt_name` |
-| Data | `encrypt_chunk`/`decrypt_chunk`, `encrypt_thumbnail`/`decrypt_thumbnail` |
+| Chunks | Format 2: `encrypt_segments`, `segment_opener` (checks one segment at a time, for streaming), `decrypt_segments`. Format 1: `encrypt_chunk`/`decrypt_chunk`. `open_chunk(format, ...)` for a whole chunk of either; `segment_count`, `sealed_size` |
+| Data | `encrypt_thumbnail`/`decrypt_thumbnail`, `encrypt_info`/`decrypt_info` |
 | Snapshot | `seal_snapshot`/`open_snapshot` (`TGD1` plain or `TGD2` passphrase-encrypted) |
 
 `BadKey` is the one error: wrong password or key, or modified ciphertext.
@@ -86,7 +90,8 @@ no I/O, so they are safe to run in worker threads. Explained in full in
   keys, creates tables if missing. `check_same_thread=False` is set, but the
   connection is in practice used only from the event loop thread.
 - `_migrate(conn)`: upgrades a pre-vault `drives` table (see
-  [data-model.md](data-model.md#notes-on-the-tables)).
+  [data-model.md](data-model.md#notes-on-the-tables)). Columns added since
+  (`info_enc`, the pack columns, `chunks.format`) are added in `connect`.
 - `snapshot(conn)`: `VACUUM INTO` a temporary file (a consistent, compacted
   copy taken while the database stays live) and gzips it.
 - `restore(path, bytes, overwrite)`: un-gzips a snapshot to `path`, removing
@@ -237,27 +242,77 @@ beyond how many files share a message.
 ### Downloading
 
 `download(drive, id, start, end)` is an async generator over plaintext
-bytes `[start, end)`. It verifies the chunk map is complete, fetches only
-the chunks overlapping the range, decrypts each in a thread, and slices
-it. This is what makes video seeking cheap: a `Range` request near the end
-of a 4 GB video fetches one 16 MiB chunk. A packed chunk fetches its whole
-pack and slices its own bytes out; the cache below then serves the
-neighbouring files from the same fetch.
+bytes `[start, end)`. It verifies the chunk map is complete and reads only
+the chunks overlapping the range (`_read_chunk`), each by its format:
 
-Chunks go through `_get_blob()`, which keeps recently read blobs in memory,
-**still encrypted**, up to `TGDRIVE_CHUNK_CACHE_MB` (128 by default; `0`
-turns it off), evicting the least recently used. Readers that make many
-small range requests into one chunk (a comic's pages, a zip's index, a
-video player seeking about) fetch it from Telegram once. Requests for a
-blob already being fetched wait on that fetch (shielded, so one client
-going away doesn't cancel it for the others). Deleted files' blobs are
-dropped from it in `discard()`.
+- **Format 2** (segments): when the transport takes ranges (Telegram does),
+  only the segments covering the range are requested, with one HTTP
+  `Range` request, and each is checked and yielded the moment it has
+  arrived. A seek near the end of a 4 GB video starts playing after one
+  64 KiB segment, not a 16 MiB chunk. Without ranges (`LocalTransport`),
+  the whole chunk is fetched, through the cache, and cut up the same way.
+- **Format 1** (sealed whole): the whole chunk must arrive before its tag
+  can be checked, so it is fetched whole, decrypted in a thread and then
+  sliced.
+
+A packed chunk is fetched alone with a range request, not with its whole
+pack.
+
+A chunk's row is looked up when the read reaches it, not when the download
+starts, so a chunk rewritten meanwhile is read from its new message. If a
+fetch fails and the row now names another message (the chunk was
+rewritten and its old message deleted under the reader), the read carries
+on from the new message where it stopped.
+
+Chunks read whole are kept in memory, **still encrypted**, up to
+`TGDRIVE_CHUNK_CACHE_MB` (128 by default; `0` turns it off), evicting the
+least recently used, keyed by message and place in it. That covers format 1
+chunks, a format 2 chunk read from start to end, and what `fetch_ahead`
+brings. Requests for a chunk already being fetched wait on that fetch
+(shielded, so one client going away doesn't cancel it for the others).
+Deleted and rewritten chunks are dropped from it.
+
+The download endpoints close the stream when the client goes away, which
+closes the range request to Telegram too.
 
 `fetch_ahead(drive, id, offset)` (the download endpoint's `ahead`) starts
 fetching a chunk into this cache without waiting for it, so a reader that
 needs two far-apart chunks, as a comic's cover needs the zip's index at the
 end and then the first page, has both downloaded at once on one connection.
 It does nothing if the cache couldn't hold two chunks.
+
+### Reformatting
+
+Rewrites format 1 chunks as format 2 in new messages, so old files stream
+and seek like new ones. Chunks in a pack are left alone: rewriting one
+would mean rewriting its whole pack, and being at most
+`TGDRIVE_PACK_MAX_FILE_MB` they cost little to read whole.
+
+- `reformat_chunk(file_key, id, idx)`: fetches the chunk (bypassing the
+  chunk cache, so a drive's worth doesn't push out what people are reading),
+  checks it, and hands the plaintext to `_replace_chunk`.
+- `_replace_chunk`: under `_reformat_gate` (one chunk at a time), checks the
+  row is still what was read, seals it as format 2, sends it, then in one
+  transaction points the row at the new message (guarded on the old
+  message id and format, so a chunk changed or deleted meanwhile is not
+  touched; the new message is then discarded) and adds the old message to
+  `retired`. Calls `on_change`, so a backup follows.
+- With `reformat_on_read` (`TGDRIVE_REFORMAT_ON_READ`, on by default),
+  every format 1 chunk a reader fetched whole and checked is rewritten in
+  the background (`_reformat_soon`), at no cost to the reader. At most two
+  wait at once, since each holds a chunk's plaintext.
+- `legacy_count(drive)`, `legacy_chunks(drive, ids)` (files, folders, or the
+  whole drive) and `chunk_formats(drive, id)` say what is left.
+- `stop_reformatting()`, at shutdown, cancels the background rewrites. One
+  cut off part-way may leave an unused message in the channel; its chunk
+  simply stays in format 1 and is rewritten next time.
+
+**Why the old message isn't deleted at once.** Readers are safe either
+way (see Downloading), but the snapshot in the channel still points at it
+until the next backup. `backup()` notes the newest `retired` id before
+taking its snapshot, and once the snapshot is uploaded, deletes those
+messages (`_delete_retired`). At startup, leftover `retired` rows mark the
+database for backup so they go soon.
 
 ### Deleting
 
@@ -324,10 +379,27 @@ file chunks:
 ### Backup and restore
 
 - `backup()`: `db.snapshot` → `crypto.seal_snapshot` →
-  `transport.put_snapshot`. Fails if the snapshot is larger than one blob
-  (20 MB).
+  `transport.put_snapshot`, then deletes the messages retired before the
+  snapshot was taken (see [Reformatting](#reformatting)). Fails if the
+  snapshot is larger than one blob (20 MB).
 - `restore_database(transport, path, passphrase, overwrite)`: the reverse,
   as a module function since there is no `Storage` yet when it runs.
+
+---
+
+## reformat.py
+
+`Reformatter`: one background `ReformatJob` per drive, rewriting its format 1
+chunks with `Storage.reformat_chunk`. `add(drive, ids)` queues the chunks of
+the given files and folders, or the whole drive, that aren't queued
+already, and unwraps their file keys, so a job carries on after the drive
+is locked; they are dropped as each file is finished. `pause` and `resume`
+take effect between chunks; `cancel` forgets the job. A transport failure
+pauses it with `error` set, leaving that chunk first for `resume`; a chunk
+that fails its integrity check is counted in `failed` and left as it is.
+Retries are reported through `on_wait`, as for uploads. Jobs live in
+memory only: after a restart, starting again picks up the chunks still in
+format 1.
 
 ---
 
@@ -342,6 +414,9 @@ class Transport(ABC):
     max_blob_size: int
     async def put(data: bytes) -> BlobRef
     async def get(ref: BlobRef) -> bytes
+    ranges: bool = False                                 # does stream() fetch only what it is asked for?
+    async def stream(ref, start, end) -> AsyncIterator[bytes]   # default: get, then slice
+    async def get_range(ref, start, end) -> bytes        # stream, joined
     async def delete(ref: BlobRef) -> None
     async def delete_many(refs: list[BlobRef]) -> None   # default: loop over delete
     async def put_snapshot(data: bytes) -> None
@@ -367,6 +442,7 @@ overhead.
 |---|---|
 | `put` | `sendDocument` with a random `<32 hex>.bin` name, no notification, content-type detection off |
 | `get` | `getFile` then download by `file_id`. If that fails (for example the bot token was replaced, so old `file_id`s are invalid), `forwardMessage` the original to get a fresh `file_id`, delete the forward, and download again |
+| `stream` | `getFile` (the link is reused for 30 minutes; Telegram keeps it valid at least an hour), then a `GET` with `Range: bytes=start-end`, yielded as it arrives (`ranges = True`). A connection that drops part-way is picked up with a new range from where it stopped, up to 6 attempts; a server that ignores the range (200) is handled by skipping ahead |
 | `delete` | `deleteMessage` |
 | `delete_many` | `deleteMessages`, 100 ids per call; failures are logged |
 | `put_snapshot` | Send with caption `tgdrive-snapshot`, `pinChatMessage`, then delete the previously pinned snapshot |
@@ -614,6 +690,7 @@ runs against `LocalTransport` in a temporary folder.
 | File | Covers |
 |---|---|
 | `test_core.py` | Crypto round trips and tamper detection, chunking, upload/download, ranges, the chunk cache, snapshot and restore, packs |
+| `test_segments.py` | Format 2 chunks (64 KiB chunks of several segments, with a transport that takes ranges): segment tampering, range reads fetching only their segments, pieces released before a chunk has arrived, packed files fetched alone, old `.chunk` files waiting for a pack; files with format 1 chunks, rewriting them (one chunk, on read, a whole drive, paused, failed), old messages deleted only after the next snapshot, a reader holding a rewritten chunk's old message; the Telegram range stream against a fake Bot API; the reformat API |
 | `test_vault.py` | Vault setup, unlock and recovery; open vs password drives; legacy drive migration; bulk move/delete; Telegram `deleteMessages` batching (with a fake); thumbnail encoding; search ranking |
 | `test_services.py` | `Storage` API surface, resumable uploads (including a flaky transport), the shared `Sessions` and its idle expiry, `UploadQueue`, `LoginThrottle`, Range parsing, `BackupScheduler` |
 | `test_webdav.py` | WebDAV end to end: turning it on and off, new passwords, sign-in and throttling, files and folders (PUT, overwrite, ranges, COPY, MOVE, DELETE), locks, PROPPATCH, read-only access and its binding to the key |

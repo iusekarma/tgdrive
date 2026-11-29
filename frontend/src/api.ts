@@ -44,6 +44,23 @@ export type UploadWait = {
   attempts: number;
   retry_in: number;
 };
+/** How a file is stored. `legacy` chunks are in the old format (sealed whole, so
+ * they can't be streamed) and can be rewritten; `packed` ones are old too but
+ * share a message with other small files, so they are left as they are. */
+export type ChunkFormats = { chunks: number; legacy: number; packed: number };
+/** Rewriting a drive's old-format chunks, in the background on the server. */
+export type ReformatJob = {
+  state: "running" | "waiting" | "paused" | "done";
+  total: number;
+  done: number;
+  skipped: number;
+  failed: number;
+  left: number;
+  error: string | null;
+  wait: UploadWait | null;
+};
+/** `legacy`: old-format chunks still in the drive. `job`: the current or last rewrite. */
+export type ReformatStatus = { legacy: number; job: ReformatJob | null };
 /** `stored` bytes are safe in Telegram; an interrupted upload resumes from there. */
 export type UploadStatus =
   | {
@@ -276,6 +293,16 @@ export const api = {
   },
   /** Forgets the thumbnail, to make a new one. */
   deleteThumbnail: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/files/${id}/thumbnail`),
+
+  chunkFormats: (drive: string, id: string) =>
+    request<ChunkFormats>("GET", `${drivePath(drive)}/files/${id}/chunks`),
+  reformat: (drive: string) => request<ReformatStatus>("GET", `${drivePath(drive)}/reformat`),
+  /** Rewrites the old-format chunks of these files and folders, or the whole drive (`null`). */
+  startReformat: (drive: string, ids: string[] | null) =>
+    request<ReformatStatus>("POST", `${drivePath(drive)}/reformat`, { ids }),
+  pauseReformat: (drive: string) => request<ReformatStatus>("POST", `${drivePath(drive)}/reformat/pause`),
+  resumeReformat: (drive: string) => request<ReformatStatus>("POST", `${drivePath(drive)}/reformat/resume`),
+  cancelReformat: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/reformat`),
 };
 
 /** Sends `body`, the file from `offset` on, to an upload made with api.startUpload.

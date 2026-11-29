@@ -240,9 +240,12 @@ async def _get(request: Request, store: Storage, drive: Drive, drive_name: str, 
         first = b""
 
     async def body():
-        yield first
-        async for piece in stream:
-            yield piece
+        try:
+            yield first
+            async for piece in stream:
+                yield piece
+        finally:
+            await stream.aclose()   # a client that went away stops the fetch from Telegram too
 
     return StreamingResponse(body(), status_code=status, media_type=media, headers=headers)
 
