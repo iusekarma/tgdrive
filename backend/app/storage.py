@@ -120,6 +120,11 @@ class _Waiting:
     node_id: str
     size: int     # plaintext bytes
     blob: bytes
+    format: int = 2   # 1 only for files left waiting by a version before segments
+
+
+#: How a waiting chunk's file in pack_dir is named, by its format.
+_WAITING_EXT = {1: ".chunk", 2: ".chunk2"}
 
 
 def _write_durably(path: str, data: bytes) -> None:
@@ -155,6 +160,14 @@ async def _rechunk(source: AsyncIterator[bytes], size: int) -> AsyncIterator[tup
         yield pending, True
 
 
+async def _just(data: bytes) -> AsyncIterator[bytes]:
+    yield data
+
+
+#: Format 1 chunks that can be rewritten: those not sharing a message.
+_LEGACY = "c.format = 1 AND c.pack_offset IS NULL"
+
+
 async def iter_file(path: str, block: int = 1024 * 1024) -> AsyncIterator[bytes]:
     with open(path, "rb") as f:
         while data := f.read(block):
@@ -174,10 +187,21 @@ class Storage:
     fetches its pack and puts every thumbnail in it back in the cache.
     Images with no thumbnail at all get one made on demand.
 
-    Recently read chunks are kept in memory, still encrypted, up to
-    blob_cache_bytes (0 turns this off). Readers that ask for many small
-    ranges of one chunk (a comic's pages, a zip's index, a video player
-    seeking) then fetch it from Telegram once rather than every time.
+    Chunks are sealed in 64 KiB segments (format 2; see crypto.py), so a
+    read releases each segment as soon as it has arrived and been checked,
+    and when the transport takes ranges, a read of part of a chunk fetches
+    only the segments it covers. Chunks written before that (format 1) are
+    sealed whole and have to arrive whole; a file can hold both kinds.
+
+    Chunks read whole are kept in memory, still encrypted, up to
+    blob_cache_bytes (0 turns this off), and so are those fetch_ahead brings.
+    Readers that ask for many small ranges of one chunk then fetch it once.
+
+    Format 1 chunks can be rewritten as format 2 (reformat_chunk, and with
+    reformat_on_read whenever one is read whole anyway). The new message
+    replaces the old one in a single transaction, so readers never see a
+    gap; the old message is deleted after the next snapshot has gone up,
+    so the snapshot in the channel never points at a deleted message.
 
     Small files can share a message (pack_max_file > 0, which needs
     pack_dir). Telegram limits messages per minute, not bytes, so many small
@@ -192,8 +216,9 @@ class Storage:
                  chunk_size: int = CHUNK_SIZE, backup_passphrase: str | None = None,
                  thumb_dir: str | None = None, thumb_cache_bytes: int | None = None,
                  blob_cache_bytes: int = 0, pack_dir: str | None = None,
-                 pack_max_file: int = 0, pack_wait: float = 5.0, thumb_pack_wait: float = 60.0):
-        if chunk_size + crypto.CHUNK_OVERHEAD > transport.max_blob_size:
+                 pack_max_file: int = 0, pack_wait: float = 5.0, thumb_pack_wait: float = 60.0,
+                 reformat_on_read: bool = False):
+        if crypto.sealed_size(2, chunk_size) > transport.max_blob_size:
             raise ValueError("chunk_size too large for this transport")
         self.conn = conn
         self.transport = transport
@@ -215,15 +240,20 @@ class Storage:
         self._uploads: dict[str, UploadState] = {}
         self._thumb_failed: set[str] = set()
         self.blob_cache_bytes = blob_cache_bytes
-        self._blobs: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        #: Keyed by (chat id, message id, where the chunk starts in the message).
+        self._blobs: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
         self._blob_total = 0
-        self._blob_fetches: dict[tuple[str, int], asyncio.Future[bytes]] = {}
+        self._blob_fetches: dict[tuple[str, int, int], asyncio.Future[bytes]] = {}
+        self.reformat_on_read = reformat_on_read
+        self._reformat_gate = asyncio.Semaphore(1)   # one chunk rewritten at a time
+        self._reformat_pending: set[tuple[str, int]] = set()   # (node id, idx) queued by reads
+        self._background: set[asyncio.Task] = set()
         self.pack_dir = pack_dir
         if pack_dir:
             os.makedirs(pack_dir, exist_ok=True)
         self.pack_max_file = min(pack_max_file, chunk_size) if pack_dir else 0
         self.pack_wait = pack_wait
-        self._pack_limit = chunk_size + crypto.CHUNK_OVERHEAD
+        self._pack_limit = crypto.sealed_size(2, chunk_size)
         self._pack: list[_Waiting] = []           # waiting to be sent, oldest first
         self._pack_bytes = 0
         self._waiting: dict[str, _Waiting] = {}   # those, and any being sent right now
@@ -710,7 +740,7 @@ class Storage:
         return node_id
 
     async def _store_chunk(self, file_key: bytes, node_id: str, idx: int, final: bool, data: bytes) -> None:
-        blob = await asyncio.to_thread(crypto.encrypt_chunk, file_key, node_id, idx, final, data)
+        blob = await asyncio.to_thread(crypto.encrypt_segments, file_key, node_id, idx, final, data)
         if self.pack_max_file and idx == 0 and final and len(data) <= self.pack_max_file:
             await self._wait_for_pack(_Waiting(node_id, len(data), blob))
             return
@@ -718,7 +748,8 @@ class Storage:
         # Recorded immediately, so a crash never leaves a blob we can't find.
         with self.conn:
             self.conn.execute(
-                "INSERT INTO chunks (node_id, idx, chat_id, message_id, file_id, size) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO chunks (node_id, idx, chat_id, message_id, file_id, size, format) "
+                "VALUES (?, ?, ?, ?, ?, ?, 2)",
                 (node_id, idx, ref.chat_id, ref.message_id, ref.file_id, len(data)),
             )
 
@@ -728,15 +759,15 @@ class Storage:
 
     # --- packs --------------------------------------------------------------
 
-    def _waiting_path(self, node_id: str) -> str:
-        return os.path.join(self.pack_dir, f"{node_id}.chunk")
+    def _waiting_path(self, node_id: str, fmt: int = 2) -> str:
+        return os.path.join(self.pack_dir, node_id + _WAITING_EXT[fmt])
 
     async def _wait_for_pack(self, item: _Waiting) -> None:
         """Keeps a small file on local disk until it goes out in a pack. It
         counts as stored from here on."""
         if self._pack_bytes + len(item.blob) > self._pack_limit:
             await self._send_pack()   # full: send it before starting the next
-        await asyncio.to_thread(_write_durably, self._waiting_path(item.node_id), item.blob)
+        await asyncio.to_thread(_write_durably, self._waiting_path(item.node_id, item.format), item.blob)
         if not self.conn.execute("SELECT 1 FROM nodes WHERE id = ?", (item.node_id,)).fetchone():
             self._unlink_waiting(item.node_id)
             raise sqlite3.IntegrityError("the file was deleted")   # as a chunk row for it would
@@ -770,13 +801,13 @@ class Storage:
             for i in items:
                 if self._waiting.get(i.node_id) is i:   # not deleted while it was sent
                     rows.append((i.node_id, 0, ref.chat_id, ref.message_id, ref.file_id, i.size,
-                                 offset, len(i.blob)))
+                                 offset, len(i.blob), i.format))
                 offset += len(i.blob)
             if rows:
                 with self.conn:
                     self.conn.executemany(
                         "INSERT INTO chunks (node_id, idx, chat_id, message_id, file_id, size, "
-                        "pack_offset, pack_length) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+                        "pack_offset, pack_length, format) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
             for i in items:
                 if self._waiting.get(i.node_id) is i:
                     del self._waiting[i.node_id]
@@ -836,16 +867,17 @@ class Storage:
         if not self.pack_dir:
             return 0
         found = 0
+        formats = {ext: fmt for fmt, ext in _WAITING_EXT.items()}
         for name in sorted(os.listdir(self.pack_dir)):
             node_id, ext = os.path.splitext(name)
-            row = ext == ".chunk" and self.conn.execute(
+            row = ext in formats and self.conn.execute(
                 f"SELECT size FROM nodes WHERE id = ? AND {db.UNSENT}", (node_id,)).fetchone()
             path = os.path.join(self.pack_dir, name)
             if not row:
                 os.remove(path)   # deleted, sent, or a half-written .tmp
                 continue
             with open(path, "rb") as f:
-                item = _Waiting(node_id, row["size"], f.read())
+                item = _Waiting(node_id, row["size"], f.read(), formats[ext])
             self._pack.append(item)
             self._pack_bytes += len(item.blob)
             self._waiting[node_id] = item
@@ -864,8 +896,9 @@ class Storage:
         self._unlink_waiting(node_id)
 
     def _unlink_waiting(self, node_id: str) -> None:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(self._waiting_path(node_id))
+        for fmt in _WAITING_EXT:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(self._waiting_path(node_id, fmt))
 
     # --- resumable uploads --------------------------------------------------
     #
@@ -1003,7 +1036,8 @@ class Storage:
     async def download(self, drive: Drive, node_id: str,
                        start: int = 0, end: int | None = None) -> AsyncIterator[bytes]:
         """Yields the plaintext of bytes [start, end). Only the chunks that
-        overlap the range are fetched from the transport."""
+        overlap the range are fetched from the transport, and of a format 2
+        chunk only the segments that do (when the transport takes ranges)."""
         node = self._node(drive, node_id)
         if node["kind"] != "file" or node["state"] != "ready":
             raise StorageError("not a downloadable file")
@@ -1012,46 +1046,145 @@ class Storage:
         if not 0 <= start <= end <= size:
             raise StorageError("invalid range")
         file_key = drive.keys.unwrap_file_key(node_id, node["wrapped_key"])
-        rows = self.conn.execute(
-            "SELECT * FROM chunks WHERE node_id = ? ORDER BY idx", (node_id,)).fetchall()
+        count = max(1, -(-size // cs))
         waiting = self._waiting.get(node_id)
-        if waiting is None and [r["idx"] for r in rows] != list(range(max(1, -(-size // cs)))):
+        if waiting is None and [r["idx"] for r in self.conn.execute(
+                "SELECT idx FROM chunks WHERE node_id = ? ORDER BY idx", (node_id,))] != list(range(count)):
             raise StorageError("chunk map is incomplete")
         if start == end and size > 0:
             return
         if waiting is not None:   # not in Telegram yet
-            data = await asyncio.to_thread(crypto.decrypt_chunk, file_key, node_id, 0, True, waiting.blob)
+            data = await asyncio.to_thread(
+                crypto.open_chunk, waiting.format, file_key, node_id, 0, True, waiting.blob)
             yield data[start:end]
             return
         first = start // cs
         last = max(first, (end - 1) // cs)
-        for r in rows[first:last + 1]:
-            blob = await self._get_blob(BlobRef(r["chat_id"], r["message_id"], r["file_id"]))
-            if r["pack_offset"] is not None:
-                blob = blob[r["pack_offset"]:r["pack_offset"] + r["pack_length"]]
-            data = await asyncio.to_thread(
-                crypto.decrypt_chunk, file_key, node_id, r["idx"], r["idx"] == len(rows) - 1, blob)
-            base = r["idx"] * cs
-            yield data[max(start - base, 0):end - base]
+        for idx in range(first, last + 1):
+            base = idx * cs
+            async with contextlib.aclosing(self._read_chunk(
+                    file_key, node_id, idx, idx == count - 1, max(start - base, 0), min(end - base, cs))) as pieces:
+                async for piece in pieces:
+                    yield piece
 
-    async def _get_blob(self, ref: BlobRef) -> bytes:
-        """One chunk's encrypted blob, from memory when it was read recently.
-        Readers wanting the same blob at once share one fetch; it is shielded,
-        so one of them going away doesn't cancel it for the others."""
-        if not self.blob_cache_bytes:
-            return await self.transport.get(ref)
-        key = (ref.chat_id, ref.message_id)
+    def _chunk_row(self, node_id: str, idx: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM chunks WHERE node_id = ? AND idx = ?", (node_id, idx)).fetchone()
+
+    async def _read_chunk(self, file_key: bytes, node_id: str, idx: int, final: bool,
+                          lo: int, hi: int) -> AsyncIterator[bytes]:
+        """Bytes [lo, hi) of one chunk. Its row is read only now, so a chunk
+        rewritten since the download began is read from its new message; and
+        if the message goes away mid-read, the read carries on from the new
+        one, where it stopped."""
+        row = self._chunk_row(node_id, idx)
+        if row is None:
+            raise StorageError("chunk map is incomplete")
+        retried = False
+        while True:
+            try:
+                async with contextlib.aclosing(self._read_chunk_from(file_key, node_id, row, final, lo, hi)) as pieces:
+                    async for piece in pieces:
+                        lo += len(piece)
+                        yield piece
+                return
+            except crypto.BadKey:
+                raise
+            except Exception:
+                fresh = self._chunk_row(node_id, idx)
+                if retried or fresh is None or (fresh["chat_id"], fresh["message_id"]) == (row["chat_id"], row["message_id"]):
+                    raise
+                row, retried = fresh, True
+
+    async def _read_chunk_from(self, file_key: bytes, node_id: str, row: sqlite3.Row, final: bool,
+                               lo: int, hi: int) -> AsyncIterator[bytes]:
+        fmt, idx, packed = row["format"], row["idx"], row["pack_offset"] is not None
+        ref = BlobRef(row["chat_id"], row["message_id"], row["file_id"])
+        offset = row["pack_offset"] or 0
+        length = crypto.sealed_size(fmt, row["size"])
+        if fmt == 1:
+            # Sealed whole: nothing can go out before all of it is here.
+            blob = await self._chunk_blob(ref, offset, length, packed)
+            data = await asyncio.to_thread(crypto.decrypt_chunk, file_key, node_id, idx, final, blob)
+            if not packed:
+                self._reformat_soon(file_key, node_id, row, final, data)
+            yield data[lo:hi]
+            return
+
+        seg_size, stride = crypto.SEGMENT_SIZE, crypto.SEGMENT_STRIDE
+        segments = crypto.segment_count(row["size"])
+        open_segment = crypto.segment_opener(file_key, node_id, idx, final)
+        s0 = lo // seg_size
+        s1 = max(s0, (hi - 1) // seg_size)
+        a, b = s0 * stride, min((s1 + 1) * stride, length)   # those segments, in the chunk
+        key = (ref.chat_id, ref.message_id, offset)
+        blob = self._cached_blob(key)
+        if blob is None and key in self._blob_fetches:   # fetch_ahead is bringing it
+            try:
+                blob = await asyncio.shield(self._blob_fetches[key])
+            except Exception:
+                blob = None   # it failed: fetch what this reader needs itself
+        if blob is None and not self.transport.ranges:
+            blob = await self._chunk_blob(ref, offset, length, packed)
+        keep: list[bytes] | None = None
+        if blob is not None:
+            source = _just(blob[a:b])
+        else:
+            source = self.transport.stream(ref, offset + a, offset + b)
+            if a == 0 and b == length and length <= self.blob_cache_bytes:
+                keep = []   # the whole chunk is coming anyway: keep it for the next reader
+
+        buf = bytearray()
+        seg = s0
+        async with contextlib.aclosing(source):
+            async for piece in source:
+                if keep is not None:
+                    keep.append(piece)
+                buf += piece
+                while seg <= s1:
+                    need = min(stride, length - seg * stride)
+                    if len(buf) < need:
+                        break
+                    plain = open_segment(seg, seg == segments - 1, bytes(buf[:need]))
+                    del buf[:need]
+                    at = seg * seg_size
+                    yield plain[max(lo - at, 0):hi - at]
+                    seg += 1
+        if seg <= s1:
+            raise crypto.BadKey("chunk is shorter than recorded")
+        if keep is not None:
+            self._remember_blob(key, b"".join(keep))
+
+    def _cached_blob(self, key: tuple[str, int, int]) -> bytes | None:
         blob = self._blobs.get(key)
         if blob is not None:
             self._blobs.move_to_end(key)
-            return blob
-        return await asyncio.shield(self._fetch_blob(ref))
+        return blob
 
-    def _fetch_blob(self, ref: BlobRef) -> asyncio.Future[bytes]:
-        key = (ref.chat_id, ref.message_id)
+    async def _chunk_blob(self, ref: BlobRef, offset: int, length: int, packed: bool) -> bytes:
+        """One chunk's encrypted bytes, whole, from memory when it was read
+        recently. Readers wanting the same chunk at once share one fetch; it
+        is shielded, so one of them going away doesn't cancel it for the others."""
+        blob = self._cached_blob((ref.chat_id, ref.message_id, offset))
+        if blob is not None:
+            return blob
+        if not self.blob_cache_bytes:
+            return await self._fetch_chunk(ref, offset, length, packed)
+        return await asyncio.shield(self._start_fetch(ref, offset, length, packed))
+
+    async def _fetch_chunk(self, ref: BlobRef, offset: int, length: int, packed: bool) -> bytes:
+        """A chunk that shares its message is fetched alone when the transport
+        takes ranges, instead of the whole pack."""
+        if packed and self.transport.ranges:
+            return await self.transport.get_range(ref, offset, offset + length)
+        blob = await self.transport.get(ref)
+        return blob[offset:offset + length] if packed else blob
+
+    def _start_fetch(self, ref: BlobRef, offset: int, length: int, packed: bool) -> asyncio.Future[bytes]:
+        key = (ref.chat_id, ref.message_id, offset)
         fetch = self._blob_fetches.get(key)
         if fetch is None:
-            fetch = asyncio.ensure_future(self.transport.get(ref))
+            fetch = asyncio.ensure_future(self._fetch_chunk(ref, offset, length, packed))
             self._blob_fetches[key] = fetch
             fetch.add_done_callback(lambda f: self._blob_fetched(key, f))
         return fetch
@@ -1064,26 +1197,177 @@ class Storage:
         node = self._node(drive, node_id)
         if node["kind"] != "file" or node["state"] != "ready" or node_id in self._waiting:
             return
-        if self.blob_cache_bytes < 2 * (node["chunk_size"] + crypto.CHUNK_OVERHEAD):
+        if self.blob_cache_bytes < 2 * crypto.sealed_size(2, node["chunk_size"]):
             return
-        row = self.conn.execute("SELECT * FROM chunks WHERE node_id = ? AND idx = ?",
-                                (node_id, offset // node["chunk_size"])).fetchone()
-        if row is None or (row["chat_id"], row["message_id"]) in self._blobs:
+        row = self._chunk_row(node_id, offset // node["chunk_size"])
+        if row is None:
             return
-        self._fetch_blob(BlobRef(row["chat_id"], row["message_id"], row["file_id"]))
+        key = (row["chat_id"], row["message_id"], row["pack_offset"] or 0)
+        if key in self._blobs:
+            return
+        self._start_fetch(BlobRef(row["chat_id"], row["message_id"], row["file_id"]), key[2],
+                          crypto.sealed_size(row["format"], row["size"]), row["pack_offset"] is not None)
 
-    def _blob_fetched(self, key: tuple[str, int], fetch: asyncio.Future[bytes]) -> None:
+    def _blob_fetched(self, key: tuple[str, int, int], fetch: asyncio.Future[bytes]) -> None:
         self._blob_fetches.pop(key, None)
         if fetch.cancelled() or fetch.exception() is not None:
             return  # the waiters see the error; exception() marks it as retrieved
-        blob = fetch.result()
-        if len(blob) > self.blob_cache_bytes:
+        self._remember_blob(key, fetch.result())
+
+    def _remember_blob(self, key: tuple[str, int, int], blob: bytes) -> None:
+        if len(blob) > self.blob_cache_bytes or key in self._blobs:
             return
         self._blobs[key] = blob
         self._blob_total += len(blob)
         while self._blob_total > self.blob_cache_bytes:
             _, old = self._blobs.popitem(last=False)
             self._blob_total -= len(old)
+
+    def _forget_blobs(self, messages: set[tuple[str, int]]) -> None:
+        for key in [k for k in self._blobs if k[:2] in messages]:
+            self._blob_total -= len(self._blobs.pop(key))
+
+    # --- reformatting ---------------------------------------------------------
+    #
+    # Rewrites format 1 chunks as format 2, one at a time. Chunks that share a
+    # message with other small files are left as they are: rewriting one
+    # would mean rewriting its whole pack, and being small they cost little
+    # to read whole.
+
+    def legacy_count(self, drive: Drive) -> int:
+        """Format 1 chunks in the drive that can be rewritten."""
+        return self.conn.execute(
+            f"SELECT COUNT(*) FROM chunks c JOIN nodes n ON n.id = c.node_id "
+            f"WHERE n.drive_id = ? AND n.state = 'ready' AND {_LEGACY}", (drive.id,)).fetchone()[0]
+
+    def legacy_chunks(self, drive: Drive, node_ids: list[str] | None = None) -> list[tuple[str, int]]:
+        """(node id, idx) of the format 1 chunks that can be rewritten in the
+        given files and everything under the given folders, or the whole
+        drive, file by file."""
+        if node_ids is None:
+            rows = self.conn.execute(
+                f"SELECT c.node_id, c.idx FROM chunks c JOIN nodes n ON n.id = c.node_id "
+                f"WHERE n.drive_id = ? AND n.state = 'ready' AND {_LEGACY} "
+                f"ORDER BY n.rowid, c.idx", (drive.id,)).fetchall()
+            return [(r["node_id"], r["idx"]) for r in rows]
+        files: list[str] = []
+        for node_id in dict.fromkeys(node_ids):
+            entry = self.stat(drive, node_id)
+            files += [e.id for e in self.files_under(drive, node_id)] if entry.kind == "dir" else [node_id]
+        found = []
+        for node_id in dict.fromkeys(files):
+            found += [(node_id, r["idx"]) for r in self.conn.execute(
+                f"SELECT c.idx FROM chunks c WHERE c.node_id = ? AND {_LEGACY} ORDER BY c.idx",
+                (node_id,))]
+        return found
+
+    def chunk_formats(self, drive: Drive, node_id: str) -> dict:
+        """How a file's chunks are stored: how many there are, how many are in
+        format 1 and can be rewritten, and how many are in format 1 in a pack."""
+        entry = self.stat(drive, node_id)
+        if entry.kind != "file":
+            raise StorageError("not a file")
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS chunks, "
+            "COALESCE(SUM(format = 1 AND pack_offset IS NULL), 0) AS legacy, "
+            "COALESCE(SUM(format = 1 AND pack_offset IS NOT NULL), 0) AS packed "
+            "FROM chunks WHERE node_id = ?", (node_id,)).fetchone()
+        if row["chunks"] == 0:   # still on local disk, waiting for its pack
+            waiting = self._waiting.get(node_id)
+            fmt = waiting.format if waiting else 2
+            return {"chunks": 1, "legacy": 0, "packed": int(fmt == 1)}
+        return {"chunks": row["chunks"], "legacy": row["legacy"], "packed": row["packed"]}
+
+    def file_key(self, drive: Drive, node_id: str) -> bytes:
+        return self._file_key(drive, node_id)
+
+    async def reformat_chunk(self, file_key: bytes, node_id: str, idx: int) -> bool:
+        """Rewrites one format 1 chunk as format 2. False when there was
+        nothing to do: the chunk is gone, already rewritten, or in a pack."""
+        row = self._chunk_row(node_id, idx)
+        if row is None or row["format"] != 1 or row["pack_offset"] is not None:
+            return False
+        node = self.conn.execute("SELECT size, chunk_size FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        if node is None:
+            return False
+        final = idx == max(1, -(-node["size"] // node["chunk_size"])) - 1
+        ref = BlobRef(row["chat_id"], row["message_id"], row["file_id"])
+        # Not through the chunk cache: a drive's worth would push out what people are reading.
+        blob = self._cached_blob((ref.chat_id, ref.message_id, 0))
+        if blob is None:
+            blob = await self.transport.get(ref)
+        data = await asyncio.to_thread(crypto.decrypt_chunk, file_key, node_id, idx, final, blob)
+        return await self._replace_chunk(file_key, node_id, row, final, data)
+
+    def _reformat_soon(self, file_key: bytes, node_id: str, row: sqlite3.Row, final: bool, data: bytes) -> None:
+        """With reformat_on_read: a format 1 chunk was just read and checked,
+        so its plaintext is here; rewrite it in the background, at no cost to
+        the reader. At most two wait at once, as each holds a whole chunk."""
+        key = (node_id, row["idx"])
+        if not self.reformat_on_read or key in self._reformat_pending or len(self._reformat_pending) >= 2:
+            return
+        self._reformat_pending.add(key)
+
+        async def run():
+            try:
+                await self._replace_chunk(file_key, node_id, row, final, data)
+            except Exception:
+                log.warning("could not rewrite chunk %d of %s in the new format", row["idx"], node_id, exc_info=True)
+            finally:
+                self._reformat_pending.discard(key)
+        task = asyncio.create_task(run())
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _replace_chunk(self, file_key: bytes, node_id: str, row: sqlite3.Row, final: bool,
+                             data: bytes) -> bool:
+        """`data` is the chunk's plaintext, already checked against `row`.
+        Sends it as format 2 and points the chunk at the new message, unless
+        the chunk changed or went away meanwhile. The old message is retired:
+        deleted after the next snapshot (see backup)."""
+        async with self._reformat_gate:
+            now = self._chunk_row(node_id, row["idx"])
+            if now is None or now["format"] != 1 or now["message_id"] != row["message_id"]:
+                return False
+            blob = await asyncio.to_thread(crypto.encrypt_segments, file_key, node_id, row["idx"], final, data)
+            ref = await self.transport.put(blob)
+            old = (row["chat_id"], row["message_id"])
+            with self.conn:
+                swapped = self.conn.execute(
+                    "UPDATE chunks SET chat_id = ?, message_id = ?, file_id = ?, format = 2 "
+                    "WHERE node_id = ? AND idx = ? AND chat_id = ? AND message_id = ? "
+                    "AND format = 1 AND pack_offset IS NULL",
+                    (ref.chat_id, ref.message_id, ref.file_id, node_id, row["idx"], *old)).rowcount == 1
+                if swapped and self._message_unused(old):
+                    self.conn.execute("INSERT INTO retired (chat_id, message_id, file_id) VALUES (?, ?, ?)",
+                                      (*old, row["file_id"]))
+            if not swapped:   # deleted while it was sent
+                await self.discard([ref])
+                return False
+            self._forget_blobs({old})
+            self.on_change()
+            return True
+
+    def retired_count(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM retired").fetchone()[0]
+
+    async def _delete_retired(self, upto: int) -> None:
+        """Deletes the retired messages up to id `upto`: a snapshot taken after
+        them is in the channel now, so nothing can point at them again."""
+        rows = self.conn.execute("SELECT * FROM retired WHERE id <= ?", (upto,)).fetchall()
+        refs = [BlobRef(r["chat_id"], r["message_id"], r["file_id"]) for r in rows
+                if self._message_unused((r["chat_id"], r["message_id"]))]
+        with self.conn:
+            self.conn.execute("DELETE FROM retired WHERE id <= ?", (upto,))
+        await self.discard(refs)
+
+    async def stop_reformatting(self) -> None:
+        """Before shutting down: stops chunks waiting to be rewritten after a
+        read. Each one stopped is simply rewritten next time, if at all."""
+        for task in list(self._background):
+            task.cancel()
+        if self._background:
+            await asyncio.gather(*self._background, return_exceptions=True)
 
     # --- deleting -----------------------------------------------------------
 
@@ -1158,10 +1442,7 @@ class Storage:
         logged, never raised."""
         if not refs:
             return
-        for ref in refs:
-            blob = self._blobs.pop((ref.chat_id, ref.message_id), None)
-            if blob is not None:
-                self._blob_total -= len(blob)
+        self._forget_blobs({(ref.chat_id, ref.message_id) for ref in refs})
         try:
             await self.transport.delete_many(refs)
         except Exception:
@@ -1500,10 +1781,15 @@ class Storage:
             await self.flush_packs()
         except Exception:
             log.warning("small files not sent yet are left out of this snapshot", exc_info=True)
+        # Messages retired before the snapshot is taken aren't in it; with
+        # no await between the two, none can slip in unseen.
+        retired_upto = self.conn.execute("SELECT MAX(id) FROM retired").fetchone()[0]
         blob = crypto.seal_snapshot(db.snapshot(self.conn), self.backup_passphrase)
         if len(blob) > self.transport.max_blob_size:
             raise StorageError("database snapshot is too large for a single message")
         await self.transport.put_snapshot(blob)
+        if retired_upto is not None:
+            await self._delete_retired(retired_upto)
         return len(blob)
 
 

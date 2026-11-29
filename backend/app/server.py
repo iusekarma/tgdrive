@@ -25,6 +25,7 @@ from . import crypto, db, thumbs
 from .backup import BackupScheduler
 from .config import Config
 from .httprange import RangeNotSatisfiable, parse_range
+from .reformat import Reformatter
 from .sessions import LoginThrottle, Session, Sessions
 from .storage import (Conflict, Drive, Gone, NoSnapshot, NotFound, NoVault, Storage, StorageError,
                       TransportUnavailable, UploadState, restore_database)
@@ -202,6 +203,11 @@ class NodeRename(BaseModel):
 
 class NodesRename(BaseModel):
     items: Annotated[list[NodeRename], Field(min_length=1, max_length=10_000)]
+
+
+class ReformatStart(BaseModel):
+    #: Files and folders (everything under them); none means the whole drive.
+    ids: list[str] | None = Field(default=None, max_length=10000)
 
 
 class ZipCreate(BaseModel):
@@ -745,11 +751,57 @@ async def download_file(node_id: str, request: Request, inline: bool = False,
         first = b""
 
     async def body():
-        yield first
-        async for piece in stream:
-            yield piece
+        try:
+            yield first
+            async for piece in stream:
+                yield piece
+        finally:
+            await stream.aclose()   # a client that went away stops the fetch from Telegram too
 
     return StreamingResponse(body(), status_code=206 if rng else 200, media_type=media, headers=headers)
+
+
+@router.get("/drives/{name}/files/{node_id}/chunks")
+async def chunk_formats(node_id: str, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    """How the file is stored: `chunks` in all, `legacy` of them in the old
+    format that can be rewritten, and `packed` in the old format but sharing
+    a message with other small files, which are left as they are."""
+    return store.chunk_formats(drive, node_id)
+
+
+@router.get("/drives/{name}/reformat")
+async def reformat_status(request: Request, drive: Drive = Depends(unlocked_drive),
+                          store: Storage = Depends(get_store)):
+    """`legacy` is how many chunks in the drive are still in the old format
+    and can be rewritten; `job` the rewriting in progress, or the last one."""
+    return {"legacy": store.legacy_count(drive), "job": request.app.state.reformat.status(drive)}
+
+
+@router.post("/drives/{name}/reformat")
+async def start_reformat(body: ReformatStart, request: Request, drive: Drive = Depends(unlocked_drive),
+                         store: Storage = Depends(get_store)):
+    """Rewrites the old-format chunks of the given items, or the whole drive,
+    in the background. Adds to a job already running."""
+    job = request.app.state.reformat.add(drive, body.ids)
+    return {"legacy": store.legacy_count(drive), "job": job}
+
+
+@router.post("/drives/{name}/reformat/pause")
+async def pause_reformat(request: Request, drive: Drive = Depends(unlocked_drive),
+                         store: Storage = Depends(get_store)):
+    return {"legacy": store.legacy_count(drive), "job": request.app.state.reformat.pause(drive)}
+
+
+@router.post("/drives/{name}/reformat/resume")
+async def resume_reformat(request: Request, drive: Drive = Depends(unlocked_drive),
+                          store: Storage = Depends(get_store)):
+    return {"legacy": store.legacy_count(drive), "job": request.app.state.reformat.resume(drive)}
+
+
+@router.delete("/drives/{name}/reformat", status_code=204)
+async def cancel_reformat(request: Request, drive: Drive = Depends(unlocked_drive)):
+    request.app.state.reformat.cancel(drive)
+    return Response(status_code=204)
 
 
 def _unique(name: str, taken: set[str]) -> str:
@@ -977,7 +1029,7 @@ async def lifespan(app: FastAPI):
                     thumb_cache_bytes=cfg.thumb_cache_mb * 1024 * 1024 if cfg.thumb_cache_mb else None,
                     blob_cache_bytes=cfg.chunk_cache_mb * 1024 * 1024,
                     pack_dir=cfg.pack_dir, pack_max_file=cfg.pack_max_file, pack_wait=cfg.pack_wait,
-                    thumb_pack_wait=cfg.thumb_pack_wait)
+                    thumb_pack_wait=cfg.thumb_pack_wait, reformat_on_read=cfg.reformat_on_read)
     removed = await store.cleanup_incomplete()
     if removed:
         log.info("removed %d interrupted upload(s)", removed)
@@ -993,6 +1045,8 @@ async def lifespan(app: FastAPI):
     backup = BackupScheduler(store.backup, debounce=cfg.backup_debounce)
     backup.start()
     store.on_change = backup.mark_dirty
+    if store.retired_count():
+        backup.mark_dirty()   # replaced messages left over: they go after the next snapshot
 
     async def expire_uploads():
         while True:
@@ -1010,10 +1064,13 @@ async def lifespan(app: FastAPI):
     app.state.throttle = LoginThrottle()
     app.state.uploads = UploadQueue()
     app.state.discards = set()
+    app.state.reformat = Reformatter(store)
     try:
         yield
     finally:
         expiry.cancel()
+        await app.state.reformat.stop()
+        await store.stop_reformatting()
         if app.state.discards:
             await asyncio.gather(*app.state.discards, return_exceptions=True)
         await store.stop_packing()

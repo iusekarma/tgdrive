@@ -425,7 +425,9 @@ The file browser for one drive and folder.
 - **Details**: each item's menu has **Details**, which opens
   `DetailsDialog`. On wide screens the panel button in the top bar
   shows `DetailsPanel` (remembered in `localStorage`): the one selected item,
-  totals for several, or the folder when nothing is selected.
+  totals for several, or the folder when nothing is selected. A file's
+  **Storage** row (`["chunks", drive, id]`) says whether it is in the old
+  format, with **Rewrite** to queue just that file.
 
 ## components/Sidebar.tsx
 
@@ -453,6 +455,7 @@ mouse), which leaves the drive first if it is being viewed.
 | `MasterPasswordDialog` | Change the master password |
 | `DeleteDriveDialog` | Type the drive's password (or the master password) to delete it |
 | `WebDavDialog` | WebDAV on or off for a drive. Turning it on (or making a new password) asks for the drive's password, or the master password, and a read-only choice, then shows the address, user name and generated password once. Warns when the page is on plain HTTP away from localhost. Reads `["webdav", drive]` |
+| `ReformatDialog` | **Storage format** in the drive's menu: how many chunks are still in the old format, and rewriting them all, with progress, pause, resume and stop. The work runs on the server, so the dialog can be closed. Polls `["reformat", drive]` every second while it runs |
 | `CopyButton` | Copies text and says "Copied" for two seconds; used by the recovery key and WebDAV dialogs |
 
 ## components/fileDialogs.tsx

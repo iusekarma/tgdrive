@@ -1,0 +1,493 @@
+"""Chunks sealed in segments (format 2): streaming, range reads, files with
+old (format 1) chunks, rewriting them, and the Telegram range stream."""
+import asyncio
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import httpx
+
+from app import crypto, db
+from app.reformat import Reformatter
+from app.storage import Storage, StorageError
+from app.transport import BlobRef
+from app.transport.local import LocalTransport
+from app.transport.telegram import TelegramTransport
+
+crypto.KDF_PARAMS = {"alg": "argon2id", "t": 1, "m_kib": 64, "p": 1}  # fast, tests only
+SEG = crypto.SEGMENT_SIZE
+STRIDE = crypto.SEGMENT_STRIDE
+CHUNK = 3 * SEG + 1000   # four segments, the last short
+
+
+async def gen(data: bytes, block: int = 50_000):
+    for i in range(0, len(data), block):
+        yield data[i:i + block]
+
+
+class RangedTransport(LocalTransport):
+    """Takes ranges like Telegram's file server, in small pieces, and records what was asked."""
+    ranges = True
+    piece = 10_000
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.gets: list[int] = []
+        self.streams: list[tuple[int, int, int]] = []   # (message id, start, end)
+        self.gate: asyncio.Event | None = None          # when set up, holds back all but the first piece
+
+    async def get(self, ref):
+        self.gets.append(ref.message_id)
+        return await super().get(ref)
+
+    async def stream(self, ref, start, end):
+        self.streams.append((ref.message_id, start, end))
+        with open(self._path(ref.message_id), "rb") as f:
+            f.seek(start)
+            data = f.read(end - start)
+        for i in range(0, len(data), self.piece):
+            if i and self.gate is not None:
+                await self.gate.wait()
+            yield data[i:i + self.piece]
+
+
+class SegmentCryptoTest(unittest.TestCase):
+    key = os.urandom(32)
+
+    def test_roundtrip_and_size(self):
+        for n in (0, 1, SEG - 1, SEG, SEG + 1, 3 * SEG + 5):
+            data = os.urandom(n)
+            blob = crypto.encrypt_segments(self.key, "n", 2, True, data)
+            self.assertEqual(len(blob), crypto.sealed_size(2, n))
+            self.assertEqual(crypto.decrypt_segments(self.key, "n", 2, True, blob), data)
+            self.assertEqual(crypto.open_chunk(2, self.key, "n", 2, True, blob), data)
+        self.assertEqual(crypto.sealed_size(1, 100), 100 + crypto.CHUNK_OVERHEAD)
+
+    def test_tampering_is_detected(self):
+        data = os.urandom(3 * SEG + 5)
+        blob = crypto.encrypt_segments(self.key, "n", 0, True, data)
+        segs = [blob[i:i + STRIDE] for i in range(0, len(blob), STRIDE)]
+        bad = {
+            "bit flip": blob[:100] + bytes([blob[100] ^ 1]) + blob[101:],
+            "last segment dropped": b"".join(segs[:-1]),
+            "segments swapped": segs[1] + segs[0] + b"".join(segs[2:]),
+            "extra segment": blob + segs[0],
+        }
+        for what, tampered in bad.items():
+            with self.assertRaises(crypto.BadKey, msg=what):
+                crypto.decrypt_segments(self.key, "n", 0, True, tampered)
+        for args in (("m", 0, True), ("n", 1, True), ("n", 0, False)):   # another file, place, or not last
+            with self.assertRaises(crypto.BadKey):
+                crypto.decrypt_segments(self.key, *args, blob)
+        # The two formats can't be passed off as each other.
+        with self.assertRaises(crypto.BadKey):
+            crypto.decrypt_chunk(self.key, "n", 0, True, crypto.encrypt_segments(self.key, "n", 0, True, b"x"))
+        with self.assertRaises(crypto.BadKey):
+            crypto.decrypt_segments(self.key, "n", 0, True, crypto.encrypt_chunk(self.key, "n", 0, True, b"x"))
+
+
+class StoreCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.blobs = os.path.join(self.tmp.name, "blobs")
+        self.pending = os.path.join(self.tmp.name, "pending")
+        self.db_path = os.path.join(self.tmp.name, "a.db")
+        self.transport = RangedTransport(self.blobs)
+        self.store = self.make_store(db.connect(self.db_path))
+        self.vault, _ = await self.store.setup_vault("master-pw")
+        self.drive, _ = await self.store.create_drive(self.vault, "main", None)
+
+    def make_store(self, conn, **kw):
+        return Storage(conn, self.transport, chunk_size=CHUNK, **kw)
+
+    async def asyncTearDown(self):
+        await self.store.stop_reformatting()
+        await self.store.stop_packing()
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def messages(self):
+        return sorted(int(f[:-4]) for f in os.listdir(self.blobs) if f.endswith(".bin"))
+
+    def rows(self, nid):
+        return self.store.conn.execute("SELECT * FROM chunks WHERE node_id = ? ORDER BY idx", (nid,)).fetchall()
+
+    async def read(self, nid, start=0, end=None):
+        return b"".join([c async for c in self.store.download(self.drive, nid, start, end)])
+
+    async def upload(self, name, data, parent=None):
+        return await self.store.upload(self.drive, parent, name, gen(data))
+
+    async def legacy_upload(self, name, data, parent=None):
+        """A file as a version before segments would have stored it."""
+        with mock.patch.object(crypto, "encrypt_segments", crypto.encrypt_chunk):
+            nid = await self.upload(name, data, parent)
+        with self.store.conn:
+            self.store.conn.execute("UPDATE chunks SET format = 1 WHERE node_id = ?", (nid,))
+        return nid
+
+
+class SegmentedReadTest(StoreCase):
+    async def test_ranges_fetch_only_their_segments(self):
+        data = os.urandom(2 * CHUNK + 7)
+        nid = await self.upload("f", data)
+        self.assertEqual([r["format"] for r in self.rows(nid)], [2, 2, 2])
+        n = len(data)
+        cases = [(0, n), (0, 1), (SEG - 1, SEG + 1), (SEG, 2 * SEG), (CHUNK - 3, CHUNK + 3),
+                 (CHUNK + 3 * SEG, 2 * CHUNK), (n - 1, n), (5, 5), (n, n)]
+        for start, end in cases:
+            self.assertEqual(await self.read(nid, start, end), data[start:end], (start, end))
+
+        msg = self.rows(nid)[0]["message_id"]
+        self.transport.streams.clear()
+        self.assertEqual(await self.read(nid, SEG + 10, SEG + 20), data[SEG + 10:SEG + 20])
+        self.assertEqual(self.transport.streams, [(msg, STRIDE, 2 * STRIDE)])   # the second segment alone
+        self.transport.streams.clear()
+        await self.read(nid, SEG - 1, 2 * SEG + 1)                               # three segments
+        self.assertEqual(self.transport.streams, [(msg, 0, 3 * STRIDE)])
+        self.assertEqual(self.transport.gets, [])
+
+    async def test_pieces_go_out_before_the_chunk_has_arrived(self):
+        data = os.urandom(CHUNK)
+        nid = await self.upload("f", data)
+        self.transport.gate = asyncio.Event()   # only the first 10 kB arrive for now
+        self.transport.piece = STRIDE           # a segment per piece
+        stream = self.store.download(self.drive, nid)
+        first = await asyncio.wait_for(anext(stream), 1)
+        self.assertEqual(first, data[:SEG])
+        self.transport.gate.set()
+        rest = b"".join([c async for c in stream])
+        self.assertEqual(first + rest, data)
+
+    async def test_whole_chunk_is_kept_for_the_next_reader(self):
+        self.store.blob_cache_bytes = 2 * crypto.sealed_size(2, CHUNK)
+        data = os.urandom(CHUNK)
+        nid = await self.upload("f", data)
+        await self.read(nid, 10, 20)                 # part: not kept
+        await self.read(nid)                         # whole: kept
+        self.transport.streams.clear()
+        self.assertEqual(await self.read(nid, SEG, SEG + 5), data[SEG:SEG + 5])
+        self.assertEqual(self.transport.streams, [])
+        await self.store.delete(self.drive, nid)
+        self.assertEqual((len(self.store._blobs), self.store._blob_total), (0, 0))
+
+    async def test_fetch_ahead_is_shared_with_the_reader(self):
+        self.store.blob_cache_bytes = 2 * crypto.sealed_size(2, CHUNK)
+        data = os.urandom(2 * CHUNK)
+        nid = await self.upload("f", data)
+        self.store.fetch_ahead(self.drive, nid, CHUNK)
+        self.assertEqual(await self.read(nid, CHUNK + 5, CHUNK + 9), data[CHUNK + 5:CHUNK + 9])
+        self.assertEqual((len(self.transport.gets), self.transport.streams), (1, []))
+
+    async def test_damage_fails_where_it_is(self):
+        data = os.urandom(CHUNK)
+        nid = await self.upload("f", data)
+        path = Path(self.blobs, f"{self.rows(nid)[0]['message_id']}.bin")
+        blob = path.read_bytes()
+        at = 2 * STRIDE + 100                        # inside the third segment
+        path.write_bytes(blob[:at] + bytes([blob[at] ^ 1]) + blob[at + 1:])
+        self.assertEqual(await self.read(nid, 0, 2 * SEG), data[:2 * SEG])   # the rest still reads
+        with self.assertRaises(crypto.BadKey):
+            await self.read(nid)
+        path.write_bytes(blob[:-1])                  # cut short
+        with self.assertRaises(crypto.BadKey):
+            await self.read(nid, CHUNK - 10, CHUNK)
+
+    async def test_packed_file_fetches_only_its_part(self):
+        self.store = self.make_store(self.store.conn, pack_dir=self.pending, pack_max_file=5000, pack_wait=60)
+        files = {f"f{i}": os.urandom(n) for i, n in enumerate((0, 10, 4000))}
+        ids = {name: await self.upload(name, data) for name, data in files.items()}
+        await self.store.flush_packs()
+        rows = {name: self.rows(nid)[0] for name, nid in ids.items()}
+        self.assertEqual(len({r["message_id"] for r in rows.values()}), 1)
+        self.transport.streams.clear()
+        for name, nid in ids.items():
+            self.assertEqual(await self.read(nid), files[name])
+        self.assertEqual(sorted(self.transport.streams),
+                         sorted((r["message_id"], r["pack_offset"], r["pack_offset"] + r["pack_length"])
+                                for r in rows.values()))
+        self.assertEqual(self.transport.gets, [])
+
+    async def test_old_waiting_file_from_before_segments(self):
+        self.store = self.make_store(self.store.conn, pack_dir=self.pending, pack_max_file=5000, pack_wait=60)
+        data = os.urandom(300)
+        with mock.patch.object(crypto, "encrypt_segments", crypto.encrypt_chunk):
+            nid = await self.upload("a", data)
+        self.store.conn.close()   # a restart, into a version that names such files .chunk2
+        (name,) = os.listdir(self.pending)
+        os.rename(Path(self.pending, name), Path(self.pending, f"{nid}.chunk"))
+        self.store = self.make_store(db.connect(self.db_path), pack_dir=self.pending, pack_max_file=5000)
+        self.assertEqual(await self.store.resume_packs(), 1)
+        self.assertEqual(await self.read(nid), data)
+        await self.store.flush_packs()
+        self.assertEqual([(r["format"], r["pack_offset"]) for r in self.rows(nid)], [(1, 0)])
+        self.assertEqual(await self.read(nid), data)
+        self.assertEqual(self.store.chunk_formats(self.drive, nid), {"chunks": 1, "legacy": 0, "packed": 1})
+
+
+class ReformatTest(StoreCase):
+    async def test_mixed_formats_read_alike(self):
+        data = os.urandom(3 * CHUNK)
+        nid = await self.legacy_upload("f", data)
+        key = self.store.file_key(self.drive, nid)
+        self.assertTrue(await self.store.reformat_chunk(key, nid, 1))
+        self.assertEqual([r["format"] for r in self.rows(nid)], [1, 2, 1])
+        self.assertEqual(self.store.chunk_formats(self.drive, nid), {"chunks": 3, "legacy": 2, "packed": 0})
+        self.assertEqual(await self.read(nid), data)
+        for start, end in [(CHUNK - 5, CHUNK + 5), (2 * CHUNK - 5, 2 * CHUNK + 5), (CHUNK + SEG, CHUNK + SEG + 1)]:
+            self.assertEqual(await self.read(nid, start, end), data[start:end])
+        self.assertFalse(await self.store.reformat_chunk(key, nid, 1))   # done already
+        self.assertFalse(await self.store.reformat_chunk(key, nid, 9))   # no such chunk
+
+    async def test_old_message_goes_after_the_next_snapshot(self):
+        data = os.urandom(2 * CHUNK)
+        nid = await self.legacy_upload("f", data)
+        old = [r["message_id"] for r in self.rows(nid)]
+        changes = []
+        self.store.on_change = lambda: changes.append(1)
+        key = self.store.file_key(self.drive, nid)
+        for idx in (0, 1):
+            self.assertTrue(await self.store.reformat_chunk(key, nid, idx))
+        new = [r["message_id"] for r in self.rows(nid)]
+        self.assertTrue(changes)
+        self.assertTrue(set(old) <= set(self.messages()))     # still there: the snapshot may point at them
+        self.assertEqual(self.store.retired_count(), 2)
+
+        await self.store.backup()
+        self.assertEqual(self.store.retired_count(), 0)
+        self.assertFalse(set(old) & set(self.messages()))
+        self.assertTrue(set(new) <= set(self.messages()))
+        self.assertEqual(await self.read(nid), data)
+
+        # The snapshot now in the channel reads the file from the new messages.
+        restored = os.path.join(self.tmp.name, "restored.db")
+        db.restore(restored, crypto.open_snapshot(await self.transport.get_snapshot(), None))
+        fresh = Storage(db.connect(restored), self.transport, chunk_size=CHUNK)
+        drive = fresh.open_drive(await fresh.unlock_vault("master-pw"), "main")
+        self.assertEqual(b"".join([c async for c in fresh.download(drive, nid)]), data)
+        fresh.conn.close()
+
+    async def test_a_reader_that_held_the_old_message_carries_on(self):
+        data = os.urandom(2 * CHUNK)
+        nid = await self.legacy_upload("f", data)
+        old = self.rows(nid)[1]["message_id"]
+        real_get = self.transport.get
+        swapped = False
+
+        async def get(ref):
+            nonlocal swapped
+            if ref.message_id == old and not swapped:
+                # The reader has the old row in hand; the chunk is rewritten
+                # and its old message deleted before the reader gets to it.
+                swapped = True
+                await self.store.reformat_chunk(self.store.file_key(self.drive, nid), nid, 1)
+                await self.store.backup()
+            return await real_get(ref)
+
+        self.transport.get = get
+        self.assertEqual(await self.read(nid), data)
+        self.assertTrue(swapped)
+        self.assertNotIn(old, self.messages())
+
+    async def test_reformat_on_read(self):
+        data = os.urandom(2 * CHUNK)
+        nid = await self.legacy_upload("f", data)
+        self.store.reformat_on_read = True
+        self.assertEqual(await self.read(nid, 10, 20), data[10:20])   # chunk 0, read whole as it has to be
+        await asyncio.gather(*self.store._background)
+        self.assertEqual([r["format"] for r in self.rows(nid)], [2, 1])
+        self.assertEqual(await self.read(nid), data)
+        await asyncio.gather(*self.store._background)
+        self.assertEqual([r["format"] for r in self.rows(nid)], [2, 2])
+        self.assertEqual(self.store.retired_count(), 2)
+
+    async def test_file_deleted_while_its_chunk_is_sent(self):
+        data = os.urandom(CHUNK)
+        nid = await self.legacy_upload("f", data)
+        key = self.store.file_key(self.drive, nid)
+        real_put = self.transport.put
+
+        async def put(blob):
+            ref = await real_put(blob)
+            await self.store.delete(self.drive, nid)
+            return ref
+
+        self.transport.put = put
+        self.assertFalse(await self.store.reformat_chunk(key, nid, 0))
+        self.assertEqual((self.messages(), self.store.retired_count()), ([], 0))
+
+    async def test_what_needs_rewriting(self):
+        folder = self.store.mkdir(self.drive, None, "docs")
+        a = await self.legacy_upload("a", os.urandom(2 * CHUNK), folder)
+        b = await self.legacy_upload("b", os.urandom(10))
+        c = await self.upload("c", os.urandom(CHUNK))
+        self.assertEqual(self.store.legacy_count(self.drive), 3)
+        self.assertEqual(self.store.legacy_chunks(self.drive), [(a, 0), (a, 1), (b, 0)])
+        self.assertEqual(self.store.legacy_chunks(self.drive, [folder]), [(a, 0), (a, 1)])
+        self.assertEqual(self.store.legacy_chunks(self.drive, [b, c, b]), [(b, 0)])
+        self.assertEqual(self.store.chunk_formats(self.drive, c), {"chunks": 1, "legacy": 0, "packed": 0})
+        with self.assertRaises(StorageError):
+            self.store.chunk_formats(self.drive, folder)
+
+
+class ReformatJobTest(StoreCase):
+    async def test_whole_drive(self):
+        files = {name: os.urandom(n) for name, n in (("a", 2 * CHUNK), ("b", 100))}
+        ids = {name: await self.legacy_upload(name, data) for name, data in files.items()}
+        jobs = Reformatter(self.store)
+        self.assertIsNone(jobs.status(self.drive))
+        status = jobs.add(self.drive)
+        self.assertEqual((status["total"], status["state"]), (3, "running"))
+        self.assertEqual(jobs.add(self.drive)["total"], 3)   # nothing new to add
+        await jobs.jobs[self.drive.id].task
+        status = jobs.status(self.drive)
+        self.assertEqual((status["state"], status["done"], status["left"]), ("done", 3, 0))
+        self.assertEqual(self.store.legacy_count(self.drive), 0)
+        self.assertEqual(jobs.jobs[self.drive.id].keys, {})
+        for name, nid in ids.items():
+            self.assertEqual(await self.read(nid), files[name])
+
+    async def test_pauses_when_telegram_fails_and_resumes(self):
+        nid = await self.legacy_upload("a", os.urandom(2 * CHUNK))
+        real_put = self.transport.put
+        self.transport.put = mock.AsyncMock(side_effect=RuntimeError("telegram is down"))
+        jobs = Reformatter(self.store)
+        jobs.add(self.drive, [nid])
+        await jobs.jobs[self.drive.id].task
+        status = jobs.status(self.drive)
+        self.assertEqual((status["state"], status["done"], status["left"]), ("paused", 0, 2))
+        self.assertIn("telegram is down", status["error"])
+
+        self.transport.put = real_put
+        jobs.resume(self.drive)
+        await jobs.jobs[self.drive.id].task
+        status = jobs.status(self.drive)
+        self.assertEqual((status["state"], status["done"], status["error"]), ("done", 2, None))
+
+    async def test_pause_cancel_and_damaged_chunks(self):
+        a = await self.legacy_upload("a", os.urandom(3 * CHUNK))
+        jobs = Reformatter(self.store)
+        jobs.add(self.drive)
+        jobs.pause(self.drive)                     # before it got to the first chunk
+        await jobs.jobs[self.drive.id].task
+        self.assertEqual(jobs.status(self.drive)["state"], "paused")
+        self.assertEqual(self.store.legacy_count(self.drive), 3)
+
+        path = Path(self.blobs, f"{self.rows(a)[1]['message_id']}.bin")
+        path.write_bytes(path.read_bytes()[:-1] + b"\0")
+        jobs.resume(self.drive)
+        await jobs.jobs[self.drive.id].task
+        status = jobs.status(self.drive)
+        self.assertEqual((status["done"], status["failed"], status["state"]), (2, 1, "done"))
+        self.assertEqual([r["format"] for r in self.rows(a)], [2, 1, 2])   # the damaged one is left
+
+        jobs.cancel(self.drive)
+        self.assertIsNone(jobs.status(self.drive))
+
+
+class TelegramStreamTest(unittest.IsolatedAsyncioTestCase):
+    """The range stream against a fake Bot API."""
+
+    def make(self, handler):
+        t = TelegramTransport("123:abc", "-100")
+        t._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        return t
+
+    async def test_ranges_resume_and_link_reuse(self):
+        blob = os.urandom(50_000)
+        calls = {"getFile": 0, "ranges": []}
+        short = {"once": True}
+
+        def handler(request: httpx.Request):
+            if request.url.path.endswith("/getFile"):
+                calls["getFile"] += 1
+                return httpx.Response(200, json={"ok": True, "result": {"file_path": "documents/x.bin"}})
+            rng = request.headers["range"].removeprefix("bytes=")
+            start, end = (int(x) for x in rng.split("-"))
+            calls["ranges"].append((start, end))
+            body = blob[start:end + 1]
+            if short["once"]:            # the connection drops part-way, once
+                short["once"] = False
+                body = body[:1000]
+            return httpx.Response(206, content=body)
+
+        t = self.make(handler)
+        ref = BlobRef("-100", 1, "file-1")
+        with mock.patch("app.transport.telegram.asyncio.sleep", mock.AsyncMock()):
+            got = b"".join([p async for p in t.stream(ref, 100, 20_100)])
+        self.assertEqual(got, blob[100:20_100])
+        self.assertEqual(calls["ranges"], [(100, 20_099), (1100, 20_099)])   # picked up where it stopped
+        self.assertEqual(await t.get_range(ref, 0, 10), blob[:10])
+        self.assertEqual(calls["getFile"], 2)   # once more after the failure, then the link is reused
+        await t.close()
+
+    async def test_range_ignored(self):
+        blob = os.urandom(5000)
+
+        def handler(request: httpx.Request):
+            if request.url.path.endswith("/getFile"):
+                return httpx.Response(200, json={"ok": True, "result": {"file_path": "documents/x.bin"}})
+            return httpx.Response(200, content=blob)   # a server that sends it all
+
+        t = self.make(handler)
+        self.assertEqual(await t.get_range(BlobRef("-100", 1, "f"), 1234, 4000), blob[1234:4000])
+        await t.close()
+
+
+try:
+    from fastapi.testclient import TestClient
+except ImportError:   # pragma: no cover
+    TestClient = None
+
+
+@unittest.skipIf(TestClient is None, "fastapi is not installed")
+class ReformatApiTest(unittest.TestCase):
+    def setUp(self):
+        from app.config import Config
+        from app.server import create_app
+        self.tmp = tempfile.TemporaryDirectory()
+        cfg = Config(
+            db_path=os.path.join(self.tmp.name, "db", "t.db"), transport="local",
+            bot_token=None, chat_id=None, local_dir=os.path.join(self.tmp.name, "blobs"),
+            backup_passphrase=None, chunk_size=CHUNK, backup_debounce=0.05, reformat_on_read=False,
+        )
+        self._client = TestClient(create_app(cfg))
+        self.c = self._client.__enter__()
+        self.assertEqual(self.c.post("/api/vault/setup", json={"password": "master-pw"}).status_code, 201)
+        self.assertEqual(self.c.post("/api/drives", json={"name": "main", "password": None}).status_code, 201)
+
+    def tearDown(self):
+        self._client.__exit__(None, None, None)
+        self.tmp.cleanup()
+
+    def test_status_and_rewrite(self):
+        c = self.c
+        data = os.urandom(2 * CHUNK)
+        with mock.patch.object(crypto, "encrypt_segments", crypto.encrypt_chunk):
+            node = c.put("/api/drives/main/files", params={"filename": "a.bin"}, content=data).json()
+        store = c.app.state.store
+        with store.conn:
+            store.conn.execute("UPDATE chunks SET format = 1")
+
+        self.assertEqual(c.get(f"/api/drives/main/files/{node['id']}/chunks").json(),
+                         {"chunks": 2, "legacy": 2, "packed": 0})
+        self.assertEqual(c.get("/api/drives/main/reformat").json(), {"legacy": 2, "job": None})
+        r = c.post("/api/drives/main/reformat", json={"ids": [node["id"]]})
+        self.assertEqual((r.status_code, r.json()["job"]["total"]), (200, 2))
+        for _ in range(100):
+            body = c.get("/api/drives/main/reformat").json()
+            if body["job"]["state"] == "done":
+                break
+            time.sleep(0.02)
+        self.assertEqual((body["legacy"], body["job"]["done"]), (0, 2))
+        self.assertEqual(c.get(f"/api/drives/main/files/{node['id']}").content, data)
+        self.assertEqual(c.delete("/api/drives/main/reformat").status_code, 204)
+        self.assertIsNone(c.get("/api/drives/main/reformat").json()["job"])
+        self.assertEqual(c.post("/api/drives/main/reformat/pause").json()["job"], None)
+
+
+if __name__ == "__main__":
+    unittest.main()

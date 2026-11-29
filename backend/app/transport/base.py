@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Callable
+from typing import AsyncIterator, Callable
 
 
 @dataclass(frozen=True)
@@ -39,12 +39,24 @@ def report_wait(wait: Wait) -> None:
 class Transport(ABC):
     #: Largest blob that can be both stored and fetched back.
     max_blob_size: int
+    #: Whether stream() fetches only the bytes asked for. When it doesn't,
+    #: readers fetch whole blobs once and cut them up themselves.
+    ranges: bool = False
 
     @abstractmethod
     async def put(self, data: bytes) -> BlobRef: ...
 
     @abstractmethod
     async def get(self, ref: BlobRef) -> bytes: ...
+
+    async def stream(self, ref: BlobRef, start: int, end: int) -> AsyncIterator[bytes]:
+        """Bytes [start, end) of the blob, in pieces as they arrive. This
+        default fetches the whole blob; see `ranges`."""
+        blob = await self.get(ref)
+        yield blob[start:end]
+
+    async def get_range(self, ref: BlobRef, start: int, end: int) -> bytes:
+        return b"".join([piece async for piece in self.stream(ref, start, end)])
 
     @abstractmethod
     async def delete(self, ref: BlobRef) -> None: ...

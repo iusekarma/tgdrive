@@ -49,6 +49,15 @@ erDiagram
         INTEGER message_id "durable reference"
         TEXT file_id "per-bot download handle"
         INTEGER size "plaintext bytes"
+        INTEGER pack_offset "set when the message is a pack"
+        INTEGER pack_length
+        INTEGER format "1 sealed whole, 2 in 64 KiB segments"
+    }
+    retired {
+        INTEGER id PK
+        TEXT chat_id
+        INTEGER message_id "replaced; deleted after the next snapshot"
+        TEXT file_id
     }
     thumbs {
         TEXT node_id PK,FK
@@ -115,7 +124,21 @@ then have `pack_offset` and `pack_length`, the encrypted chunk's place in
 the message, and several rows have the same `message_id`; the index
 `chunks_by_message` finds them when deleting. For a short while after
 upload a small file is `ready` with no `chunks` row at all: its chunk waits
-in `<database folder>/pending/<node id>.chunk` until its pack is sent.
+in `<database folder>/pending/<node id>.chunk2` until its pack is sent
+(`.chunk` for one left waiting by a version before segments, which is in
+format 1).
+
+`format` says how the chunk is sealed ([crypto.md](crypto.md#chunk-formats)):
+`1` all at once, as every chunk was before segments; `2` in 64 KiB
+segments, as every chunk is written now. Databases from before have every
+row set to `1` by the migration in `db.connect`. One file can have chunks
+of both formats, which is what lets old chunks be rewritten one at a time,
+and a rewrite that stops part-way carry on later.
+
+**`retired`** lists messages whose chunk was rewritten in a new message.
+Nothing in `chunks` points at them any more, but the snapshot in the
+channel may, so each is deleted only after a snapshot taken after it was
+replaced has been uploaded (`Storage.backup`).
 
 `thumbs` says where a file's thumbnail is in Telegram: always in a pack of
 thumbnails (see

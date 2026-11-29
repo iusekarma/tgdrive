@@ -12,7 +12,9 @@ import asyncio
 import json
 import logging
 import secrets
+import time
 from collections import defaultdict
+from typing import AsyncIterator
 
 import httpx
 
@@ -21,6 +23,8 @@ from .base import BlobRef, Transport, Wait, report_wait
 SNAPSHOT_CAPTION = "tgdrive-snapshot"
 MAX_ATTEMPTS = 6
 DELETE_BATCH = 100  # the most deleteMessages accepts in one call
+FILE_URL_TTL = 30 * 60   # Telegram promises download links last at least an hour
+FILE_URL_CACHE = 1000
 
 log = logging.getLogger("tgdrive.telegram")
 
@@ -31,12 +35,14 @@ class TelegramError(Exception):
 
 class TelegramTransport(Transport):
     max_blob_size = 20 * 1000 * 1000
+    ranges = True   # its file server honours HTTP Range
 
     def __init__(self, token: str, chat_id: str, api_base: str = "https://api.telegram.org"):
         self.token = token
         self.chat_id = chat_id
         self.api_base = api_base.rstrip("/")
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=30.0))
+        self._urls: dict[str, tuple[str, float]] = {}   # file_id -> (download link, good until)
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -127,6 +133,57 @@ class TelegramTransport(Transport):
             return await self._download(ref.file_id)
         except TelegramError:
             return await self._download(await self._file_id_from_message(ref))
+
+    async def _file_url(self, ref: BlobRef, fresh: bool = False) -> str:
+        """Where the blob can be downloaded from. Telegram keeps the link
+        working for at least an hour, so it is reused for a while: a reader
+        making many range requests then costs one getFile, not one each."""
+        now = time.monotonic()
+        hit = self._urls.get(ref.file_id)
+        if hit is not None and not fresh and hit[1] > now:
+            return hit[0]
+        try:
+            info = await self._call("getFile", data={"file_id": ref.file_id})
+        except TelegramError:
+            info = await self._call("getFile", data={"file_id": await self._file_id_from_message(ref)})
+        url = f"{self.api_base}/file/bot{self.token}/{info['file_path']}"
+        if len(self._urls) >= FILE_URL_CACHE:
+            self._urls = {k: v for k, v in self._urls.items() if v[1] > now}
+        self._urls[ref.file_id] = (url, now + FILE_URL_TTL)
+        return url
+
+    async def stream(self, ref: BlobRef, start: int, end: int) -> AsyncIterator[bytes]:
+        """An HTTP range request, read as it arrives. A connection that drops
+        part-way is picked up again from where it stopped."""
+        pos, delay, err = start, 1.0, "no attempt"
+        if start >= end:
+            return
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                url = await self._file_url(ref, fresh=attempt > 0)
+                async with self._http.stream("GET", url, headers={"Range": f"bytes={pos}-{end - 1}"}) as r:
+                    if r.status_code in (200, 206):
+                        skip = pos if r.status_code == 200 else 0   # 200: the range was ignored
+                        async for piece in r.aiter_bytes():
+                            if skip:
+                                cut = min(skip, len(piece))
+                                piece, skip = piece[cut:], skip - cut
+                            piece = piece[:end - pos]
+                            if piece:
+                                pos += len(piece)
+                                yield piece
+                            if pos >= end:
+                                return
+                        err = "the connection closed early"
+                    else:
+                        err = str(r.status_code)
+            except httpx.TransportError as e:
+                err = repr(e)
+            if attempt < MAX_ATTEMPTS - 1:
+                report_wait(Wait("unreachable", delay, attempt + 1, MAX_ATTEMPTS))
+                await asyncio.sleep(delay)
+                delay *= 2
+        raise TelegramError(f"download failed: {err}")
 
     async def delete(self, ref: BlobRef) -> None:
         await self._call("deleteMessage", data={"chat_id": ref.chat_id, "message_id": ref.message_id})
