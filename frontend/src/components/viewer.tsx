@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Check, ChevronLeft, ChevronRight, Download, File as FileIcon, Film, Folder, Image as ImageIcon, Images, Info, List,
+  Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, GalleryThumbnails, Download, File as FileIcon, Film, Folder, Image as ImageIcon, Images, Info, List,
   Lock, Music, Play, RectangleVertical, Rows2, Scaling, StretchHorizontal, X,
 } from "lucide-react";
 import {
@@ -12,10 +12,11 @@ import { api, type Entry, type FileInfo, type SongInfo } from "../api";
 import { seconds, useFileInfo, useLearn } from "../fileinfo";
 import { formatDate, formatSize, isConvertedImage, isTransportStream, previewKind } from "../format";
 import { useSavedFlag } from "../saved";
-import { cachedThumbnail, frameTime, loadThumbnail, sendFrame, sendPdfPage, sendPicture, sendVideoFrame } from "../thumbs";
+import { cachedThumbnail, frameTime, hasThumbnail, loadThumbnail, useThumbnailVersion, sendFrame, sendPdfPage, sendPicture, sendVideoFrame } from "../thumbs";
 import { byName, junk, listZip, pageType, readZipEntry, zipEntryStart, type ZipEntry } from "../zip";
+import { dropWarmVideo, warmVideo } from "../player/bytes";
 import { sidecarTag } from "../player/subtitles";
-import { EntryDetails } from "./details";
+import { EntryDetails, KindIcon } from "./details";
 import { fade, useIdle } from "./idle";
 import { Loading } from "./loading";
 import { Menu, MenuDivider, MenuHeading, MenuItem } from "./menu";
@@ -23,6 +24,8 @@ import { VideoPlayer, type SubtitleFile } from "./player";
 
 const DARK_BUTTON = "inline-flex rounded-lg p-2 text-white/75 hover:bg-white/10 hover:text-white";
 const INFO_KEY = "tgdrive.viewerInfo";
+const STRIP_HIDDEN_KEY = "tgdrive.viewerStripHidden";
+const STRIP_COLLAPSED_KEY = "tgdrive.viewerStripCollapsed";
 
 /** Reads a response body, reporting the bytes read so far (at most once a frame). */
 async function readWithProgress(res: Response, onProgress: (loaded: number) => void, type?: string): Promise<Blob> {
@@ -48,6 +51,56 @@ async function readWithProgress(res: Response, onProgress: (loaded: number) => v
   return new Blob(parts as BlobPart[], { type: kind });
 }
 
+/** One whole-file fetch, which whoever shows the file can take over while it is still arriving. */
+class WholeFetch {
+  loaded = 0;
+  blob: Blob | null = null;
+  failed = false;
+  private controller = new AbortController();
+  private listeners = new Set<() => void>();
+
+  constructor(
+    readonly url: string,
+    readonly type?: string,
+  ) {
+    const changed = () => this.listeners.forEach((fn) => fn());
+    fetch(url, { signal: this.controller.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(String(res.status));
+        return readWithProgress(res, (n) => ((this.loaded = n), changed()), type);
+      })
+      .then(
+        (blob) => ((this.blob = blob), changed()),
+        () => {
+          if (!this.controller.signal.aborted) (this.failed = true), changed();
+        },
+      );
+  }
+
+  subscribe(fn: () => void) {
+    this.listeners.add(fn);
+    return () => void this.listeners.delete(fn);
+  }
+
+  abort() {
+    this.controller.abort();
+  }
+}
+
+/** The next file, fetched before it is opened. Only one is kept. */
+let ahead: WholeFetch | null = null;
+
+function fetchAhead(url: string) {
+  if (ahead?.url === url) return;
+  dropAhead();
+  ahead = new WholeFetch(url);
+}
+
+function dropAhead() {
+  ahead?.abort();
+  ahead = null;
+}
+
 /** Fetches the file whole, so how much has arrived can be shown, and hands back an object URL. */
 function useLoadedFile(url: string, enabled: boolean, type?: string) {
   const [loaded, setLoaded] = useState(0);
@@ -55,16 +108,24 @@ function useLoadedFile(url: string, enabled: boolean, type?: string) {
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     if (!enabled) return;
-    const controller = new AbortController();
-    fetch(url, { signal: controller.signal })
-      .then((res) => {
-        if (!res.ok) throw new Error(String(res.status));
-        return readWithProgress(res, setLoaded, type);
-      })
-      .then(setBlob, () => {
-        if (!controller.signal.aborted) setFailed(true);
-      });
-    return () => controller.abort();
+    let download: WholeFetch;
+    if (ahead && ahead.url === url && ahead.type === type && !ahead.failed) {
+      download = ahead;
+      ahead = null;
+    } else {
+      download = new WholeFetch(url, type);
+    }
+    const sync = () => {
+      setLoaded(download.loaded);
+      setBlob(download.blob);
+      setFailed(download.failed);
+    };
+    sync();
+    const unsubscribe = download.subscribe(sync);
+    return () => {
+      unsubscribe();
+      download.abort();
+    };
   }, [url, enabled, type]);
   const src = useObjectUrl(blob);
   return { src, blob, loaded, failed };
@@ -1194,12 +1255,15 @@ function Stage({
   subtitles,
   pager,
   idle,
+  onSettled,
 }: {
   drive: string;
   entry: Entry;
   subtitles: SubtitleFile[];
   pager: RefObject<Pager | null>;
   idle: boolean;
+  /** This file is in (or has a head start), so the next one can be fetched without slowing it. */
+  onSettled: () => void;
 }) {
   const kind = previewKind(entry.name, entry.size);
   const inlineUrl = api.fileUrl(drive, entry.id, true);
@@ -1218,6 +1282,16 @@ function Stage({
     pdfInMemory ? "application/pdf" : undefined,
   );
   const [framed, setFramed] = useState(false);
+
+  const fetchedWhole = kind === "image" || pdfInMemory;
+  const inHand = !!file.blob || file.failed;
+  useEffect(() => {
+    if (fetchedWhole && !inHand) return;
+    // Anything streamed gets a moment to itself first.
+    const timer = setTimeout(onSettled, fetchedWhole ? 0 : SETTLE_DELAY);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fetchedWhole, inHand]);
 
   // A PDF opened without a thumbnail: the file is here, so make it one.
   const pdf = pdfInMemory ? file.blob : null;
@@ -1281,6 +1355,142 @@ function Stage({
   return <Unplayable what="file" />;
 }
 
+const SETTLE_DELAY = 1500;
+/** Larger images aren't fetched ahead: the next one may never be looked at. */
+const IMAGE_AHEAD_LIMIT = 16 * 1024 * 1024;
+/** How much of the next video is read ahead, so it starts playing at once. */
+const VIDEO_AHEAD = 2 * 1024 * 1024;
+
+/** Starts fetching the file shown after this one, as far as is worth it. */
+function prefetch(drive: string, entry: Entry) {
+  const kind = previewKind(entry.name, entry.size);
+  if (kind === "image" && entry.size <= IMAGE_AHEAD_LIMIT) {
+    fetchAhead(isConvertedImage(entry.name) ? api.previewUrl(drive, entry.id) : api.fileUrl(drive, entry.id, true));
+  } else if (kind === "video" && !isTransportStream(entry.name)) {
+    warmVideo(api.fileUrl(drive, entry.id, true), entry.size, VIDEO_AHEAD);
+  }
+}
+
+// --- thumbnail strip -------------------------------------------------------------
+
+/** One file in the strip: its thumbnail is asked for once it scrolls into view. */
+function StripThumb({
+  drive,
+  entry,
+  current,
+  onPick,
+}: {
+  drive: string;
+  entry: Entry;
+  current: boolean;
+  onPick: () => void;
+}) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const wanted = hasThumbnail(entry);
+  const [seen, setSeen] = useState(false);
+  const [url, setUrl] = useState<string | null | undefined>(() => (wanted ? cachedThumbnail(drive, entry.id) : null));
+  const version = useThumbnailVersion(drive, entry.id);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || seen) return;
+    const observer = new IntersectionObserver(
+      (records) => {
+        if (records.some((r) => r.isIntersecting)) setSeen(true);
+      },
+      { rootMargin: "0px 200px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [seen]);
+
+  useEffect(() => {
+    if (!wanted) return setUrl(null);
+    const cached = cachedThumbnail(drive, entry.id);
+    if (cached !== undefined) return setUrl(cached);
+    if (!seen) return;
+    let live = true;
+    void loadThumbnail(drive, entry.id).then((u) => live && setUrl(u));
+    return () => {
+      live = false;
+    };
+  }, [drive, entry.id, entry.thumb, wanted, seen, version]);
+
+  useEffect(() => {
+    if (current) ref.current?.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
+  }, [current]);
+
+  return (
+    <button
+      ref={ref}
+      type="button"
+      onClick={onPick}
+      aria-label={entry.name}
+      aria-current={current || undefined}
+      title={entry.name}
+      className={`relative flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-md bg-white/5 outline-none transition focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+        current ? "ring-2 ring-[var(--accent)]" : "opacity-60 hover:opacity-100"
+      }`}
+    >
+      {url ? (
+        <img src={url} alt="" className="h-full w-full object-cover" draggable={false} />
+      ) : (
+        <KindIcon entry={entry} size={20} className="text-white/60" />
+      )}
+      {url && previewKind(entry.name, entry.size) === "video" && (
+        <span className="absolute bottom-0.5 right-0.5 rounded bg-black/60 p-0.5 text-white">
+          <Play size={10} fill="currentColor" />
+        </span>
+      )}
+    </button>
+  );
+}
+
+/** Every file the viewer steps through, along the bottom; the one on screen is marked. */
+function ThumbStrip({
+  drive,
+  items,
+  current,
+  collapsed,
+  onCollapse,
+  onPick,
+}: {
+  drive: string;
+  items: Entry[];
+  current: string;
+  collapsed: boolean;
+  onCollapse: (collapsed: boolean) => void;
+  onPick: (entry: Entry) => void;
+}) {
+  const index = items.findIndex((e) => e.id === current);
+  return (
+    <div className="shrink-0 border-t border-white/10 bg-black/40">
+      <div className="flex items-center gap-2 px-2">
+        <button
+          type="button"
+          onClick={() => onCollapse(!collapsed)}
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? "Show thumbnails" : "Collapse thumbnails"}
+          title={collapsed ? "Show thumbnails" : "Collapse thumbnails"}
+          className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-xs text-white/60 hover:bg-white/10 hover:text-white"
+        >
+          {collapsed ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+          {collapsed && index >= 0 && <span>{`${index + 1} of ${items.length}`}</span>}
+        </button>
+        {!collapsed && (
+          <div role="list" aria-label="Files" className="flex min-w-0 flex-1 gap-1.5 overflow-x-auto px-1 py-2">
+            {items.map((e) => (
+              <div role="listitem" key={e.id} className="flex">
+                <StripThumb drive={drive} entry={e} current={e.id === current} onPick={() => onPick(e)} />
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const typing = (target: EventTarget) =>
   target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLMediaElement;
 
@@ -1304,6 +1514,8 @@ export function Viewer({
   const ref = useRef<HTMLDialogElement>(null);
   const [entry, setEntry] = useState(start);
   const [showInfo, setShowInfo] = useSavedFlag(INFO_KEY);
+  const [stripHidden, setStripHidden] = useSavedFlag(STRIP_HIDDEN_KEY);
+  const [stripCollapsed, setStripCollapsed] = useSavedFlag(STRIP_COLLAPSED_KEY);
   const swipe = useRef<number | null>(null);
   /** Set while a comic is open: arrows turn its pages before moving between files. */
   const pager = useRef<Pager | null>(null);
@@ -1320,6 +1532,19 @@ export function Viewer({
   // A file deleted or renamed meanwhile stays on screen; stepping goes on from where it was.
   const prev = index > 0 ? items[index - 1] : null;
   const next = index >= 0 && index < items.length - 1 ? items[index + 1] : null;
+
+  // Which file's stage has what it needs, so the next one can be fetched.
+  const [settled, setSettled] = useState<string | null>(null);
+  useEffect(() => {
+    if (next && settled === entry.id) prefetch(drive, next);
+  }, [drive, settled, entry.id, next]);
+  useEffect(
+    () => () => {
+      dropAhead();
+      dropWarmVideo();
+    },
+    [],
+  );
 
   // "Film.en.srt" in the same folder as "Film.mkv".
   const place = locationOf(entry);
@@ -1348,6 +1573,7 @@ export function Viewer({
     if (e.key === "ArrowLeft") step(-1);
     else if (e.key === "ArrowRight") step(1);
     else if (e.key === "i") setShowInfo(!showInfo);
+    else if (e.key === "t") setStripHidden(!stripHidden);
     else return;
     e.preventDefault();
   }
@@ -1393,6 +1619,18 @@ export function Viewer({
             {index >= 0 && items.length > 1 && ` · ${index + 1} of ${items.length}`}
           </p>
         </div>
+        {items.length > 1 && (
+          <button
+            type="button"
+            onClick={() => setStripHidden(!stripHidden)}
+            aria-pressed={!stripHidden}
+            aria-label="Thumbnails"
+            title="Thumbnails (t)"
+            className={`${DARK_BUTTON} ${stripHidden ? "" : "bg-white/15 text-white"}`}
+          >
+            <GalleryThumbnails size={18} />
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setShowInfo(!showInfo)}
@@ -1423,7 +1661,15 @@ export function Viewer({
           onPointerDown={swipeable ? onPointerDown : undefined}
           onPointerUp={swipeable ? onPointerUp : undefined}
         >
-          <Stage key={entry.id} drive={drive} entry={entry} subtitles={subtitles} pager={pager} idle={idle} />
+          <Stage
+            key={entry.id}
+            drive={drive}
+            entry={entry}
+            subtitles={subtitles}
+            pager={pager}
+            idle={idle}
+            onSettled={() => setSettled(entry.id)}
+          />
           {prev && (
             <button
               type="button"
@@ -1462,6 +1708,16 @@ export function Viewer({
           </aside>
         )}
       </div>
+      {!stripHidden && items.length > 1 && (
+        <ThumbStrip
+          drive={drive}
+          items={items}
+          current={entry.id}
+          collapsed={stripCollapsed}
+          onCollapse={setStripCollapsed}
+          onPick={setEntry}
+        />
+      )}
     </dialog>
   );
 }
