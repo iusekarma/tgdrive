@@ -7,7 +7,7 @@ import {
 } from "react";
 
 import { formatLength, isTransportStream } from "../format";
-import { BlobBytes, FetchError, HttpBytes } from "../player/bytes";
+import { BlobBytes, bytesFor, FetchError } from "../player/bytes";
 import type { AudioChoice, Engine as EngineType } from "../player/engine";
 import { languageKey, languageName, parseSubtitles, sidecarTag, type Cue } from "../player/subtitles";
 import { fade, useIdle } from "./idle";
@@ -98,7 +98,7 @@ function useEngine(
     const el = video.current;
     if (!enabled || !el) return;
     const controller = new AbortController();
-    const bytes = blob ? new BlobBytes(blob) : new HttpBytes(url, size);
+    const bytes = blob ? new BlobBytes(blob) : bytesFor(url, size);
     const onError = (e: unknown) => {
       if (controller.signal.aborted) return;
       if (e instanceof FetchError) onLost(e.message);
@@ -408,7 +408,7 @@ function Player({
 }: VideoPlayerProps & { mode: Mode; startAt: number; onFail: (time: number) => void }) {
   const root = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
-  const [idle, wake] = useIdle(root);
+  const [idle, wake, sleep] = useIdle(root);
   const [playing, setPlaying] = useState(false);
   // Until the first frame is in, and whenever playback stalls for more.
   const [waiting, setWaiting] = useState(true);
@@ -626,6 +626,13 @@ function Player({
         onSeeked={() => setWaiting(false)}
         onSeeking={spans}
         onWaiting={() => setWaiting(true)}
+      />
+      {/* Moving the mouse onto the left edge hides the controls at once, to see the whole picture. */}
+      <div
+        aria-hidden="true"
+        className="absolute inset-y-0 left-0 z-10 w-3"
+        onPointerEnter={(e) => e.pointerType === "mouse" && sleep()}
+        onPointerMove={(e) => e.pointerType === "mouse" && e.stopPropagation()}
       />
       {cues.length > 0 && <Subtitles video={video} cues={cues} raised={!hidden} />}
       {soundOnly && (

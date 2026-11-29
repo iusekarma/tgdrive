@@ -204,3 +204,30 @@ export class HttpBytes implements Bytes {
     this.blocks.clear();
   }
 }
+
+/** A video read into before it is opened, so it starts at once. Only the latest is kept. */
+let warm: { url: string; bytes: HttpBytes } | null = null;
+
+/** Fetches the first `amount` bytes of the video at `url`, for `bytesFor` to hand over. */
+export function warmVideo(url: string, size: number, amount: number) {
+  if (warm?.url === url && warm.bytes.size === size) return;
+  dropWarmVideo();
+  const bytes = new HttpBytes(url, size);
+  warm = { url, bytes };
+  bytes.read(0, Math.min(amount, size)).catch(() => undefined);
+}
+
+export function dropWarmVideo() {
+  warm?.bytes.close();
+  warm = null;
+}
+
+/** A reader for the video at `url`: the one read into ahead, if it was this one. */
+export function bytesFor(url: string, size: number): HttpBytes {
+  if (warm?.url === url && warm.bytes.size === size) {
+    const { bytes } = warm;
+    warm = null;
+    return bytes;
+  }
+  return new HttpBytes(url, size);
+}

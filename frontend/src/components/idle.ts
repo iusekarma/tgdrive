@@ -7,7 +7,8 @@ export const fade = (idle: boolean) => `transition-opacity duration-300 ${idle ?
 const HOLDS =
   "[data-control]:hover, [data-control]:focus-visible, [data-control] :focus-visible, [data-control] [aria-expanded=true]";
 
-export function useIdle(root: RefObject<HTMLElement | null>): [boolean, () => void] {
+/** `sleep` hides the controls at once, until the pointer moves again. */
+export function useIdle(root: RefObject<HTMLElement | null>): [boolean, () => void, () => void] {
   const [idle, setIdle] = useState(false);
   const timer = useRef(0);
   const wake = useCallback(() => {
@@ -22,9 +23,13 @@ export function useIdle(root: RefObject<HTMLElement | null>): [boolean, () => vo
     };
     timer.current = window.setTimeout(check, IDLE_MS);
   }, [root]);
+  const sleep = useCallback(() => {
+    window.clearTimeout(timer.current);
+    setIdle(true);
+  }, []);
   useEffect(() => {
     wake();
     return () => window.clearTimeout(timer.current);
   }, [wake]);
-  return [idle, wake];
+  return [idle, wake, sleep];
 }
