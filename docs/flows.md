@@ -205,7 +205,8 @@ sequenceDiagram
 Only chunks overlapping the requested range are fetched from Telegram, and
 of those only the segments that overlap it. A chunk uploaded before
 segments (format 1) is fetched whole and decrypted before any of it goes
-out, as every chunk used to be, and is then rewritten in the background
+out, as every chunk used to be, and is then rewritten in the background,
+with its whole pack if it shares one
 (see [backend.md](backend.md#reformatting)). The
 player asks for at most one chunk's worth at a time and stops about 60 s ahead
 of the playhead (see [the player](frontend.md#componentsplayertsx-and-player)).

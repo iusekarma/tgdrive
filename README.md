@@ -457,7 +457,8 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET | `/api/drives/{name}/files/{id}/preview` | A HEIC/HEIF image (up to 50 MB) converted to JPEG for viewing |
 | GET · PUT | `/api/drives/{name}/files/{id}/info` | Get or merge a file's details (dimensions, length, dates, camera) |
 | GET | `/api/drives/{name}/files/{id}/chunks` | How many of the file's chunks are still in the old storage format |
-| GET · POST · DELETE | `/api/drives/{name}/reformat` | Old-format chunks left and the rewrite in progress / rewrite those of `ids` (files and folders) or the whole drive / stop |
+| POST | `/api/drives/{name}/chunks` | The same, summed over `ids` (files, and everything under folders) |
+| GET · POST · DELETE | `/api/drives/{name}/reformat` | Old-format chunks left and the rewrite in progress / rewrite those of `ids` (files and folders) or the whole drive, saying how many it `added` / stop |
 | POST | `/api/drives/{name}/reformat/pause` · `/resume` | Pause or resume the rewrite |
 
 Drive routes answer 401 with `"locked": "vault"` or `"locked": "drive"` to

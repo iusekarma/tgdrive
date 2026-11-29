@@ -44,10 +44,11 @@ export type UploadWait = {
   attempts: number;
   retry_in: number;
 };
-/** How a file is stored. `legacy` chunks are in the old format (sealed whole, so
- * they can't be streamed) and can be rewritten; `packed` ones are old too but
- * share a message with other small files, so they are left as they are. */
-export type ChunkFormats = { chunks: number; legacy: number; packed: number };
+/** How a file is stored: `chunks` in all, and `legacy` of them in the old
+ * format (sealed whole, so they can't be streamed), which can be rewritten. */
+export type ChunkFormats = { chunks: number; legacy: number };
+/** ChunkFormats summed over many files, folders' contents included. */
+export type ChunkTotals = ChunkFormats & { files: number };
 /** Rewriting a drive's old-format chunks, in the background on the server. */
 export type ReformatJob = {
   state: "running" | "waiting" | "paused" | "done";
@@ -298,8 +299,11 @@ export const api = {
     request<ChunkFormats>("GET", `${drivePath(drive)}/files/${id}/chunks`),
   reformat: (drive: string) => request<ReformatStatus>("GET", `${drivePath(drive)}/reformat`),
   /** Rewrites the old-format chunks of these files and folders, or the whole drive (`null`). */
+  /** `added`: how many chunks this queued; none when everything there is new already. */
   startReformat: (drive: string, ids: string[] | null) =>
-    request<ReformatStatus>("POST", `${drivePath(drive)}/reformat`, { ids }),
+    request<ReformatStatus & { added: number }>("POST", `${drivePath(drive)}/reformat`, { ids }),
+  /** Counts for these files and everything under these folders; reads only the database. */
+  chunkTotals: (drive: string, ids: string[]) => request<ChunkTotals>("POST", `${drivePath(drive)}/chunks`, { ids }),
   pauseReformat: (drive: string) => request<ReformatStatus>("POST", `${drivePath(drive)}/reformat/pause`),
   resumeReformat: (drive: string) => request<ReformatStatus>("POST", `${drivePath(drive)}/reformat/resume`),
   cancelReformat: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/reformat`),

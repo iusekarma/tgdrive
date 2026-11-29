@@ -143,7 +143,10 @@ that fails, having sent only the segments before it, all of which passed.
 
 Rewriting a format 1 chunk as format 2 (see
 [backend.md](backend.md#reformatting)) decrypts and checks it whole, then
-seals the same plaintext under the same file key with fresh nonces. Random
+seals the same plaintext under the same file key with fresh nonces. A pack
+is rewritten whole, but the files in it whose drive is locked are copied
+into the new message unchanged: no AAD names the message or the offset,
+so a sealed file reads the same wherever it sits. Random
 96-bit nonces stay far from the GCM limit even counting both copies: a
 1 TB file is about 16 million segments, a collision chance near 2^-49.
 

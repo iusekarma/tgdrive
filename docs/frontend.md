@@ -425,9 +425,16 @@ The file browser for one drive and folder.
 - **Details**: each item's menu has **Details**, which opens
   `DetailsDialog`. On wide screens the panel button in the top bar
   shows `DetailsPanel` (remembered in `localStorage`): the one selected item,
-  totals for several, or the folder when nothing is selected. A file's
-  **Storage** row (`["chunks", drive, id]`) says whether it is in the old
-  format, with **Rewrite** to queue just that file.
+  totals for several, or the folder when nothing is selected. Its
+  **Storage** row says how many pieces are in the current and the older
+  format ("5 pieces: 2 current, 3 older"), for the file
+  (`["chunks", drive, id]`) or for the selection or folder, contents at
+  any depth included (`["chunks", drive, "totals", ids]`), with **Rewrite**
+  when some can be rewritten. It follows the rewrite as it runs.
+- **Rewrite in new format**: in each item's menu and the selection's **⋯**
+  menu. Queues the old-format pieces of the items, folders' contents
+  included, and says how many in a toast; **Storage format** in the
+  drive's menu follows the work.
 
 ## components/Sidebar.tsx
 
@@ -554,6 +561,16 @@ of the listing (or search results) it was opened from.
   shape they had, or the first known page's, and the browser's scroll
   anchoring keeps the view still as they load. The page a third of the way
   down the screen is the current one; ← / → jump a page.
+- **Page size** (the reader's sizing menu, remembered in `localStorage` as
+  `tgdrive.pageSize`, separately for turning pages and for scrolling): fit
+  page, fit width, fit height, fill page (covers the screen, the rest
+  scrolls) or original size. Fit page, width and height take a size as a
+  percent of the screen. "No wider than the original" caps images and videos
+  at their natural width, so small ones aren't enlarged; it is off by
+  default and set for each fit on its own. The page box is a
+  size container, so widths are CSS like `min(100cqw, 141cqh)` worked out from
+  each page's natural size (`pageWidth()`); pages not yet seen use the first
+  known page's shape. Pages larger than the screen scroll, from the top left.
 - **Videos in zips**: a stored (uncompressed) entry is a plain byte range
   of the zip. `zipEntryStart()` reads its local header to find where, and
   the video plays from `/files/{id}?offset=…&length=…&filename=…`, which
