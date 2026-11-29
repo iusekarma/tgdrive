@@ -164,8 +164,10 @@ async def _just(data: bytes) -> AsyncIterator[bytes]:
     yield data
 
 
-#: Format 1 chunks that can be rewritten: those not sharing a message.
-_LEGACY = "c.format = 1 AND c.pack_offset IS NULL"
+#: Format 1 chunks, all of which can be rewritten: on their own, or with their pack.
+_LEGACY = "c.format = 1"
+#: Those with a message to themselves.
+_LEGACY_ALONE = "c.format = 1 AND c.pack_offset IS NULL"
 
 
 async def iter_file(path: str, block: int = 1024 * 1024) -> AsyncIterator[bytes]:
@@ -246,7 +248,7 @@ class Storage:
         self._blob_fetches: dict[tuple[str, int, int], asyncio.Future[bytes]] = {}
         self.reformat_on_read = reformat_on_read
         self._reformat_gate = asyncio.Semaphore(1)   # one chunk rewritten at a time
-        self._reformat_pending: set[tuple[str, int]] = set()   # (node id, idx) queued by reads
+        self._reformat_pending: set[tuple] = set()   # (node id, idx) or ("pack", chat, message), queued by reads
         self._background: set[asyncio.Task] = set()
         self.pack_dir = pack_dir
         if pack_dir:
@@ -1063,7 +1065,8 @@ class Storage:
         for idx in range(first, last + 1):
             base = idx * cs
             async with contextlib.aclosing(self._read_chunk(
-                    file_key, node_id, idx, idx == count - 1, max(start - base, 0), min(end - base, cs))) as pieces:
+                    drive, file_key, node_id, idx, idx == count - 1,
+                    max(start - base, 0), min(end - base, cs))) as pieces:
                 async for piece in pieces:
                     yield piece
 
@@ -1071,7 +1074,7 @@ class Storage:
         return self.conn.execute(
             "SELECT * FROM chunks WHERE node_id = ? AND idx = ?", (node_id, idx)).fetchone()
 
-    async def _read_chunk(self, file_key: bytes, node_id: str, idx: int, final: bool,
+    async def _read_chunk(self, drive: Drive, file_key: bytes, node_id: str, idx: int, final: bool,
                           lo: int, hi: int) -> AsyncIterator[bytes]:
         """Bytes [lo, hi) of one chunk. Its row is read only now, so a chunk
         rewritten since the download began is read from its new message; and
@@ -1083,7 +1086,7 @@ class Storage:
         retried = False
         while True:
             try:
-                async with contextlib.aclosing(self._read_chunk_from(file_key, node_id, row, final, lo, hi)) as pieces:
+                async with contextlib.aclosing(self._read_chunk_from(drive, file_key, node_id, row, final, lo, hi)) as pieces:
                     async for piece in pieces:
                         lo += len(piece)
                         yield piece
@@ -1096,8 +1099,8 @@ class Storage:
                     raise
                 row, retried = fresh, True
 
-    async def _read_chunk_from(self, file_key: bytes, node_id: str, row: sqlite3.Row, final: bool,
-                               lo: int, hi: int) -> AsyncIterator[bytes]:
+    async def _read_chunk_from(self, drive: Drive, file_key: bytes, node_id: str, row: sqlite3.Row,
+                               final: bool, lo: int, hi: int) -> AsyncIterator[bytes]:
         fmt, idx, packed = row["format"], row["idx"], row["pack_offset"] is not None
         ref = BlobRef(row["chat_id"], row["message_id"], row["file_id"])
         offset = row["pack_offset"] or 0
@@ -1106,7 +1109,9 @@ class Storage:
             # Sealed whole: nothing can go out before all of it is here.
             blob = await self._chunk_blob(ref, offset, length, packed)
             data = await asyncio.to_thread(crypto.decrypt_chunk, file_key, node_id, idx, final, blob)
-            if not packed:
+            if packed:
+                self._reformat_pack_soon(drive, (ref.chat_id, ref.message_id))
+            else:
                 self._reformat_soon(file_key, node_id, row, final, data)
             yield data[lo:hi]
             return
@@ -1229,10 +1234,9 @@ class Storage:
 
     # --- reformatting ---------------------------------------------------------
     #
-    # Rewrites format 1 chunks as format 2, one at a time. Chunks that share a
-    # message with other small files are left as they are: rewriting one
-    # would mean rewriting its whole pack, and being small they cost little
-    # to read whole.
+    # Rewrites format 1 chunks as format 2, one message at a time: a chunk
+    # with a message to itself (reformat_chunk), or a whole pack of small
+    # files at once (reformat_pack).
 
     def legacy_count(self, drive: Drive) -> int:
         """Format 1 chunks in the drive that can be rewritten."""
@@ -1240,43 +1244,85 @@ class Storage:
             f"SELECT COUNT(*) FROM chunks c JOIN nodes n ON n.id = c.node_id "
             f"WHERE n.drive_id = ? AND n.state = 'ready' AND {_LEGACY}", (drive.id,)).fetchone()[0]
 
-    def legacy_chunks(self, drive: Drive, node_ids: list[str] | None = None) -> list[tuple[str, int]]:
-        """(node id, idx) of the format 1 chunks that can be rewritten in the
-        given files and everything under the given folders, or the whole
-        drive, file by file."""
+    def _files_in(self, drive: Drive, node_ids: list[str] | None) -> tuple[str, str, tuple]:
+        """SQL picking the ready files among `node_ids` and everything under
+        those that are folders, or every ready file in the drive: a WITH
+        prefix, the FROM part (naming the files `n`), and their parameters.
+        Works on ids alone, so no name has to be decrypted."""
         if node_ids is None:
-            rows = self.conn.execute(
-                f"SELECT c.node_id, c.idx FROM chunks c JOIN nodes n ON n.id = c.node_id "
-                f"WHERE n.drive_id = ? AND n.state = 'ready' AND {_LEGACY} "
-                f"ORDER BY n.rowid, c.idx", (drive.id,)).fetchall()
-            return [(r["node_id"], r["idx"]) for r in rows]
-        files: list[str] = []
-        for node_id in dict.fromkeys(node_ids):
-            entry = self.stat(drive, node_id)
-            files += [e.id for e in self.files_under(drive, node_id)] if entry.kind == "dir" else [node_id]
-        found = []
-        for node_id in dict.fromkeys(files):
-            found += [(node_id, r["idx"]) for r in self.conn.execute(
-                f"SELECT c.idx FROM chunks c WHERE c.node_id = ? AND {_LEGACY} ORDER BY c.idx",
-                (node_id,))]
-        return found
+            return "", "FROM nodes n WHERE n.drive_id = ? AND n.kind = 'file' AND n.state = 'ready'", (drive.id,)
+        node_ids = list(dict.fromkeys(node_ids))
+        for node_id in node_ids:
+            self._node(drive, node_id)   # NotFound for one not in this drive
+        return ("WITH RECURSIVE sub(id) AS (SELECT value FROM json_each(?) "
+                "UNION SELECT c.id FROM nodes c JOIN sub ON c.parent_id = sub.id) ",
+                "FROM sub JOIN nodes n ON n.id = sub.id "
+                "WHERE n.drive_id = ? AND n.kind = 'file' AND n.state = 'ready'",
+                (json.dumps(node_ids), drive.id))
+
+    def legacy_chunks(self, drive: Drive, node_ids: list[str] | None = None) -> list[tuple[str, int]]:
+        """(node id, idx) of the format 1 chunks with a message to themselves
+        in the given files and everything under the given folders, or the
+        whole drive, file by file in upload order. See legacy_packs for the rest."""
+        prefix, files, params = self._files_in(drive, node_ids)
+        rows = self.conn.execute(
+            f"{prefix}SELECT c.node_id, c.idx FROM chunks c JOIN nodes o ON o.id = c.node_id "
+            f"WHERE c.node_id IN (SELECT n.id {files}) AND {_LEGACY_ALONE} ORDER BY o.rowid, c.idx",
+            params).fetchall()
+        return [(r["node_id"], r["idx"]) for r in rows]
+
+    def legacy_packs(self, drive: Drive, node_ids: list[str] | None = None) -> list[tuple[str, int]]:
+        """(chat id, message id) of the packs holding a format 1 chunk of the
+        given files (folders' contents included), or of any file in the drive."""
+        prefix, files, params = self._files_in(drive, node_ids)
+        rows = self.conn.execute(
+            f"{prefix}SELECT c.chat_id, c.message_id FROM chunks c JOIN nodes o ON o.id = c.node_id "
+            f"WHERE c.node_id IN (SELECT n.id {files}) AND c.format = 1 AND c.pack_offset IS NOT NULL "
+            f"GROUP BY c.chat_id, c.message_id ORDER BY MIN(o.rowid)", params).fetchall()
+        return [(r["chat_id"], r["message_id"]) for r in rows]
+
+    def pack_keys(self, drive: Drive, pack: tuple[str, int]) -> tuple[dict[str, bytes], int]:
+        """The file keys of the pack's files in this drive, and how many of
+        those are format 1: what reformat_pack can rewrite with this drive
+        open. Files of other drives in the pack stay as they are until theirs is."""
+        keys: dict[str, bytes] = {}
+        legacy = 0
+        for r in self.conn.execute(
+                "SELECT c.node_id, c.format, n.wrapped_key FROM chunks c JOIN nodes n ON n.id = c.node_id "
+                "WHERE c.chat_id = ? AND c.message_id = ? AND n.drive_id = ? AND n.state = 'ready'",
+                (*pack, drive.id)):
+            keys[r["node_id"]] = drive.keys.unwrap_file_key(r["node_id"], r["wrapped_key"])
+            legacy += r["format"] == 1
+        return keys, legacy
+
+    def chunk_totals(self, drive: Drive, node_ids: list[str] | None = None) -> dict:
+        """chunk_formats summed over the given files and everything under the
+        given folders (or the whole drive), with how many files that is."""
+        prefix, files, params = self._files_in(drive, node_ids)
+        rows = self.conn.execute(
+            f"{prefix}SELECT n.id, "
+            f"(SELECT COUNT(*) FROM chunks c WHERE c.node_id = n.id) AS chunks, "
+            f"(SELECT COUNT(*) FROM chunks c WHERE c.node_id = n.id AND {_LEGACY}) AS legacy {files}",
+            params).fetchall()
+        total = {"files": len(rows), "chunks": 0, "legacy": 0}
+        for r in rows:
+            if r["chunks"] == 0:   # still on local disk, waiting for its pack
+                waiting = self._waiting.get(r["id"])
+                total["chunks"] += 1
+                total["legacy"] += int(waiting is not None and waiting.format == 1)
+                continue
+            total["chunks"] += r["chunks"]
+            total["legacy"] += r["legacy"]
+        return total
 
     def chunk_formats(self, drive: Drive, node_id: str) -> dict:
-        """How a file's chunks are stored: how many there are, how many are in
-        format 1 and can be rewritten, and how many are in format 1 in a pack."""
+        """How a file's chunks are stored: how many there are, and how many
+        of them are still in format 1."""
         entry = self.stat(drive, node_id)
         if entry.kind != "file":
             raise StorageError("not a file")
-        row = self.conn.execute(
-            "SELECT COUNT(*) AS chunks, "
-            "COALESCE(SUM(format = 1 AND pack_offset IS NULL), 0) AS legacy, "
-            "COALESCE(SUM(format = 1 AND pack_offset IS NOT NULL), 0) AS packed "
-            "FROM chunks WHERE node_id = ?", (node_id,)).fetchone()
-        if row["chunks"] == 0:   # still on local disk, waiting for its pack
-            waiting = self._waiting.get(node_id)
-            fmt = waiting.format if waiting else 2
-            return {"chunks": 1, "legacy": 0, "packed": int(fmt == 1)}
-        return {"chunks": row["chunks"], "legacy": row["legacy"], "packed": row["packed"]}
+        total = self.chunk_totals(drive, [node_id])
+        return {"chunks": total["chunks"], "legacy": total["legacy"]}
 
     def file_key(self, drive: Drive, node_id: str) -> bytes:
         return self._file_key(drive, node_id)
@@ -1347,6 +1393,91 @@ class Storage:
             self._forget_blobs({old})
             self.on_change()
             return True
+
+    def _reformat_pack_soon(self, drive: Drive, pack: tuple[str, int]) -> None:
+        """With reformat_on_read: a file in a format 1 pack was just read, so
+        rewrite its whole pack in the background. Unlike a chunk read whole,
+        the pack itself has to be fetched for that."""
+        key = ("pack", *pack)
+        if not self.reformat_on_read or key in self._reformat_pending or len(self._reformat_pending) >= 2:
+            return
+        keys, _ = self.pack_keys(drive, pack)
+        self._reformat_pending.add(key)
+
+        async def run():
+            try:
+                await self.reformat_pack(pack, keys)
+            except Exception:
+                log.warning("could not rewrite pack %s/%s in the new format", *pack, exc_info=True)
+            finally:
+                self._reformat_pending.discard(key)
+        task = asyncio.create_task(run())
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def reformat_pack(self, pack: tuple[str, int], keys: dict[str, bytes]) -> tuple[int, int]:
+        """Rewrites a pack of small files as a new message, sealing as format 2
+        each format 1 file whose key is in `keys`, and copying every other one
+        across exactly as it is: each is sealed on its own, bound to its file
+        and not to where it sits, so it reads the same from the new message.
+        All the files move to the new message in one transaction, and the old
+        one is retired. Returns (rewritten, failed): failed ones didn't pass
+        their integrity check, so they too were copied as they are."""
+        async with self._reformat_gate:
+            rows = self.conn.execute(
+                "SELECT c.*, n.size AS node_size, n.chunk_size FROM chunks c JOIN nodes n ON n.id = c.node_id "
+                "WHERE c.chat_id = ? AND c.message_id = ? ORDER BY c.pack_offset", pack).fetchall()
+            if not rows or any(r["pack_offset"] is None for r in rows) or not any(
+                    r["format"] == 1 and r["node_id"] in keys for r in rows):
+                return 0, 0
+            old = BlobRef(rows[0]["chat_id"], rows[0]["message_id"], rows[0]["file_id"])
+            blob = await self.transport.get(old)
+            parts: list[bytes] = []
+            plan: list[tuple[sqlite3.Row, int, int, int]] = []   # row, new offset, length, format
+            offset = rewritten = failed = 0
+            for r in rows:
+                sealed, fmt = blob[r["pack_offset"]:r["pack_offset"] + r["pack_length"]], r["format"]
+                if fmt == 1 and r["node_id"] in keys:
+                    final = r["idx"] == max(1, -(-r["node_size"] // r["chunk_size"])) - 1
+                    try:
+                        data = await asyncio.to_thread(
+                            crypto.decrypt_chunk, keys[r["node_id"]], r["node_id"], r["idx"], final, sealed)
+                    except crypto.BadKey:
+                        log.error("file %s in pack %s/%s failed its integrity check; copied as it is",
+                                  r["node_id"], *pack)
+                        failed += 1
+                    else:
+                        sealed = await asyncio.to_thread(
+                            crypto.encrypt_segments, keys[r["node_id"]], r["node_id"], r["idx"], final, data)
+                        fmt = 2
+                        rewritten += 1
+                plan.append((r, offset, len(sealed), fmt))
+                parts.append(sealed)
+                offset += len(sealed)
+            if not rewritten:
+                return 0, failed
+            if offset > self.transport.max_blob_size:   # only a pack near the limit grows past it
+                log.warning("pack %s/%s would be too large rewritten; left as it is", *pack)
+                return 0, failed
+            ref = await self.transport.put(b"".join(parts))
+            with self.conn:
+                moved = 0
+                for r, new_offset, length, fmt in plan:
+                    moved += self.conn.execute(
+                        "UPDATE chunks SET chat_id = ?, message_id = ?, file_id = ?, pack_offset = ?, "
+                        "pack_length = ?, format = ? WHERE node_id = ? AND idx = ? AND chat_id = ? "
+                        "AND message_id = ? AND pack_offset = ? AND format = ?",
+                        (ref.chat_id, ref.message_id, ref.file_id, new_offset, length, fmt,
+                         r["node_id"], r["idx"], *pack, r["pack_offset"], r["format"])).rowcount
+                if moved and self._message_unused(pack):
+                    self.conn.execute("INSERT INTO retired (chat_id, message_id, file_id) VALUES (?, ?, ?)",
+                                      (*pack, old.file_id))
+            if not moved:   # every file in it was deleted while it was sent
+                await self.discard([ref])
+                return 0, failed
+            self._forget_blobs({pack})
+            self.on_change()
+            return rewritten, failed
 
     def retired_count(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM retired").fetchone()[0]

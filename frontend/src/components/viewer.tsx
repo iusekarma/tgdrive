@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ChevronLeft, ChevronRight, Download, File as FileIcon, Film, Folder, Image as ImageIcon, Images, Info, List, Lock,
-  Music, Play, RectangleVertical, Rows2, StretchHorizontal, X,
+  Check, ChevronLeft, ChevronRight, Download, File as FileIcon, Film, Folder, Image as ImageIcon, Images, Info, List,
+  Lock, Music, Play, RectangleVertical, Rows2, Scaling, StretchHorizontal, X,
 } from "lucide-react";
 import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
@@ -18,6 +18,7 @@ import { sidecarTag } from "../player/subtitles";
 import { EntryDetails } from "./details";
 import { fade, useIdle } from "./idle";
 import { Loading } from "./loading";
+import { Menu, MenuDivider, MenuHeading, MenuItem } from "./menu";
 import { VideoPlayer, type SubtitleFile } from "./player";
 
 const DARK_BUTTON = "inline-flex rounded-lg p-2 text-white/75 hover:bg-white/10 hover:text-white";
@@ -408,6 +409,142 @@ function useReadMode(): [ReadMode, (mode: ReadMode) => void] {
   return [mode, change];
 }
 
+/** How a page is sized on screen. */
+type Fit = "page" | "width" | "height" | "fill" | "original";
+const FITS: { fit: Fit; label: string; hint: string }[] = [
+  { fit: "page", label: "Fit page", hint: "The whole page on screen" },
+  { fit: "width", label: "Fit width", hint: "As wide as the screen" },
+  { fit: "height", label: "Fit height", hint: "As tall as the screen" },
+  { fit: "fill", label: "Fill page", hint: "Covers the screen, scroll for the rest" },
+  { fit: "original", label: "Original size", hint: "One image pixel to a screen pixel" },
+];
+interface Sizing {
+  fit: Fit;
+  /** Percent of the screen's width (fit width), height (fit height), or both (fit page). */
+  size: number;
+  /** The fits in which a page is never wider than the image or video itself. */
+  limits: Partial<Record<Fit, boolean>>;
+}
+/** Kept apart for turning pages and for scrolling, which want different sizes. */
+type SizingGroup = "pages" | "scroll";
+const SIZING_KEY = "tgdrive.pageSize";
+const DEFAULT_SIZING: Record<SizingGroup, Sizing> = {
+  pages: { fit: "page", size: 100, limits: {} },
+  scroll: { fit: "width", size: 100, limits: {} },
+};
+const sized = (fit: Fit) => fit === "page" || fit === "width" || fit === "height";
+
+function useSizing(group: SizingGroup): [Sizing, (next: Partial<Sizing>) => void] {
+  const [all, setAll] = useState<Record<SizingGroup, Sizing>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(SIZING_KEY) ?? "{}") as Partial<Record<SizingGroup, Partial<Sizing>>>;
+      const read = (g: SizingGroup): Sizing => {
+        const s = { ...DEFAULT_SIZING[g], ...saved[g] };
+        return {
+          fit: FITS.some((f) => f.fit === s.fit) ? s.fit : DEFAULT_SIZING[g].fit,
+          size: Number.isFinite(s.size) ? Math.min(100, Math.max(10, s.size)) : 100,
+          limits: Object.fromEntries(FITS.map(({ fit }) => [fit, s.limits?.[fit] === true])),
+        };
+      };
+      return { pages: read("pages"), scroll: read("scroll") };
+    } catch {
+      return DEFAULT_SIZING;
+    }
+  });
+  function change(next: Partial<Sizing>) {
+    setAll((was) => {
+      const now = { ...was, [group]: { ...was[group], ...next } };
+      try {
+        localStorage.setItem(SIZING_KEY, JSON.stringify(now));
+      } catch {
+        /* private mode: the choice just isn't remembered */
+      }
+      return now;
+    });
+  }
+  return [all[group], change];
+}
+
+/** A page's natural size, in pixels. */
+interface Dims {
+  w: number;
+  h: number;
+}
+
+/** The CSS width of a page, inside a box that is a size container (so cqw and cqh
+ * are the screen's width and height); its height follows from its shape. */
+function pageWidth({ fit, size, limits }: Sizing, ratio: number, natural?: number): string {
+  const w =
+    fit === "page" ? `min(${size}cqw, ${size * ratio}cqh)`
+    : fit === "width" ? `${size}cqw`
+    : fit === "height" ? `${size * ratio}cqh`
+    : fit === "fill" ? `max(100cqw, ${100 * ratio}cqh)`
+    : natural ? `${natural}px`
+    : "100cqw";
+  return limits[fit] && natural && fit !== "original" ? `min(${w}, ${natural}px)` : w;
+}
+
+/** The reader's sizing choices, in a menu in its controls. */
+function SizingMenu({ sizing, onChange }: { sizing: Sizing; onChange: (next: Partial<Sizing>) => void }) {
+  return (
+    <Menu
+      label="Page size"
+      trigger={<Scaling size={18} />}
+      buttonClass={DARK_BUTTON}
+      width="w-64"
+    >
+      {() => (
+        <>
+          <MenuHeading>Page size</MenuHeading>
+          {FITS.map(({ fit, label, hint }) => (
+            <MenuItem key={fit} onSelect={() => onChange({ fit })}>
+              <Check size={16} className={sizing.fit === fit ? "" : "invisible"} aria-hidden="true" />
+              <span className="flex flex-col">
+                <span>{label}</span>
+                <span className="text-xs text-muted">{hint}</span>
+              </span>
+            </MenuItem>
+          ))}
+          {sized(sizing.fit) && (
+            <label className="flex flex-col gap-1 px-2.5 py-2 text-sm">
+              <span className="flex justify-between">
+                <span>
+                  {sizing.fit === "width" ? "Width" : sizing.fit === "height" ? "Height" : "Size"}
+                </span>
+                <span className="tabular-nums text-muted">{sizing.size}% of the screen</span>
+              </span>
+              <input
+                type="range"
+                min={10}
+                max={100}
+                step={5}
+                value={sizing.size}
+                onChange={(e) => onChange({ size: Number(e.target.value) })}
+                className="accent-[var(--accent)]"
+              />
+            </label>
+          )}
+          {sizing.fit !== "original" && (
+            <>
+              <MenuDivider />
+              <MenuItem onSelect={() => onChange({ limits: { ...sizing.limits, [sizing.fit]: !sizing.limits[sizing.fit] } })}>
+                <Check size={16} className={sizing.limits[sizing.fit] ? "" : "invisible"} aria-hidden="true" />
+                <span className="flex flex-col">
+                  <span>No wider than the original</span>
+                  <span className="text-xs text-muted">
+                    For {FITS.find((f) => f.fit === sizing.fit)?.label.toLowerCase()} only: small images and videos
+                    aren't enlarged
+                  </span>
+                </span>
+              </MenuItem>
+            </>
+          )}
+        </>
+      )}
+    </Menu>
+  );
+}
+
 const pageQuery = (drive: string, archive: Entry, item: ZipEntry) => ({
   queryKey: ["zipPage", drive, archive.id, item.path],
   queryFn: ({ signal }: { signal: AbortSignal }) =>
@@ -439,12 +576,12 @@ function ZipImage({
   drive,
   archive,
   item,
-  onRatio,
+  onSize,
 }: {
   drive: string;
   archive: Entry;
   item: ZipEntry;
-  onRatio: (ratio: number) => void;
+  onSize: (dims: Dims) => void;
 }) {
   const page = useQuery(pageQuery(drive, archive, item));
   const src = useObjectUrl(page.data);
@@ -456,7 +593,7 @@ function ZipImage({
       alt={baseName(item.path)}
       className="block h-full w-full object-contain"
       draggable={false}
-      onLoad={(e) => onRatio(e.currentTarget.naturalWidth / e.currentTarget.naturalHeight)}
+      onLoad={(e) => onSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
     />
   );
 }
@@ -469,13 +606,13 @@ function ZipVideo({
   archive,
   item,
   autoPlay,
-  onRatio,
+  onSize,
 }: {
   drive: string;
   archive: Entry;
   item: ZipEntry;
   autoPlay: boolean;
-  onRatio?: (ratio: number) => void;
+  onSize?: (dims: Dims) => void;
 }) {
   const url = api.fileUrl(drive, archive.id);
   const name = baseName(item.path);
@@ -516,7 +653,7 @@ function ZipVideo({
         source={{ url: src, size: item.size, blob: blob ?? undefined }}
         name={name}
         autoPlay={autoPlay}
-        onLoadedMetadata={(v) => v.videoWidth && v.videoHeight && onRatio?.(v.videoWidth / v.videoHeight)}
+        onLoadedMetadata={(v) => v.videoWidth && v.videoHeight && onSize?.({ w: v.videoWidth, h: v.videoHeight })}
       />
     );
   }
@@ -542,25 +679,36 @@ function ZipVideo({
   );
 }
 
-/** One page at a time, the next couple read ahead. Tapping either half turns. */
+/** One page at a time, the next couple read ahead. Tapping either half turns.
+ * A page bigger than the screen scrolls, starting from its top. */
 function SinglePage({
   drive,
   archive,
   items,
   current,
   turn,
+  sizing,
+  dims,
+  onSize,
 }: {
   drive: string;
   archive: Entry;
   items: ZipEntry[];
   current: number;
   turn: Pager;
+  sizing: Sizing;
+  dims: Record<string, Dims>;
+  onSize: (path: string) => (dims: Dims) => void;
 }) {
   const queryClient = useQueryClient();
   const shown = items[current];
   const video = isZipVideo(shown);
   const image = useQuery({ ...pageQuery(drive, archive, shown), enabled: !video });
   const src = useObjectUrl(image.data);
+  const box = useRef<HTMLDivElement>(null);
+  // The page on screen until the next one is in; its shape sizes it.
+  const [onScreen, setOnScreen] = useState<{ src: string; dims: Dims } | null>(null);
+  const known = dims[shown.path];
 
   useEffect(() => {
     // Read ahead only once this page is in, so it never waits behind the next ones.
@@ -571,36 +719,69 @@ function SinglePage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [image.data, video, current, items]);
 
+  // A new page starts at its top left.
+  useLayoutEffect(() => {
+    box.current?.scrollTo(0, 0);
+  }, [current, src]);
+
+  const style = (d: Dims | undefined) =>
+    d ? { width: pageWidth(sizing, d.w / d.h, d.w), aspectRatio: `${d.w} / ${d.h}` } : undefined;
+
   if (video) {
     return (
       // Its controls stay clear of the reader's own.
-      <div className="flex h-full w-full items-center justify-center pb-14">
-        <ZipVideo key={shown.path} drive={drive} archive={archive} item={shown} autoPlay />
+      <div
+        ref={box}
+        style={{ containerType: "size" }}
+        className="flex h-full w-full overflow-auto pb-14"
+      >
+        <div
+          style={style(known)}
+          className={`m-auto flex shrink-0 items-center justify-center ${known ? "" : "h-full w-full"}`}
+        >
+          <ZipVideo key={shown.path} drive={drive} archive={archive} item={shown} autoPlay onSize={onSize(shown.path)} />
+        </div>
       </div>
     );
   }
+  const imgDims = onScreen?.src === src ? onScreen.dims : (known ?? onScreen?.dims);
   return (
     <div
-      className="relative flex h-full w-full cursor-pointer items-center justify-center"
+      ref={box}
+      tabIndex={-1}
+      style={{ containerType: "size" }}
+      className="relative flex h-full w-full cursor-pointer overflow-auto outline-none"
       onClick={(e) => {
-        const box = e.currentTarget.getBoundingClientRect();
-        turn(e.clientX < box.left + box.width / 2 ? -1 : 1);
+        const at = e.currentTarget.getBoundingClientRect();
+        turn(e.clientX < at.left + at.width / 2 ? -1 : 1);
       }}
     >
       {image.error ? (
-        <Note>{image.error.message}</Note>
+        <div className="m-auto">
+          <Note>{image.error.message}</Note>
+        </div>
       ) : src ? (
         <img
           src={src}
           alt={`Page ${current + 1}`}
-          className={`h-full w-full object-contain transition-opacity ${image.isFetching && !image.data ? "opacity-40" : ""}`}
+          style={style(imgDims)}
+          className={`m-auto block shrink-0 transition-opacity ${imgDims ? "" : "h-full w-full object-contain"} ${image.isFetching && !image.data ? "opacity-40" : ""}`}
           draggable={false}
+          onLoad={(e) => {
+            const d = { w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight };
+            setOnScreen({ src: e.currentTarget.src, dims: d });
+            onSize(shown.path)(d);
+          }}
         />
       ) : (
-        <Loading label="Loading page…" />
+        <div className="m-auto">
+          <Loading label="Loading page…" />
+        </div>
       )}
       {image.isPending && src && (
-        <span className="absolute rounded-md bg-black/60 px-3 py-1.5 text-sm text-white/90">Loading page…</span>
+        <span className="pointer-events-none fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-md bg-black/60 px-3 py-1.5 text-sm text-white/90">
+          Loading page…
+        </span>
       )}
     </div>
   );
@@ -620,6 +801,9 @@ function ScrollPages({
   onPage,
   scroller,
   boxes,
+  sizing,
+  dims,
+  onSize,
 }: {
   drive: string;
   archive: Entry;
@@ -629,11 +813,14 @@ function ScrollPages({
   onPage: (page: number) => void;
   scroller: RefObject<HTMLDivElement | null>;
   boxes: RefObject<(HTMLDivElement | null)[]>;
+  sizing: Sizing;
+  dims: Record<string, Dims>;
+  onSize: (path: string) => (dims: Dims) => void;
 }) {
   const [near, setNear] = useState<Set<number>>(() => new Set([current]));
-  const [ratios, setRatios] = useState<Record<string, number>>({});
   const frame = useRef(0);
-  const guess = Object.values(ratios)[0] ?? (items.every(isZipVideo) ? 16 / 9 : 0.7);
+  const first = Object.values(dims)[0];
+  const guess = first ? first.w / first.h : items.every(isZipVideo) ? 16 / 9 : 0.7;
 
   useEffect(() => {
     const root = scroller.current;
@@ -678,36 +865,38 @@ function ScrollPages({
     });
   }
 
-  const remember = (path: string) => (ratio: number) =>
-    setRatios((was) => (Number.isFinite(ratio) && ratio > 0 && was[path] !== ratio ? { ...was, [path]: ratio } : was));
-
   return (
-    <div ref={scroller} tabIndex={-1} onScroll={onScroll} className="h-full w-full overflow-y-auto outline-none">
-      <div className={`mx-auto flex max-w-3xl flex-col ${gaps ? "gap-3 pb-24" : "pb-20"}`}>
-        {items.map((item, i) => (
-          <div
-            key={item.path}
-            ref={(el) => {
-              boxes.current[i] = el;
-            }}
-            data-index={i}
-            className="flex w-full shrink-0 items-center justify-center"
-            style={{ aspectRatio: ratios[item.path] ?? guess }}
-          >
-            {near.has(i) &&
-              (isZipVideo(item) ? (
-                <ZipVideo
-                  drive={drive}
-                  archive={archive}
-                  item={item}
-                  autoPlay={false}
-                  onRatio={remember(item.path)}
-                />
-              ) : (
-                <ZipImage drive={drive} archive={archive} item={item} onRatio={remember(item.path)} />
-              ))}
-          </div>
-        ))}
+    <div
+      ref={scroller}
+      tabIndex={-1}
+      onScroll={onScroll}
+      style={{ containerType: "size" }}
+      className="h-full w-full overflow-auto outline-none"
+    >
+      {/* Pages wider than the screen start at its left edge, so all of them can be scrolled to. */}
+      <div className={`flex flex-col ${gaps ? "gap-3 pb-24" : "pb-20"}`}>
+        {items.map((item, i) => {
+          const d = dims[item.path];
+          const ratio = d ? d.w / d.h : guess;
+          return (
+            <div
+              key={item.path}
+              ref={(el) => {
+                boxes.current[i] = el;
+              }}
+              data-index={i}
+              className="mx-auto flex max-w-none shrink-0 items-center justify-center"
+              style={{ width: pageWidth(sizing, ratio, d?.w ?? first?.w), aspectRatio: ratio }}
+            >
+              {near.has(i) &&
+                (isZipVideo(item) ? (
+                  <ZipVideo drive={drive} archive={archive} item={item} autoPlay={false} onSize={onSize(item.path)} />
+                ) : (
+                  <ZipImage drive={drive} archive={archive} item={item} onSize={onSize(item.path)} />
+                ))}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -736,6 +925,16 @@ function ZipReader({
 }) {
   const [mode, setMode] = useReadMode();
   const vertical = mode !== "pages";
+  const [sizing, setSizing] = useSizing(vertical ? "scroll" : "pages");
+  // Each page's natural size, once seen: it shapes the page in either mode.
+  const [dims, setDims] = useState<Record<string, Dims>>({});
+  const onSize = useCallback(
+    (path: string) => (d: Dims) =>
+      setDims((was) =>
+        d.w > 0 && d.h > 0 && (was[path]?.w !== d.w || was[path]?.h !== d.h) ? { ...was, [path]: d } : was,
+      ),
+    [],
+  );
   const [page, setPage] = useState(() => {
     if (initial !== undefined) return initial;
     try {
@@ -763,6 +962,11 @@ function ZipReader({
     scroller.current?.focus({ preventScroll: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
+  // Resizing the pages keeps the one being read in place.
+  useLayoutEffect(() => {
+    if (vertical) boxes.current[current]?.scrollIntoView({ block: "start" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sizing]);
 
   function jump(to: number) {
     setPage(to);
@@ -793,9 +997,21 @@ function ZipReader({
           onPage={setPage}
           scroller={scroller}
           boxes={boxes}
+          sizing={sizing}
+          dims={dims}
+          onSize={onSize}
         />
       ) : (
-        <SinglePage drive={drive} archive={archive} items={items} current={current} turn={turn} />
+        <SinglePage
+          drive={drive}
+          archive={archive}
+          items={items}
+          current={current}
+          turn={turn}
+          sizing={sizing}
+          dims={dims}
+          onSize={onSize}
+        />
       )}
       <div
         className={`pointer-events-none absolute inset-x-0 bottom-0 flex justify-center bg-linear-to-t from-black/80 to-transparent px-2 pb-2 pt-10 ${fade(idle)}`}
@@ -836,6 +1052,7 @@ function ZipReader({
             <ChevronRight size={18} />
           </button>
           <div role="group" aria-label="Reading mode" className="flex shrink-0 border-l border-white/15 pl-1 sm:pl-2">
+            <SizingMenu sizing={sizing} onChange={setSizing} />
             {MODES.map(({ mode: m, label, Icon }) => (
               <button
                 key={m}

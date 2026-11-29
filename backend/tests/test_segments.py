@@ -225,7 +225,7 @@ class SegmentedReadTest(StoreCase):
         await self.store.flush_packs()
         self.assertEqual([(r["format"], r["pack_offset"]) for r in self.rows(nid)], [(1, 0)])
         self.assertEqual(await self.read(nid), data)
-        self.assertEqual(self.store.chunk_formats(self.drive, nid), {"chunks": 1, "legacy": 0, "packed": 1})
+        self.assertEqual(self.store.chunk_formats(self.drive, nid), {"chunks": 1, "legacy": 1})
 
 
 class ReformatTest(StoreCase):
@@ -235,7 +235,7 @@ class ReformatTest(StoreCase):
         key = self.store.file_key(self.drive, nid)
         self.assertTrue(await self.store.reformat_chunk(key, nid, 1))
         self.assertEqual([r["format"] for r in self.rows(nid)], [1, 2, 1])
-        self.assertEqual(self.store.chunk_formats(self.drive, nid), {"chunks": 3, "legacy": 2, "packed": 0})
+        self.assertEqual(self.store.chunk_formats(self.drive, nid), {"chunks": 3, "legacy": 2})
         self.assertEqual(await self.read(nid), data)
         for start, end in [(CHUNK - 5, CHUNK + 5), (2 * CHUNK - 5, 2 * CHUNK + 5), (CHUNK + SEG, CHUNK + SEG + 1)]:
             self.assertEqual(await self.read(nid, start, end), data[start:end])
@@ -328,9 +328,134 @@ class ReformatTest(StoreCase):
         self.assertEqual(self.store.legacy_chunks(self.drive), [(a, 0), (a, 1), (b, 0)])
         self.assertEqual(self.store.legacy_chunks(self.drive, [folder]), [(a, 0), (a, 1)])
         self.assertEqual(self.store.legacy_chunks(self.drive, [b, c, b]), [(b, 0)])
-        self.assertEqual(self.store.chunk_formats(self.drive, c), {"chunks": 1, "legacy": 0, "packed": 0})
+        self.assertEqual(self.store.chunk_formats(self.drive, c), {"chunks": 1, "legacy": 0})
         with self.assertRaises(StorageError):
             self.store.chunk_formats(self.drive, folder)
+
+        # Summed over a selection, a folder (at any depth), or the whole drive.
+        deep = self.store.mkdir(self.drive, folder, "deep")
+        d = await self.legacy_upload("d", os.urandom(CHUNK + 1), deep)
+        self.assertEqual(self.store.chunk_totals(self.drive, [folder]),
+                         {"files": 2, "chunks": 4, "legacy": 4})
+        self.assertEqual(self.store.chunk_totals(self.drive, [b, c, folder, d]),
+                         {"files": 4, "chunks": 6, "legacy": 5})
+        self.assertEqual(self.store.chunk_totals(self.drive), self.store.chunk_totals(self.drive, [folder, b, c]))
+        self.assertEqual(self.store.legacy_chunks(self.drive, [folder]), [(a, 0), (a, 1), (d, 0), (d, 1)])
+        self.assertEqual(self.store.chunk_totals(self.drive, [])["files"], 0)
+        with self.assertRaises(StorageError):
+            self.store.chunk_totals(self.drive, ["no-such-id"])
+
+
+class PackRewriteTest(StoreCase):
+    """Small files uploaded before segments, sharing a message."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.store = self.make_store(self.store.conn, pack_dir=self.pending, pack_max_file=5000, pack_wait=60)
+
+    async def legacy_pack(self, sizes, drive=None):
+        drive = drive or self.drive
+        files = {f"p{i}-{drive.name}": os.urandom(n) for i, n in enumerate(sizes)}
+        with mock.patch.object(crypto, "encrypt_segments", crypto.encrypt_chunk):
+            ids = {name: await self.store.upload(drive, None, name, gen(data)) for name, data in files.items()}
+            await self.store.flush_packs()
+        with self.store.conn:
+            self.store.conn.execute("UPDATE chunks SET format = 1")
+        return files, ids
+
+    def pack_of(self, nid):
+        r = self.rows(nid)[0]
+        return r["chat_id"], r["message_id"]
+
+    async def test_whole_pack_is_rewritten(self):
+        files, ids = await self.legacy_pack((0, 10, 4000))
+        old = self.pack_of(ids["p0-main"])
+        self.assertEqual(self.store.chunk_totals(self.drive), {"files": 3, "chunks": 3, "legacy": 3})
+        self.assertEqual(self.store.legacy_chunks(self.drive), [])
+        self.assertEqual(self.store.legacy_packs(self.drive, [ids["p1-main"]]), [old])
+
+        keys, pieces = self.store.pack_keys(self.drive, old)
+        self.assertEqual((sorted(keys), pieces), (sorted(ids.values()), 3))
+        self.assertEqual(await self.store.reformat_pack(old, keys), (3, 0))
+        new = {self.pack_of(nid) for nid in ids.values()}
+        self.assertEqual(len(new), 1)
+        self.assertNotIn(old, new)
+        self.assertEqual({r["format"] for nid in ids.values() for r in self.rows(nid)}, {2})
+        for name, nid in ids.items():
+            self.assertEqual(await self.read(nid), files[name])
+        self.assertEqual(self.store.legacy_count(self.drive), 0)
+        self.assertEqual(await self.store.reformat_pack(old, keys), (0, 0))   # nothing left there
+
+        self.assertIn(old[1], self.messages())    # until the next snapshot
+        await self.store.backup()
+        self.assertNotIn(old[1], self.messages())
+
+    async def test_files_of_another_drive_are_copied_as_they_are(self):
+        other, _ = await self.store.create_drive(self.vault, "other", "pw-other")
+        # One pack holding files of both drives.
+        with mock.patch.object(crypto, "encrypt_segments", crypto.encrypt_chunk):
+            mine = await self.store.upload(self.drive, None, "mine", gen(b"m" * 300))
+            theirs = await self.store.upload(other, None, "theirs", gen(b"t" * 300))
+            await self.store.flush_packs()
+        with self.store.conn:
+            self.store.conn.execute("UPDATE chunks SET format = 1")
+        pack = self.pack_of(mine)
+        self.assertEqual(pack, self.pack_of(theirs))
+
+        keys, pieces = self.store.pack_keys(self.drive, pack)   # only this drive's
+        self.assertEqual((list(keys), pieces), ([mine], 1))
+        self.assertEqual(await self.store.reformat_pack(pack, keys), (1, 0))
+        self.assertEqual([r["format"] for r in self.rows(mine)], [2])
+        self.assertEqual([r["format"] for r in self.rows(theirs)], [1])
+        self.assertEqual(self.pack_of(theirs), self.pack_of(mine))   # moved too, unchanged
+        self.assertEqual(await self.read(mine), b"m" * 300)
+        self.assertEqual(b"".join([c async for c in self.store.download(other, theirs)]), b"t" * 300)
+
+        # Its own drive open, the other file is rewritten in a later pass.
+        keys, _ = self.store.pack_keys(other, self.pack_of(theirs))
+        self.assertEqual(await self.store.reformat_pack(self.pack_of(theirs), keys), (1, 0))
+        self.assertEqual(b"".join([c async for c in self.store.download(other, theirs)]), b"t" * 300)
+
+    async def test_reading_one_rewrites_its_pack(self):
+        files, ids = await self.legacy_pack((100, 200))
+        self.store.reformat_on_read = True
+        self.assertEqual(await self.read(ids["p0-main"]), files["p0-main"])
+        await asyncio.gather(*self.store._background)
+        self.assertEqual({r["format"] for nid in ids.values() for r in self.rows(nid)}, {2})
+        self.assertEqual(await self.read(ids["p1-main"]), files["p1-main"])
+
+    async def test_file_deleted_while_its_pack_is_sent(self):
+        files, ids = await self.legacy_pack((100, 200))
+        pack = self.pack_of(ids["p0-main"])
+        real_put = self.transport.put
+
+        async def put(blob):
+            ref = await real_put(blob)
+            await self.store.delete(self.drive, ids["p0-main"])
+            return ref
+
+        self.transport.put = put
+        keys, _ = self.store.pack_keys(self.drive, pack)
+        self.assertEqual(await self.store.reformat_pack(pack, keys), (2, 0))
+        self.assertEqual(await self.read(ids["p1-main"]), files["p1-main"])
+        self.assertEqual(self.store.retired_count(), 1)
+
+    async def test_job_counts_pieces(self):
+        files, ids = await self.legacy_pack((100, 200, 300))
+        big = await self.legacy_upload("big", os.urandom(CHUNK + 1))   # two chunks of its own
+        jobs = Reformatter(self.store)
+        status = jobs.add(self.drive, [ids["p0-main"]])               # one file brings its whole pack
+        self.assertEqual((status["added"], status["total"]), (3, 3))
+        self.assertEqual(jobs.add(self.drive, [ids["p1-main"]])["added"], 0)   # its pack is queued already
+        status = jobs.add(self.drive)
+        self.assertEqual((status["added"], status["total"]), (2, 5))
+        await jobs.jobs[self.drive.id].task
+        status = jobs.status(self.drive)
+        self.assertEqual((status["state"], status["done"], status["left"]), ("done", 5, 0))
+        self.assertEqual(self.store.legacy_count(self.drive), 0)
+        for name, nid in ids.items():
+            self.assertEqual(await self.read(nid), files[name])
+        self.assertEqual(len(await self.read(big)), CHUNK + 1)
 
 
 class ReformatJobTest(StoreCase):
@@ -340,8 +465,9 @@ class ReformatJobTest(StoreCase):
         jobs = Reformatter(self.store)
         self.assertIsNone(jobs.status(self.drive))
         status = jobs.add(self.drive)
-        self.assertEqual((status["total"], status["state"]), (3, "running"))
-        self.assertEqual(jobs.add(self.drive)["total"], 3)   # nothing new to add
+        self.assertEqual((status["total"], status["added"], status["state"]), (3, 3, "running"))
+        again = jobs.add(self.drive)
+        self.assertEqual((again["total"], again["added"]), (3, 0))   # nothing new to add
         await jobs.jobs[self.drive.id].task
         status = jobs.status(self.drive)
         self.assertEqual((status["state"], status["done"], status["left"]), ("done", 3, 0))
@@ -473,10 +599,13 @@ class ReformatApiTest(unittest.TestCase):
             store.conn.execute("UPDATE chunks SET format = 1")
 
         self.assertEqual(c.get(f"/api/drives/main/files/{node['id']}/chunks").json(),
-                         {"chunks": 2, "legacy": 2, "packed": 0})
+                         {"chunks": 2, "legacy": 2})
         self.assertEqual(c.get("/api/drives/main/reformat").json(), {"legacy": 2, "job": None})
+        self.assertEqual(c.post("/api/drives/main/chunks", json={"ids": [node["id"]]}).json(),
+                         {"files": 1, "chunks": 2, "legacy": 2})
+        self.assertEqual(c.post("/api/drives/main/chunks", json={"ids": ["nope"]}).status_code, 404)
         r = c.post("/api/drives/main/reformat", json={"ids": [node["id"]]})
-        self.assertEqual((r.status_code, r.json()["job"]["total"]), (200, 2))
+        self.assertEqual((r.status_code, r.json()["job"]["total"], r.json()["added"]), (200, 2, 2))
         for _ in range(100):
             body = c.get("/api/drives/main/reformat").json()
             if body["job"]["state"] == "done":

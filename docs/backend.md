@@ -284,9 +284,8 @@ It does nothing if the cache couldn't hold two chunks.
 ### Reformatting
 
 Rewrites format 1 chunks as format 2 in new messages, so old files stream
-and seek like new ones. Chunks in a pack are left alone: rewriting one
-would mean rewriting its whole pack, and being at most
-`TGDRIVE_PACK_MAX_FILE_MB` they cost little to read whole.
+and seek like new ones. A chunk with a message to itself is rewritten on
+its own; small files sharing a message are rewritten a whole pack at once.
 
 - `reformat_chunk(file_key, id, idx)`: fetches the chunk (bypassing the
   chunk cache, so a drive's worth doesn't push out what people are reading),
@@ -297,12 +296,29 @@ would mean rewriting its whole pack, and being at most
   message id and format, so a chunk changed or deleted meanwhile is not
   touched; the new message is then discarded) and adds the old message to
   `retired`. Calls `on_change`, so a backup follows.
+- `reformat_pack(pack, keys)`: under the same gate, fetches the pack, and
+  for each file in it: one in format 1 whose key is in `keys` is checked
+  and sealed again as format 2; any other (format 2 already, another
+  drive's, or one that fails its check) is copied across byte for byte. That
+  is sound because each file is sealed on its own, bound to its file and
+  place in that file, not to the message or the offset. The new pack is
+  sent and every file's row moved to it (new offset, length, format) in one
+  transaction, each guarded on its old place, and the old message retired.
+  Files deleted while it was sent are just skipped; if all were, the new
+  message is discarded. `pack_keys(drive, pack)` unwraps the keys of the
+  pack's files in one drive, which is all a drive open now can rewrite:
+  files of a locked drive sharing the pack stay in format 1, in the new
+  message, until a pass with their drive open.
 - With `reformat_on_read` (`TGDRIVE_REFORMAT_ON_READ`, on by default),
   every format 1 chunk a reader fetched whole and checked is rewritten in
-  the background (`_reformat_soon`), at no cost to the reader. At most two
-  wait at once, since each holds a chunk's plaintext.
-- `legacy_count(drive)`, `legacy_chunks(drive, ids)` (files, folders, or the
-  whole drive) and `chunk_formats(drive, id)` say what is left.
+  the background (`_reformat_soon`), at no cost to the reader. A file read
+  from a format 1 pack has its whole pack rewritten (`_reformat_pack_soon`),
+  which fetches the pack once more. At most two wait at once.
+- `legacy_count(drive)`, `legacy_chunks(drive, ids)` (chunks alone),
+  `legacy_packs(drive, ids)`, `chunk_formats(drive, id)` and
+  `chunk_totals(drive, ids)` say what is left, for a file, a selection
+  of files and folders, or the whole drive. Folders are walked with a
+  recursive query on ids (`_files_in`), so no name is decrypted.
 - `stop_reformatting()`, at shutdown, cancels the background rewrites. One
   cut off part-way may leave an unused message in the channel; its chunk
   simply stays in format 1 and is rewritten next time.
@@ -390,16 +406,20 @@ file chunks:
 ## reformat.py
 
 `Reformatter`: one background `ReformatJob` per drive, rewriting its format 1
-chunks with `Storage.reformat_chunk`. `add(drive, ids)` queues the chunks of
-the given files and folders, or the whole drive, that aren't queued
-already, and unwraps their file keys, so a job carries on after the drive
-is locked; they are dropped as each file is finished. `pause` and `resume`
-take effect between chunks; `cancel` forgets the job. A transport failure
-pauses it with `error` set, leaving that chunk first for `resume`; a chunk
-that fails its integrity check is counted in `failed` and left as it is.
-Retries are reported through `on_wait`, as for uploads. Jobs live in
-memory only: after a restart, starting again picks up the chunks still in
-format 1.
+chunks a message at a time: `Storage.reformat_chunk` for a chunk with a
+message to itself, `Storage.reformat_pack` for a pack. `add(drive, ids)`
+queues those of the given files and folders, or the whole drive, that
+aren't queued already. A file in a pack brings its whole pack, with every
+file of that drive in it. Keys are unwrapped as they are queued, so a job
+carries on after the drive is locked; a chunk's are dropped as each file
+is finished. Counts (`total`, `done`, `skipped`, `failed`, `left`, and
+`added` from `add`) are in pieces, so a pack of twelve old files counts
+twelve. `pause` and `resume` take effect between messages; `cancel`
+forgets the job. A transport failure pauses it with `error` set, leaving
+that message first for `resume`; a piece that fails its integrity check
+is counted in `failed` and left as it is. Retries are reported through
+`on_wait`, as for uploads. Jobs live in memory only: after a restart,
+starting again picks up what is still in format 1.
 
 ---
 
@@ -690,7 +710,7 @@ runs against `LocalTransport` in a temporary folder.
 | File | Covers |
 |---|---|
 | `test_core.py` | Crypto round trips and tamper detection, chunking, upload/download, ranges, the chunk cache, snapshot and restore, packs |
-| `test_segments.py` | Format 2 chunks (64 KiB chunks of several segments, with a transport that takes ranges): segment tampering, range reads fetching only their segments, pieces released before a chunk has arrived, packed files fetched alone, old `.chunk` files waiting for a pack; files with format 1 chunks, rewriting them (one chunk, on read, a whole drive, paused, failed), old messages deleted only after the next snapshot, a reader holding a rewritten chunk's old message; the Telegram range stream against a fake Bot API; the reformat API |
+| `test_segments.py` | Format 2 chunks (64 KiB chunks of several segments, with a transport that takes ranges): segment tampering, range reads fetching only their segments, pieces released before a chunk has arrived, packed files fetched alone, old `.chunk` files waiting for a pack; files with format 1 chunks, rewriting them (one chunk, on read, a whole drive, paused, failed), old messages deleted only after the next snapshot, a reader holding a rewritten chunk's old message; packs rewritten whole (on read, by a job, shared with a locked drive's files, a file deleted meanwhile); the Telegram range stream against a fake Bot API; the reformat API |
 | `test_vault.py` | Vault setup, unlock and recovery; open vs password drives; legacy drive migration; bulk move/delete; Telegram `deleteMessages` batching (with a fake); thumbnail encoding; search ranking |
 | `test_services.py` | `Storage` API surface, resumable uploads (including a flaky transport), the shared `Sessions` and its idle expiry, `UploadQueue`, `LoginThrottle`, Range parsing, `BackupScheduler` |
 | `test_webdav.py` | WebDAV end to end: turning it on and off, new passwords, sign-in and throttling, files and folders (PUT, overwrite, ranges, COPY, MOVE, DELETE), locks, PROPPATCH, read-only access and its binding to the key |

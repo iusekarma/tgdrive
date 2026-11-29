@@ -13,7 +13,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
 
-import { api, type Entry } from "../api";
+import { api, type ChunkFormats, type Entry, type ReformatJob } from "../api";
 import { useFileInfo } from "../fileinfo";
 import { formatDateTime, formatLength, formatSize, previewKind, typeName, type PreviewKind } from "../format";
 import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
@@ -66,58 +66,117 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+const pieces = (n: number) => `${n.toLocaleString()} ${n === 1 ? "piece" : "pieces"}`;
+
+/** "5 pieces: 2 current, 3 older". */
+export function describeFormats(f: ChunkFormats): string {
+  const older = f.legacy;
+  const current = f.chunks - older;
+  if (older === 0) return f.chunks === 1 ? "1 piece, current" : `${pieces(f.chunks)}, all current`;
+  if (current === 0) return f.chunks === 1 ? "1 piece, older" : `${pieces(f.chunks)}, all older`;
+  return `${pieces(f.chunks)}: ${current.toLocaleString()} current, ${older.toLocaleString()} older`;
+}
+
+const jobActive = (job: ReformatJob | null | undefined) => job?.state === "running" || job?.state === "waiting";
+
+/** Starts rewriting `ids` and follows the drive's rewrite while it runs, so the
+ * counts shown can follow too. */
+function useRewrite(drive: string, ids: string[]) {
+  const queryClient = useQueryClient();
+  const [watching, setWatching] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const key = ids.join(",");
+  useEffect(() => {
+    setWatching(false);
+    setNote(null);
+  }, [drive, key]);
+  const job = useQuery({
+    queryKey: ["reformat", drive],
+    queryFn: () => api.reformat(drive),
+    enabled: watching,
+    refetchInterval: (query) => (jobActive(query.state.data?.job) ? 2000 : false),
+  });
+  const running = watching && jobActive(job.data?.job);
+  useEffect(() => {
+    if (watching && !running) void queryClient.invalidateQueries({ queryKey: ["chunks", drive] });
+  }, [watching, running, drive, queryClient]);
+  const { busy, error, run } = useSubmit();
+  const start = () =>
+    void run(async () => {
+      const { added, ...status } = await api.startReformat(drive, ids);
+      queryClient.setQueryData(["reformat", drive], status);
+      setNote(added === 0 ? "Nothing here can be rewritten right now." : null);
+      setWatching(true);
+    });
+  return { start, running, busy, error, note };
+}
+
+type Rewrite = ReturnType<typeof useRewrite>;
+
+/** The Storage row's value: the format, the count of pieces in each, and Rewrite. */
+function StorageValue({ f, rewrite, files }: { f: ChunkFormats; rewrite: Rewrite; files?: number }) {
+  const older = f.legacy;
+  const one = files === undefined;
+  return (
+    <>
+      {older === 0 ? "Current format" : older === f.chunks ? "Older format" : "Partly in the older format"}
+      <span className="block text-xs text-muted">
+        {describeFormats(f)}
+        {!one && `, in ${files.toLocaleString()} ${files === 1 ? "file" : "files"}`}
+      </span>
+      {f.legacy > 0 &&
+        (rewrite.running ? (
+          <span className="mt-1.5 block text-xs text-muted">Rewriting in the background…</span>
+        ) : (
+          <>
+            <span className="block text-xs text-muted">
+              {one ? "It has" : "Older files have"} to arrive in full before {one ? "it plays" : "they play"}; rewriting
+              lets {one ? "it" : "them"} stream.
+            </span>
+            <Button size="sm" className="mt-1.5 -ml-2.5" disabled={rewrite.busy} onClick={rewrite.start}>
+              Rewrite
+            </Button>
+          </>
+        ))}
+      {rewrite.note && <span className="block text-xs text-muted">{rewrite.note}</span>}
+      {rewrite.error && <span className="block text-xs text-danger">{rewrite.error}</span>}
+    </>
+  );
+}
+
 /** Whether the file is in the current storage format, with a way to rewrite it
  * if not. Only asks the server's database; nothing is fetched from Telegram. */
 function StorageRow({ drive, entry }: { drive: string; entry: Entry }) {
-  const queryClient = useQueryClient();
-  const [queued, setQueued] = useState(false);
+  const rewrite = useRewrite(drive, [entry.id]);
   const formats = useQuery({
     queryKey: ["chunks", drive, entry.id],
     queryFn: () => api.chunkFormats(drive, entry.id),
     staleTime: 30_000,
-    refetchInterval: (query) => (queued && (query.state.data?.legacy ?? 0) > 0 ? 2000 : false),
+    refetchInterval: rewrite.running ? 2000 : false,
   });
-  const { busy, error, run } = useSubmit();
-  useEffect(() => setQueued(false), [drive, entry.id]);
-  const f = formats.data;
-  if (!f) return null;
+  if (!formats.data) return null;
   return (
     <Row label="Storage">
-      {f.legacy === 0 && f.packed === 0 && "Current format"}
-      {f.legacy === 0 && f.packed > 0 && (
-        <>
-          Older format
-          <span className="block text-xs text-muted">A small file sharing a message with others, so it is kept as it is.</span>
-        </>
-      )}
-      {f.legacy > 0 && (
-        <>
-          Older format
-          <span className="block text-xs text-muted">
-            {f.chunks > 1 && `${f.legacy.toLocaleString()} of ${f.chunks.toLocaleString()} pieces. `}
-            Has to arrive in full before it plays; rewriting lets it stream.
-          </span>
-          {queued ? (
-            <span className="mt-1.5 block text-xs text-muted">Rewriting in the background…</span>
-          ) : (
-            <Button
-              size="sm"
-              className="mt-1.5 -ml-2.5"
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  const next = await api.startReformat(drive, [entry.id]);
-                  queryClient.setQueryData(["reformat", drive], next);
-                  setQueued(true);
-                })
-              }
-            >
-              Rewrite
-            </Button>
-          )}
-          {error && <span className="block text-xs text-danger">{error}</span>}
-        </>
-      )}
+      <StorageValue f={formats.data} rewrite={rewrite} />
+    </Row>
+  );
+}
+
+/** The same for several items, folders' contents included at any depth. */
+function ItemsStorageRow({ drive, entries }: { drive: string; entries: Entry[] }) {
+  const ids = entries.map((e) => e.id);
+  const rewrite = useRewrite(drive, ids);
+  const totals = useQuery({
+    queryKey: ["chunks", drive, "totals", ids.join(",")],
+    queryFn: () => api.chunkTotals(drive, ids),
+    enabled: ids.length > 0,
+    staleTime: 30_000,
+    refetchInterval: rewrite.running ? 2000 : false,
+  });
+  if (!totals.data || totals.data.files === 0) return null;
+  return (
+    <Row label="Storage">
+      <StorageValue f={totals.data} rewrite={rewrite} files={totals.data.files} />
     </Row>
   );
 }
@@ -180,7 +239,7 @@ export function EntryDetails({ drive, entry, location }: { drive: string; entry:
 }
 
 /** Several items, or the folder itself when nothing is selected. */
-function Summary({ title, entries, note }: { title: string; entries: Entry[]; note?: string }) {
+function Summary({ drive, title, entries, note }: { drive: string; title: string; entries: Entry[]; note?: string }) {
   const files = entries.filter((e) => e.kind === "file");
   const folders = entries.length - files.length;
   const plural = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
@@ -194,6 +253,7 @@ function Summary({ title, entries, note }: { title: string; entries: Entry[]; no
         <Row label="Files">{plural(files.length, "file")}</Row>
         <Row label="Folders">{plural(folders, "folder")}</Row>
         <Row label="Size">{formatSize(files.reduce((sum, e) => sum + e.size, 0))}</Row>
+        <ItemsStorageRow drive={drive} entries={entries} />
       </dl>
       {note && <p className="mt-3 text-xs text-muted">{note}</p>}
     </div>
@@ -231,9 +291,9 @@ export function DetailsPanel({
       {chosen.length === 1 ? (
         <EntryDetails drive={drive} entry={chosen[0]} location={locationOf(chosen[0])} />
       ) : chosen.length > 1 ? (
-        <Summary title={`${chosen.length.toLocaleString()} selected`} entries={chosen} note="Folder sizes aren't counted." />
+        <Summary drive={drive} title={`${chosen.length.toLocaleString()} selected`} entries={chosen} note="Sizes leave out what's in folders; Storage counts it." />
       ) : (
-        <Summary title={here} entries={entries} note="Select an item to see its details. Subfolders aren't counted." />
+        <Summary drive={drive} title={here} entries={entries} note="Select an item to see its details. Sizes leave out subfolders; Storage counts them." />
       )}
     </aside>
   );

@@ -684,6 +684,24 @@ export default function BrowserPage() {
     );
   }
 
+  /** Queues the old-format chunks of these items (folders' contents included) for rewriting. */
+  async function rewrite(items: Entry[]) {
+    setNotice(null);
+    try {
+      const { added, ...status } = await api.startReformat(drive, items.map((e) => e.id));
+      queryClient.setQueryData(["reformat", drive], status);
+      void queryClient.invalidateQueries({ queryKey: ["chunks", drive] });
+      const which = items.length === 1 ? items[0].name : "Everything selected";
+      setNotice(
+        added === 0
+          ? `${which} has nothing left to rewrite.`
+          : `Rewriting ${added.toLocaleString()} ${added === 1 ? "piece" : "pieces"} in the background. Storage format, in the drive's menu, shows how it's going.`,
+      );
+    } catch (err) {
+      setNotice(err instanceof ApiError ? err.message : "The rewrite couldn't be started.");
+    }
+  }
+
   function itemMenu(entry: Entry) {
     return (
       <Menu label={`More actions for ${entry.name}`}>
@@ -744,6 +762,15 @@ export default function BrowserPage() {
                   Regenerate thumbnail
                 </MenuItem>
               )}
+              <MenuItem
+                onSelect={() => {
+                  closeMenu();
+                  void rewrite([entry]);
+                }}
+              >
+                <Layers size={16} />
+                Rewrite in new format
+              </MenuItem>
               <MenuItem onSelect={pick({ type: "rename", entry })}>
                 <Pencil size={16} />
                 Rename
@@ -1128,6 +1155,7 @@ export default function BrowserPage() {
               onBulkRename={() => setOpen({ type: "bulkRename", ...renameItems(chosen) })}
               onMove={() => setOpen({ type: "move", entries: chosen })}
               onDelete={() => setOpen({ type: "delete", entries: chosen })}
+              onRewrite={() => void rewrite(chosen)}
             />
           ) : (
             !searching &&

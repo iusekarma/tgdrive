@@ -1,11 +1,15 @@
 """Rewriting old (format 1) chunks in the current format, in the background.
 
-One job per drive, kept in memory. It holds the file keys of the files it
-still has to do, so it carries on while the drive is locked again; a
-restart forgets it, and asking again picks up from the chunks still left,
-as each one is rewritten on its own. Chunks are rewritten one at a time
-across all drives (Storage._reformat_gate), behind Telegram's limits like
-any upload.
+One job per drive, kept in memory. Its work is a queue of messages to
+rewrite: a chunk with a message to itself, or a pack of small files, which
+is rewritten whole. It holds the file keys it needs, so it carries on while
+the drive is locked again; a restart forgets it, and asking again picks up
+from what is still in format 1, as each message is rewritten on its own.
+Messages are rewritten one at a time across all drives
+(Storage._reformat_gate), behind Telegram's limits like any upload.
+
+Counts are in pieces (chunks), as the UI shows them: a pack of twelve old
+files is one message but twelve pieces.
 """
 from __future__ import annotations
 
@@ -22,14 +26,25 @@ from .transport import Wait, on_wait
 log = logging.getLogger("tgdrive.reformat")
 
 
+@dataclass(frozen=True)
+class _Item:
+    """One message to rewrite. For a chunk, `ref` is (node id, idx) and its
+    key is in the job's `keys`; for a pack, `ref` is (chat id, message id)
+    and the keys of its files in this drive come with it."""
+    kind: str                       # 'chunk' | 'pack'
+    ref: tuple
+    pieces: int                     # format 1 chunks it covers
+    keys: dict = field(default_factory=dict, compare=False, hash=False)
+
+
 @dataclass
 class ReformatJob:
-    todo: deque[tuple[str, int]] = field(default_factory=deque)   # (node id, idx), in order
-    keys: dict[str, bytes] = field(default_factory=dict)          # file keys of those still to do
-    left: Counter = field(default_factory=Counter)                # chunks still to do, per file
-    total: int = 0
+    todo: deque[_Item] = field(default_factory=deque)
+    keys: dict[str, bytes] = field(default_factory=dict)   # file keys of the chunks still to do
+    left: Counter = field(default_factory=Counter)         # chunks still to do, per file
+    total: int = 0      # pieces
     done: int = 0       # rewritten
-    skipped: int = 0    # nothing to do any more: deleted, or already rewritten
+    skipped: int = 0    # nothing to do any more: deleted, already rewritten, or not this drive's to do
     failed: int = 0     # failed their integrity check, so were left as they are
     paused: bool = False
     error: str | None = None   # why it paused itself
@@ -53,7 +68,7 @@ class ReformatJob:
             "done": self.done,
             "skipped": self.skipped,
             "failed": self.failed,
-            "left": len(self.todo),
+            "left": sum(item.pieces for item in self.todo),
             "error": self.error,
             "wait": wait and {
                 "reason": wait.reason,
@@ -75,26 +90,39 @@ class Reformatter:
 
     def add(self, drive: Drive, node_ids: list[str] | None = None) -> dict:
         """Queues the format 1 chunks of the given files and folders (or the
-        whole drive) that aren't queued already, and starts unless paused."""
+        whole drive) that aren't queued already, and starts unless paused.
+        A file in a pack brings the whole pack, so its neighbours in this
+        drive are rewritten too. The status says, in `added`, how many
+        pieces were queued."""
         chunks = self.store.legacy_chunks(drive, node_ids)
+        packs = self.store.legacy_packs(drive, node_ids)
         job = self.jobs.get(drive.id)
         if job is None or (not job.todo and not job.running):
             job = self.jobs[drive.id] = ReformatJob()   # a finished one starts its counts over
-        queued = set(job.todo)
+        queued = {(item.kind, item.ref) for item in job.todo}
+        added = 0
         for node_id, idx in chunks:
-            if (node_id, idx) in queued:
+            if ("chunk", (node_id, idx)) in queued:
                 continue
             if node_id not in job.keys:
                 job.keys[node_id] = self.store.file_key(drive, node_id)
-            job.todo.append((node_id, idx))
+            job.todo.append(_Item("chunk", (node_id, idx), 1))
             job.left[node_id] += 1
-            job.total += 1
+            added += 1
+        for pack in packs:
+            if ("pack", pack) in queued:
+                continue
+            keys, pieces = self.store.pack_keys(drive, pack)
+            if pieces:
+                job.todo.append(_Item("pack", pack, pieces, keys))
+                added += pieces
+        job.total += added
         if not job.paused:
             self._start(job)
-        return job.status()
+        return {**job.status(), "added": added}
 
     def pause(self, drive: Drive) -> dict | None:
-        """Stops after the chunk being rewritten now."""
+        """Stops after the message being rewritten now."""
         job = self.jobs.get(drive.id)
         if job is None:
             return None
@@ -110,7 +138,7 @@ class Reformatter:
         return job.status()
 
     def cancel(self, drive: Drive) -> None:
-        """Forgets the job. The chunk being rewritten now is still finished."""
+        """Forgets the job. The message being rewritten now is still finished."""
         job = self.jobs.pop(drive.id, None)
         if job is None:
             return
@@ -119,7 +147,7 @@ class Reformatter:
         job.left.clear()
 
     async def stop(self) -> None:
-        """At shutdown. A chunk cut off part-way is simply done again next time."""
+        """At shutdown. A message cut off part-way is simply done again next time."""
         tasks = [job.task for job in self.jobs.values() if job.running]
         for task in tasks:
             task.cancel()
@@ -130,34 +158,48 @@ class Reformatter:
         if job.todo and not job.running:
             job.task = asyncio.create_task(self._run(job))
 
-    async def _run(self, job: ReformatJob) -> None:
-        while job.todo and not job.paused:
-            node_id, idx = job.todo[0]
-            token = on_wait.set(job.waiting)
+    async def _do(self, job: ReformatJob, item: _Item) -> None:
+        """Rewrites one item and counts what happened to its pieces."""
+        if item.kind == "chunk":
+            node_id, idx = item.ref
             try:
                 changed = await self.store.reformat_chunk(job.keys[node_id], node_id, idx)
             except crypto.BadKey:
                 log.error("chunk %d of %s failed its integrity check; left as it is", idx, node_id)
                 job.failed += 1
-            except Exception as e:
-                log.warning("could not rewrite chunk %d of %s", idx, node_id, exc_info=True)
-                job.error = f"Telegram didn't take the chunk: {e}"
-                job.paused = True
-                return   # this chunk stays first, for resume
+                return
+            if changed:
+                job.done += 1
             else:
-                if changed:
-                    job.done += 1
-                else:
-                    job.skipped += 1
+                job.skipped += 1
+            return
+        rewritten, failed = await self.store.reformat_pack(item.ref, item.keys)
+        job.done += rewritten
+        job.failed += failed
+        job.skipped += max(0, item.pieces - rewritten - failed)
+
+    async def _run(self, job: ReformatJob) -> None:
+        while job.todo and not job.paused:
+            item = job.todo[0]
+            token = on_wait.set(job.waiting)
+            try:
+                await self._do(job, item)
+            except Exception as e:
+                log.warning("could not rewrite %s %s", item.kind, item.ref, exc_info=True)
+                job.error = f"Telegram didn't take the rewritten piece: {e}"
+                job.paused = True
+                return   # this item stays first, for resume
             finally:
                 on_wait.reset(token)
                 job.wait = None
-            if not job.todo or job.todo[0] != (node_id, idx):
+            if not job.todo or job.todo[0] is not item:
                 break   # cancelled meanwhile
             job.todo.popleft()
-            job.left[node_id] -= 1
-            if job.left[node_id] <= 0:
-                del job.left[node_id]
-                job.keys.pop(node_id, None)
+            if item.kind == "chunk":
+                node_id = item.ref[0]
+                job.left[node_id] -= 1
+                if job.left[node_id] <= 0:
+                    del job.left[node_id]
+                    job.keys.pop(node_id, None)
         if not job.todo:
             job.keys.clear()

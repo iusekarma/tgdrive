@@ -4,6 +4,7 @@ import {
   FolderInput,
   FolderPlus,
   FolderUp,
+  Layers,
   Pencil,
   PencilRuler,
   Plus,
@@ -305,6 +306,7 @@ export function SelectionBar({
   onBulkRename,
   onMove,
   onDelete,
+  onRewrite,
 }: {
   drive: string;
   chosen: Entry[];
@@ -317,6 +319,8 @@ export function SelectionBar({
   onBulkRename: () => void;
   onMove: () => void;
   onDelete: () => void;
+  /** Rewrite the selection's old-format chunks (folders' contents included). */
+  onRewrite: () => void;
 }) {
   const one = chosen.length === 1 ? chosen[0] : null;
   return (
@@ -392,6 +396,10 @@ export function SelectionBar({
                   Advanced rename
                 </MenuItem>
               )}
+              <MenuItem onSelect={pick(onRewrite)}>
+                <Layers size={16} />
+                Rewrite in new format
+              </MenuItem>
             </>
           );
         }}

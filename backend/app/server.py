@@ -210,6 +210,10 @@ class ReformatStart(BaseModel):
     ids: list[str] | None = Field(default=None, max_length=10000)
 
 
+class ChunkCount(BaseModel):
+    ids: list[str] | None = Field(default=None, max_length=10000)
+
+
 class ZipCreate(BaseModel):
     ids: NodeIds
     name: str | None = Field(None, max_length=255)
@@ -763,10 +767,17 @@ async def download_file(node_id: str, request: Request, inline: bool = False,
 
 @router.get("/drives/{name}/files/{node_id}/chunks")
 async def chunk_formats(node_id: str, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
-    """How the file is stored: `chunks` in all, `legacy` of them in the old
-    format that can be rewritten, and `packed` in the old format but sharing
-    a message with other small files, which are left as they are."""
+    """How the file is stored: `chunks` in all, and `legacy` of them still in
+    the old format, which can be rewritten."""
     return store.chunk_formats(drive, node_id)
+
+
+@router.post("/drives/{name}/chunks")
+async def chunk_totals(body: ChunkCount, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    """The same as a file's /chunks, summed over the given files and
+    everything under the given folders (or the whole drive), with `files`,
+    how many files that covers. Reads only the database."""
+    return store.chunk_totals(drive, body.ids)
 
 
 @router.get("/drives/{name}/reformat")
@@ -781,9 +792,11 @@ async def reformat_status(request: Request, drive: Drive = Depends(unlocked_driv
 async def start_reformat(body: ReformatStart, request: Request, drive: Drive = Depends(unlocked_drive),
                          store: Storage = Depends(get_store)):
     """Rewrites the old-format chunks of the given items, or the whole drive,
-    in the background. Adds to a job already running."""
+    in the background. Adds to a job already running; `added` says how many
+    chunks that was (none when everything there is new already)."""
     job = request.app.state.reformat.add(drive, body.ids)
-    return {"legacy": store.legacy_count(drive), "job": job}
+    added = job.pop("added")
+    return {"legacy": store.legacy_count(drive), "job": job, "added": added}
 
 
 @router.post("/drives/{name}/reformat/pause")
