@@ -1559,7 +1559,10 @@ export function Viewer({
     if (to) setEntry(to);
   }
 
-  function onKeyDown(e: KeyboardEvent) {
+  // On the document, not the dialog: an image leaves nothing in the dialog focused (a click on it,
+  // or the focused video going away, puts focus on the body), and keys would never reach it.
+  // What the player handles stops before it gets here.
+  function onKeyDown(e: globalThis.KeyboardEvent) {
     if (e.key === "Tab") wake();
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const field = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
@@ -1569,7 +1572,7 @@ export function Viewer({
       e.preventDefault();
       return;
     }
-    if (typing(e.target)) return;
+    if (!e.target || typing(e.target)) return;
     if (e.key === "ArrowLeft") step(-1);
     else if (e.key === "ArrowRight") step(1);
     else if (e.key === "i") setShowInfo(!showInfo);
@@ -1577,6 +1580,14 @@ export function Viewer({
     else return;
     e.preventDefault();
   }
+
+  const keys = useRef(onKeyDown);
+  keys.current = onKeyDown;
+  useEffect(() => {
+    const listener = (e: globalThis.KeyboardEvent) => keys.current(e);
+    document.addEventListener("keydown", listener);
+    return () => document.removeEventListener("keydown", listener);
+  }, []);
 
   // A horizontal swipe on a touch screen steps, as photo apps do.
   function onPointerDown(e: PointerEvent) {
@@ -1606,7 +1617,6 @@ export function Viewer({
         e.preventDefault();
         onClose();
       }}
-      onKeyDown={onKeyDown}
       onPointerMove={wake}
       onPointerDown={wake}
       className="m-0 h-dvh max-h-none w-dvw max-w-none flex-col bg-[#0f0f0f] open:flex p-0 text-white backdrop:bg-black"
