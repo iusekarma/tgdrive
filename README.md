@@ -7,6 +7,8 @@ Telegram channel that only you control. You get a web UI to browse, upload,
 preview and search them, all behind one master password. Each drive can also
 have a password of its own.
 
+![A folder of photos in tgdrive](docs/screenshots/photos-grid.webp)
+
 - End-to-end encrypted: Telegram only ever sees encrypted chunks
 - Web UI with folders (upload whole folders), uploads that resume after a dropped connection, search, thumbnails for images, videos, comics, PDFs and audio (cover art), a full-window viewer (images, video including MPEG-TS, with a choice of audio and subtitle tracks, audio, PDF, text, zip contents, CBZ comics read a page at a time), range downloads (video seeking), and folders or several files downloaded as one zip
 - Several drives, each optionally protected by its own password
@@ -15,10 +17,34 @@ have a password of its own.
 - The database is backed up to the channel automatically, so a lost server is not a lost drive
 - One Docker container; a CLI and an HTTP API are included
 
+## Screenshots
+
+All names, files and pictures below are made-up sample data.
+
+| | |
+|---|---|
+| ![Drives page](docs/screenshots/drives.webp) | ![Unlocking a drive with its own password](docs/screenshots/unlock-drive.webp) |
+| **Several drives.** Each opens with the master password or a password of its own. | **Per-drive passwords.** A drive with its own password stays locked until you enter it. |
+| ![Image viewer with details and thumbnail strip](docs/screenshots/image-viewer.webp) | ![Video thumbnails](docs/screenshots/films-grid.webp) |
+| **Viewer.** Step through a folder with the thumbnail strip, with camera and date taken in the details panel. | **Thumbnails.** Made for images, videos, comics, PDFs and audio cover art. |
+| ![Video playing with subtitles](docs/screenshots/video-player.webp) | ![Choosing a subtitle track](docs/screenshots/video-tracks.webp) |
+| **Video streaming.** Plays straight from Telegram, MKV and MPEG-TS included, with seeking. | **Tracks.** Choose between embedded audio and subtitle tracks, or a `.srt` file beside the video. |
+| ![Music player with cover art](docs/screenshots/music-player.webp) | ![Reading a CBZ comic](docs/screenshots/comic-reader.webp) |
+| **Music.** Cover art and song details read from the file's tags. | **Comics.** CBZ files are read a page at a time, without downloading the whole file. |
+| ![Zip contents](docs/screenshots/zip-viewer.webp) | ![Searching a drive](docs/screenshots/search.webp) |
+| **Zip files.** Browse a zip's contents and open the files inside. | **Search.** Find names in a folder or the whole drive (`/`). |
+
+There is a light theme as well (Settings → Appearance), though the app is mainly used, and tuned, in dark mode:
+
+| | |
+|---|---|
+| ![Drives page in light mode](docs/screenshots/drives-light.webp) | ![A photo folder in light mode](docs/screenshots/photos-grid-light.webp) |
+
 ---
 
 ## Contents
 
+- [Screenshots](#screenshots)
 - [Quick start (Docker)](#quick-start-docker)
 - [Step 1: Set up Telegram](#step-1-set-up-telegram)
 - [Step 2: Configure and start](#step-2-configure-and-start)
