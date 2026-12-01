@@ -237,6 +237,44 @@ function ItemsStorageRows({ drive, entries }: { drive: string; entries: Entry[] 
 }
 
 const bytes = (n: number) => `${n.toLocaleString()} ${n === 1 ? "byte" : "bytes"}`;
+const plural = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
+
+/** What the items and everything under them come to. Keyed under the listing,
+ * so it refreshes whenever the listing does. */
+function useTreeSize(drive: string, ids: string[], enabled = true) {
+  return useQuery({
+    queryKey: ["nodes", drive, "sizes", ids.join(",")],
+    queryFn: () => api.treeSize(drive, ids),
+    enabled: enabled && ids.length > 0,
+    staleTime: 30_000,
+  });
+}
+
+/** A size, with the exact byte count under it once that says more. */
+function SizeValue({ size }: { size: number }) {
+  return (
+    <>
+      {formatSize(size)}
+      {size >= 1024 && <span className="block text-xs text-muted">{bytes(size)}</span>}
+    </>
+  );
+}
+
+/** A folder's Size and Contains rows, counting every level below it. */
+function FolderRows({ drive, entry }: { drive: string; entry: Entry }) {
+  const query = useTreeSize(drive, [entry.id]);
+  const tree = query.data;
+  const counting = <span className="text-muted">{query.isError ? "Couldn't count" : "Counting…"}</span>;
+  return (
+    <>
+      <Row label="Size">{tree ? <SizeValue size={tree.size} /> : counting}</Row>
+      <Row label="Contains">
+        {/* The folder counts itself; it isn't in its own contents. */}
+        {tree ? `${plural(tree.files, "file")}, ${plural(tree.folders - 1, "folder")}` : counting}
+      </Row>
+    </>
+  );
+}
 
 /** "2024-05-01 12:30:00", camera-local, shown as is in the viewer's format. */
 const takenAt = (taken: string) => formatDateTime(new Date(taken.replace(" ", "T")));
@@ -254,11 +292,12 @@ export function EntryDetails({ drive, entry, location }: { drive: string; entry:
       <h3 className="mt-4 break-words text-sm font-medium">{entry.name}</h3>
       <dl className="mt-3 divide-y divide-line border-y border-line text-[13px]">
         <Row label="Type">{entry.kind === "dir" ? "Folder" : typeName(entry.name, entry.size)}</Row>
-        {entry.kind === "file" && (
+        {entry.kind === "file" ? (
           <Row label="Size">
-            {formatSize(entry.size)}
-            {entry.size >= 1024 && <span className="block text-xs text-muted">{bytes(entry.size)}</span>}
+            <SizeValue size={entry.size} />
           </Row>
+        ) : (
+          <FolderRows drive={drive} entry={entry} />
         )}
         {info?.title && <Row label="Title">{info.title}</Row>}
         {info?.artist && <Row label="Artist">{info.artist}</Row>}
@@ -297,7 +336,13 @@ export function EntryDetails({ drive, entry, location }: { drive: string; entry:
 function Summary({ drive, title, entries, note }: { drive: string; title: string; entries: Entry[]; note?: string }) {
   const files = entries.filter((e) => e.kind === "file");
   const folders = entries.length - files.length;
-  const plural = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
+  // Files alone add up here; folders need the server to look inside them.
+  const query = useTreeSize(
+    drive,
+    entries.map((e) => e.id),
+    folders > 0,
+  );
+  const tree = query.data;
   return (
     <div>
       <div className="flex aspect-video w-full items-center justify-center rounded-xl bg-ink/5">
@@ -307,7 +352,20 @@ function Summary({ drive, title, entries, note }: { drive: string; title: string
       <dl className="mt-3 divide-y divide-line border-y border-line text-[13px]">
         <Row label="Files">{plural(files.length, "file")}</Row>
         <Row label="Folders">{plural(folders, "folder")}</Row>
-        <Row label="Size">{formatSize(files.reduce((sum, e) => sum + e.size, 0))}</Row>
+        <Row label="Size">
+          {folders === 0 ? (
+            <SizeValue size={files.reduce((sum, e) => sum + e.size, 0)} />
+          ) : tree ? (
+            <>
+              <SizeValue size={tree.size} />
+              <span className="block text-xs text-muted">
+                {plural(tree.files, "file")} and {plural(tree.folders, "folder")} in all
+              </span>
+            </>
+          ) : (
+            <span className="text-muted">{query.isError ? "Couldn't count" : "Counting…"}</span>
+          )}
+        </Row>
         <ItemsStorageRows drive={drive} entries={entries} />
       </dl>
       {note && <p className="mt-3 text-xs text-muted">{note}</p>}
@@ -346,9 +404,9 @@ export function DetailsPanel({
       {chosen.length === 1 ? (
         <EntryDetails drive={drive} entry={chosen[0]} location={locationOf(chosen[0])} />
       ) : chosen.length > 1 ? (
-        <Summary drive={drive} title={`${chosen.length.toLocaleString()} selected`} entries={chosen} note="Sizes leave out what's in folders; Storage counts it." />
+        <Summary drive={drive} title={`${chosen.length.toLocaleString()} selected`} entries={chosen} />
       ) : (
-        <Summary drive={drive} title={here} entries={entries} note="Select an item to see its details. Sizes leave out subfolders; Storage counts them." />
+        <Summary drive={drive} title={here} entries={entries} note="Select an item to see its details." />
       )}
     </aside>
   );

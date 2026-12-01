@@ -478,6 +478,15 @@ class ReformatTest(StoreCase):
         with self.assertRaises(StorageError):
             self.store.chunk_totals(self.drive, ["no-such-id"])
 
+        # Sizes count every level, each item once however it was picked.
+        self.assertEqual(self.store.tree_size(self.drive, [folder]),
+                         {"files": 2, "folders": 2, "size": 3 * CHUNK + 1})
+        self.assertEqual(self.store.tree_size(self.drive, [folder, deep, b, b]),
+                         {"files": 3, "folders": 2, "size": 3 * CHUNK + 11})
+        self.assertEqual(self.store.tree_size(self.drive, [c]), {"files": 1, "folders": 0, "size": CHUNK})
+        with self.assertRaises(StorageError):
+            self.store.tree_size(self.drive, ["no-such-id"])
+
 
 class PackRewriteTest(StoreCase):
     """Small files uploaded before segments, sharing a message."""
@@ -755,6 +764,9 @@ class ReformatApiTest(unittest.TestCase):
         self.assertEqual(c.post("/api/drives/main/chunks", json={"ids": [node["id"]]}).json(),
                          {"files": 1, "chunks": 2, "legacy": 2, "messages": 2, "packed": 0, "waiting": 0})
         self.assertEqual(c.post("/api/drives/main/chunks", json={"ids": ["nope"]}).status_code, 404)
+        self.assertEqual(c.post("/api/drives/main/sizes", json={"ids": [node["id"]]}).json(),
+                         {"files": 1, "folders": 0, "size": 2 * CHUNK})
+        self.assertEqual(c.post("/api/drives/main/sizes", json={"ids": ["nope"]}).status_code, 404)
         r = c.post("/api/drives/main/reformat", json={"ids": [node["id"]]})
         self.assertEqual((r.status_code, r.json()["job"]["total"], r.json()["added"]), (200, 2, 2))
         for _ in range(100):

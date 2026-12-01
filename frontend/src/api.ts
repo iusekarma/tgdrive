@@ -69,6 +69,8 @@ export type FileChunks = ChunkFormats & { messages: number; packed: boolean; wai
 /** ChunkFormats summed over many files, folders' contents included, with the
  * distinct Telegram `messages` they're in (a pack counts once), how many files
  * are `packed` and how many still `waiting` for their pack. */
+/** The given items and everything under them, at any depth. */
+export type TreeSize = { files: number; folders: number; size: number };
 export type ChunkTotals = ChunkFormats & { files: number; messages: number; packed: number; waiting: number };
 /** Rewriting a drive's old-format chunks, in the background on the server. */
 export type ReformatJob = {
@@ -524,6 +526,8 @@ export const api = {
   startReformat: (drive: string, ids: string[] | null) =>
     request<ReformatStatus & { added: number }>("POST", `${drivePath(drive)}/reformat`, { ids }),
   /** Counts for these files and everything under these folders; reads only the database. */
+  /** Counts and bytes for these items and everything under these folders; reads only the database. */
+  treeSize: (drive: string, ids: string[]) => request<TreeSize>("POST", `${drivePath(drive)}/sizes`, { ids }),
   chunkTotals: (drive: string, ids: string[]) => request<ChunkTotals>("POST", `${drivePath(drive)}/chunks`, { ids }),
   pauseReformat: (drive: string) => request<ReformatStatus>("POST", `${drivePath(drive)}/reformat/pause`),
   resumeReformat: (drive: string) => request<ReformatStatus>("POST", `${drivePath(drive)}/reformat/resume`),
