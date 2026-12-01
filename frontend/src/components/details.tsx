@@ -13,7 +13,7 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
 
-import { api, type ChunkFormats, type Entry, type ReformatJob } from "../api";
+import { api, type ChunkFormats, type ChunkTotals, type Entry, type FileChunks, type ReformatJob } from "../api";
 import { useFileInfo } from "../fileinfo";
 import { formatDateTime, formatLength, formatSize, previewKind, typeName, type PreviewKind } from "../format";
 import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
@@ -113,19 +113,19 @@ function useRewrite(drive: string, ids: string[]) {
 
 type Rewrite = ReturnType<typeof useRewrite>;
 
-/** The Storage row's value: the format, the count of pieces in each, and Rewrite. */
+/** The Storage row's value, shown only while some pieces are in the older
+ * format: the count of pieces in each, and Rewrite. */
 function StorageValue({ f, rewrite, files }: { f: ChunkFormats; rewrite: Rewrite; files?: number }) {
   const older = f.legacy;
   const one = files === undefined;
   return (
     <>
-      {older === 0 ? "Current format" : older === f.chunks ? "Older format" : "Partly in the older format"}
+      {older === f.chunks ? "Older format" : "Partly in the older format"}
       <span className="block text-xs text-muted">
         {describeFormats(f)}
         {!one && `, in ${files.toLocaleString()} ${files === 1 ? "file" : "files"}`}
       </span>
-      {f.legacy > 0 &&
-        (rewrite.running ? (
+      {rewrite.running ? (
           <span className="mt-1.5 block text-xs text-muted">Rewriting in the background…</span>
         ) : (
           <>
@@ -137,16 +137,61 @@ function StorageValue({ f, rewrite, files }: { f: ChunkFormats; rewrite: Rewrite
               Rewrite
             </Button>
           </>
-        ))}
+        )}
       {rewrite.note && <span className="block text-xs text-muted">{rewrite.note}</span>}
       {rewrite.error && <span className="block text-xs text-danger">{rewrite.error}</span>}
     </>
   );
 }
 
-/** Whether the file is in the current storage format, with a way to rewrite it
- * if not. Only asks the server's database; nothing is fetched from Telegram. */
-function StorageRow({ drive, entry }: { drive: string; entry: Entry }) {
+const count = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
+
+/** The Telegram row's value for one file: how many messages hold it, and
+ * whether it shares one with other small files. */
+function FileMessages({ f }: { f: FileChunks }) {
+  if (f.waiting)
+    return (
+      <>
+        Not sent yet
+        <span className="block text-xs text-muted">Waiting on the server to go out with other small files</span>
+      </>
+    );
+  return (
+    <>
+      {count(f.messages, "message")}
+      {f.packed && (
+        <span className="block text-xs text-muted">
+          {f.shared > 0 ? `Shared with ${count(f.shared, "other file")}` : "Packed; the other files in it were deleted"}
+        </span>
+      )}
+    </>
+  );
+}
+
+/** The Telegram row's value for several items: the distinct messages they're
+ * in, a pack of small files counting once. */
+function TotalMessages({ t }: { t: ChunkTotals }) {
+  const sent = t.files - t.waiting;
+  return (
+    <>
+      {sent === 0 ? "Not sent yet" : count(t.messages, "message")}
+      {t.packed > 0 && (
+        <span className="block text-xs text-muted">
+          {t.packed.toLocaleString()} of {count(sent, "file")} packed with other small files
+        </span>
+      )}
+      {t.waiting > 0 && (
+        <span className="block text-xs text-muted">{count(t.waiting, "file")} waiting on the server to be sent</span>
+      )}
+    </>
+  );
+}
+
+/** While the file has pieces in the older format: how many Telegram messages
+ * hold it, and the Storage row with a way to rewrite it. Everything new is in
+ * the current format, so there's nothing to say otherwise. Only asks the
+ * server's database; nothing is fetched from Telegram. */
+function StorageRows({ drive, entry }: { drive: string; entry: Entry }) {
   const rewrite = useRewrite(drive, [entry.id]);
   const formats = useQuery({
     queryKey: ["chunks", drive, entry.id],
@@ -154,16 +199,21 @@ function StorageRow({ drive, entry }: { drive: string; entry: Entry }) {
     staleTime: 30_000,
     refetchInterval: rewrite.running ? 2000 : false,
   });
-  if (!formats.data) return null;
+  if (!formats.data || formats.data.legacy === 0) return null;
   return (
-    <Row label="Storage">
-      <StorageValue f={formats.data} rewrite={rewrite} />
-    </Row>
+    <>
+      <Row label="Telegram">
+        <FileMessages f={formats.data} />
+      </Row>
+      <Row label="Storage">
+        <StorageValue f={formats.data} rewrite={rewrite} />
+      </Row>
+    </>
   );
 }
 
 /** The same for several items, folders' contents included at any depth. */
-function ItemsStorageRow({ drive, entries }: { drive: string; entries: Entry[] }) {
+function ItemsStorageRows({ drive, entries }: { drive: string; entries: Entry[] }) {
   const ids = entries.map((e) => e.id);
   const rewrite = useRewrite(drive, ids);
   const totals = useQuery({
@@ -173,11 +223,16 @@ function ItemsStorageRow({ drive, entries }: { drive: string; entries: Entry[] }
     staleTime: 30_000,
     refetchInterval: rewrite.running ? 2000 : false,
   });
-  if (!totals.data || totals.data.files === 0) return null;
+  if (!totals.data || totals.data.legacy === 0) return null;
   return (
-    <Row label="Storage">
-      <StorageValue f={totals.data} rewrite={rewrite} files={totals.data.files} />
-    </Row>
+    <>
+      <Row label="Telegram">
+        <TotalMessages t={totals.data} />
+      </Row>
+      <Row label="Storage">
+        <StorageValue f={totals.data} rewrite={rewrite} files={totals.data.files} />
+      </Row>
+    </>
   );
 }
 
@@ -225,7 +280,7 @@ export function EntryDetails({ drive, entry, location }: { drive: string; entry:
         {info?.camera && <Row label="Camera">{info.camera}</Row>}
         {info?.modified !== undefined && <Row label="Modified">{formatDateTime(new Date(info.modified * 1000))}</Row>}
         <Row label="Added">{formatDateTime(new Date(entry.created_at * 1000))}</Row>
-        {entry.kind === "file" && <StorageRow drive={drive} entry={entry} />}
+        {entry.kind === "file" && <StorageRows drive={drive} entry={entry} />}
         <Row label="Location">{location}</Row>
       </dl>
       {media && info && !shape && (
@@ -253,7 +308,7 @@ function Summary({ drive, title, entries, note }: { drive: string; title: string
         <Row label="Files">{plural(files.length, "file")}</Row>
         <Row label="Folders">{plural(folders, "folder")}</Row>
         <Row label="Size">{formatSize(files.reduce((sum, e) => sum + e.size, 0))}</Row>
-        <ItemsStorageRow drive={drive} entries={entries} />
+        <ItemsStorageRows drive={drive} entries={entries} />
       </dl>
       {note && <p className="mt-3 text-xs text-muted">{note}</p>}
     </div>

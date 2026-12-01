@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, TriangleAlert } from "lucide-react";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { api, type ReformatStatus, type WebDavStatus } from "../api";
 import { DRIVE_NAME, formatDate, PASSWORD_MIN } from "../format";
@@ -764,7 +764,7 @@ export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () 
       {status.data && (
         <div className="space-y-4">
           <p className="text-sm text-muted">
-            Files uploaded before an update are stored in an older format: each 16 MB piece has to arrive from Telegram
+            Files uploaded before an update are stored in an older format: each <em>n</em> MB piece has to arrive from Telegram
             in full before any of it plays. Rewriting them lets them stream and seek like new uploads. Nothing about the
             files changes, and it can be stopped at any time.
           </p>
@@ -830,5 +830,95 @@ export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () 
         </div>
       )}
     </Dialog>
+  );
+}
+
+/** While a drive's old-format chunks are being rewritten (or the rewrite is
+ * paused), a toast that says how far along it is, with Pause or Resume, Stop,
+ * and Details for the full dialog. Checks once when the drive opens (and on
+ * focus), then every two seconds while it runs; a rewrite started from this
+ * page shows at once, since starting one sets the same query. */
+export function RewriteToast({ drive, onDetails }: { drive: string; onDetails: () => void }) {
+  const queryClient = useQueryClient();
+  const status = useQuery({
+    queryKey: ["reformat", drive],
+    queryFn: () => api.reformat(drive),
+    refetchInterval: (query) => {
+      const state = query.state.data?.job?.state;
+      return state === "running" || state === "waiting" ? 2000 : false;
+    },
+  });
+  const job = status.data?.job ?? null;
+  const shown = job !== null && job.state !== "done";
+
+  // When it finishes, the files' Storage rows catch up.
+  const wasShown = useRef(shown);
+  useEffect(() => {
+    if (wasShown.current && !shown) void queryClient.invalidateQueries({ queryKey: ["chunks", drive] });
+    wasShown.current = shown;
+  }, [shown, drive, queryClient]);
+
+  const { busy, error, run } = useSubmit();
+  const act = (call: () => Promise<ReformatStatus | void>) =>
+    void run(async () => {
+      const next = await call();
+      if (next) queryClient.setQueryData(["reformat", drive], next);
+      else await queryClient.invalidateQueries({ queryKey: ["reformat", drive] });
+      void queryClient.invalidateQueries({ queryKey: ["chunks", drive] });
+    });
+
+  if (!shown) return null;
+  const handled = job.done + job.skipped + job.failed;
+  const percent = job.total ? Math.round((handled / job.total) * 100) : 0;
+  const paused = job.state === "paused";
+
+  return (
+    <div
+      role="status"
+      className="flex w-[min(30rem,100%)] flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border border-line bg-surface py-2 pl-4 pr-1.5 text-sm shadow-xl shadow-black/20"
+    >
+      <div className="min-w-0 flex-1 basis-48 space-y-1.5">
+        <p className="truncate">
+          {paused ? "Rewrite paused" : "Rewriting older files"}{" "}
+          <span className="tabular-nums text-muted">
+            {handled.toLocaleString()} of {plural(job.total, "piece")}
+          </span>
+          {job.state === "waiting" && job.wait && (
+            <span className="text-muted"> · {WAIT_REASONS[job.wait.reason]}, retrying in {Math.ceil(job.wait.retry_in)} s</span>
+          )}
+        </p>
+        <span
+          className="block h-1 overflow-hidden rounded-full bg-ink/10"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={percent}
+          aria-label="Rewritten"
+        >
+          <span
+            className={`block h-full rounded-full transition-[width] ${paused ? "bg-muted" : "bg-accent"}`}
+            style={{ width: `${percent}%` }}
+          />
+        </span>
+        {(job.error || error) && <span className="block text-xs text-danger">{job.error ?? error}</span>}
+      </div>
+      <span className="flex items-center">
+        <Button size="sm" onClick={onDetails}>
+          Details
+        </Button>
+        {paused ? (
+          <Button size="sm" disabled={busy} onClick={() => act(() => api.resumeReformat(drive))}>
+            Resume
+          </Button>
+        ) : (
+          <Button size="sm" disabled={busy} onClick={() => act(() => api.pauseReformat(drive))}>
+            Pause
+          </Button>
+        )}
+        <Button size="sm" variant="danger" disabled={busy} onClick={() => act(() => api.cancelReformat(drive))}>
+          Stop
+        </Button>
+      </span>
+    </div>
   );
 }

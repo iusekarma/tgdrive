@@ -354,7 +354,8 @@ class SegmentedReadTest(StoreCase):
         await self.store.flush_packs()
         self.assertEqual([(r["format"], r["pack_offset"]) for r in self.rows(nid)], [(1, 0)])
         self.assertEqual(await self.read(nid), data)
-        self.assertEqual(self.store.chunk_formats(self.drive, nid), {"chunks": 1, "legacy": 1})
+        self.assertEqual(self.store.chunk_formats(self.drive, nid),
+                         {"chunks": 1, "legacy": 1, "messages": 1, "packed": True, "waiting": False, "shared": 0})
 
 
 class ReformatTest(StoreCase):
@@ -364,7 +365,8 @@ class ReformatTest(StoreCase):
         key = self.store.file_key(self.drive, nid)
         self.assertTrue(await self.store.reformat_chunk(key, nid, 1))
         self.assertEqual([r["format"] for r in self.rows(nid)], [1, 2, 1])
-        self.assertEqual(self.store.chunk_formats(self.drive, nid), {"chunks": 3, "legacy": 2})
+        self.assertEqual(self.store.chunk_formats(self.drive, nid),
+                         {"chunks": 3, "legacy": 2, "messages": 3, "packed": False, "waiting": False, "shared": 0})
         self.assertEqual(await self.read(nid), data)
         for start, end in [(CHUNK - 5, CHUNK + 5), (2 * CHUNK - 5, 2 * CHUNK + 5), (CHUNK + SEG, CHUNK + SEG + 1)]:
             self.assertEqual(await self.read(nid, start, end), data[start:end])
@@ -458,7 +460,8 @@ class ReformatTest(StoreCase):
         self.assertEqual(self.store.legacy_chunks(self.drive), [(a, 0), (a, 1), (b, 0)])
         self.assertEqual(self.store.legacy_chunks(self.drive, [folder]), [(a, 0), (a, 1)])
         self.assertEqual(self.store.legacy_chunks(self.drive, [b, c, b]), [(b, 0)])
-        self.assertEqual(self.store.chunk_formats(self.drive, c), {"chunks": 1, "legacy": 0})
+        self.assertEqual(self.store.chunk_formats(self.drive, c),
+                         {"chunks": 1, "legacy": 0, "messages": 1, "packed": False, "waiting": False, "shared": 0})
         with self.assertRaises(StorageError):
             self.store.chunk_formats(self.drive, folder)
 
@@ -466,9 +469,9 @@ class ReformatTest(StoreCase):
         deep = self.store.mkdir(self.drive, folder, "deep")
         d = await self.legacy_upload("d", os.urandom(CHUNK + 1), deep)
         self.assertEqual(self.store.chunk_totals(self.drive, [folder]),
-                         {"files": 2, "chunks": 4, "legacy": 4})
+                         {"files": 2, "chunks": 4, "legacy": 4, "messages": 4, "packed": 0, "waiting": 0})
         self.assertEqual(self.store.chunk_totals(self.drive, [b, c, folder, d]),
-                         {"files": 4, "chunks": 6, "legacy": 5})
+                         {"files": 4, "chunks": 6, "legacy": 5, "messages": 6, "packed": 0, "waiting": 0})
         self.assertEqual(self.store.chunk_totals(self.drive), self.store.chunk_totals(self.drive, [folder, b, c]))
         self.assertEqual(self.store.legacy_chunks(self.drive, [folder]), [(a, 0), (a, 1), (d, 0), (d, 1)])
         self.assertEqual(self.store.chunk_totals(self.drive, [])["files"], 0)
@@ -500,7 +503,9 @@ class PackRewriteTest(StoreCase):
     async def test_whole_pack_is_rewritten(self):
         files, ids = await self.legacy_pack((0, 10, 4000))
         old = self.pack_of(ids["p0-main"])
-        self.assertEqual(self.store.chunk_totals(self.drive), {"files": 3, "chunks": 3, "legacy": 3})
+        self.assertEqual(self.store.chunk_totals(self.drive),
+                         {"files": 3, "chunks": 3, "legacy": 3, "messages": 1, "packed": 3, "waiting": 0})
+        self.assertEqual(self.store.chunk_formats(self.drive, ids["p1-main"])["shared"], 2)
         self.assertEqual(self.store.legacy_chunks(self.drive), [])
         self.assertEqual(self.store.legacy_packs(self.drive, [ids["p1-main"]]), [old])
 
@@ -643,6 +648,22 @@ class ReformatJobTest(StoreCase):
         jobs.cancel(self.drive)
         self.assertIsNone(jobs.status(self.drive))
 
+    async def test_adding_to_a_paused_job_resumes_it(self):
+        a = await self.legacy_upload("a", os.urandom(2 * CHUNK))
+        b = await self.legacy_upload("b", os.urandom(100))
+        jobs = Reformatter(self.store)
+        jobs.add(self.drive, [a])
+        jobs.pause(self.drive)
+        await jobs.jobs[self.drive.id].task
+        self.assertEqual(jobs.status(self.drive)["state"], "paused")
+
+        status = jobs.add(self.drive, [b])          # Rewrite pressed on another folder
+        self.assertEqual((status["added"], status["total"], status["state"]), (1, 3, "running"))
+        await jobs.jobs[self.drive.id].task
+        status = jobs.status(self.drive)
+        self.assertEqual((status["state"], status["done"]), ("done", 3))
+        self.assertEqual(self.store.legacy_count(self.drive), 0)
+
 
 class TelegramStreamTest(unittest.IsolatedAsyncioTestCase):
     """The range stream against a fake Bot API."""
@@ -729,10 +750,10 @@ class ReformatApiTest(unittest.TestCase):
             store.conn.execute("UPDATE chunks SET format = 1")
 
         self.assertEqual(c.get(f"/api/drives/main/files/{node['id']}/chunks").json(),
-                         {"chunks": 2, "legacy": 2})
+                         {"chunks": 2, "legacy": 2, "messages": 2, "packed": False, "waiting": False, "shared": 0})
         self.assertEqual(c.get("/api/drives/main/reformat").json(), {"legacy": 2, "job": None})
         self.assertEqual(c.post("/api/drives/main/chunks", json={"ids": [node["id"]]}).json(),
-                         {"files": 1, "chunks": 2, "legacy": 2})
+                         {"files": 1, "chunks": 2, "legacy": 2, "messages": 2, "packed": 0, "waiting": 0})
         self.assertEqual(c.post("/api/drives/main/chunks", json={"ids": ["nope"]}).status_code, 404)
         r = c.post("/api/drives/main/reformat", json={"ids": [node["id"]]})
         self.assertEqual((r.status_code, r.json()["job"]["total"], r.json()["added"]), (200, 2, 2))

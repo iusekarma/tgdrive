@@ -439,16 +439,31 @@ The file browser for one drive and folder.
 - **Details**: each item's menu has **Details**, which opens
   `DetailsDialog`. On wide screens the panel button in the top bar
   shows `DetailsPanel` (remembered in `localStorage`): the one selected item,
-  totals for several, or the folder when nothing is selected. Its
+  totals for several, or the folder when nothing is selected. When any
+  of them are in the older format, a **Telegram** row says how many
+  messages hold them (a pack of small files counts once, so a folder of
+  90 small files may be in 2; for one file, whether it shares its message,
+  "Shared with 81 other files", or is still waiting on the server for its
+  pack; for several, how many are packed and how many waiting), and a
   **Storage** row says how many pieces are in the current and the older
-  format ("5 pieces: 2 current, 3 older"), for the file
+  format ("5 pieces: 2 current, 3 older"). When all are current there are
+  neither. Both rows come from one query, for the file
   (`["chunks", drive, id]`) or for the selection or folder, contents at
   any depth included (`["chunks", drive, "totals", ids]`), with **Rewrite**
   when some can be rewritten. It follows the rewrite as it runs.
 - **Rewrite in new format**: in each item's menu and the selection's **⋯**
   menu. Queues the old-format pieces of the items, folders' contents
-  included, and says how many in a toast; **Storage format** in the
-  drive's menu follows the work.
+  included, onto the drive's one rewrite (resuming it if paused), and says
+  how many in a toast. It and **Storage format** in the drive's menu show
+  only while the drive has old-format pieces or an unfinished rewrite
+  (`["reformat", drive]`): new uploads are all in the current format, so
+  once the old ones are rewritten they go away.
+- **Rewrite in progress**: `RewriteToast` sits in the browser's dock while
+  the drive's rewrite runs or is paused, wherever it was started: pieces
+  done of the total, a progress bar, **Details** (opens `ReformatDialog`),
+  **Pause** / **Resume** and **Stop**. It reads `["reformat", drive]` when
+  the drive opens and on focus, every two seconds while the rewrite runs,
+  and refreshes the `["chunks", drive]` counts when it ends.
 
 ## music/ and pages/MusicPage.tsx
 
