@@ -35,6 +35,7 @@ import {
   RecoveryKeyDialog,
   ReformatDialog,
   RenameDriveDialog,
+  RewriteToast,
   WebDavDialog,
   type PasswordAction,
 } from "../components/driveDialogs";
@@ -187,6 +188,12 @@ export default function BrowserPage() {
     placeholderData: keepPreviousData,
   });
   const drives = useQuery({ queryKey: ["drives"], queryFn: api.drives });
+  // Older-format pieces left in the drive. New uploads are all in the current
+  // format, so once none are left (and no rewrite is unfinished) the rewrite
+  // options are hidden. RewriteToast keeps this fresh while a rewrite runs.
+  const reformat = useQuery({ queryKey: ["reformat", drive], queryFn: () => api.reformat(drive) });
+  const reformatJob = reformat.data?.job;
+  const hasLegacy = (reformat.data?.legacy ?? 0) > 0 || (!!reformatJob && reformatJob.state !== "done");
   const info = drives.data?.find((d) => d.name === drive);
   const status = listing.error instanceof ApiError ? listing.error.status : null;
   const driveLocked = listing.error instanceof ApiError && listing.error.locked === "drive";
@@ -696,7 +703,7 @@ export default function BrowserPage() {
       setNotice(
         added === 0
           ? `${which} has nothing left to rewrite.`
-          : `Rewriting ${added.toLocaleString()} ${added === 1 ? "piece" : "pieces"} in the background. Storage format, in the drive's menu, shows how it's going.`,
+          : `Rewriting ${added.toLocaleString()} ${added === 1 ? "piece" : "pieces"} in the background.`,
       );
     } catch (err) {
       setNotice(err instanceof ApiError ? err.message : "The rewrite couldn't be started.");
@@ -763,15 +770,17 @@ export default function BrowserPage() {
                   Regenerate thumbnail
                 </MenuItem>
               )}
-              <MenuItem
-                onSelect={() => {
-                  closeMenu();
-                  void rewrite([entry]);
-                }}
-              >
-                <Layers size={16} />
-                Rewrite in new format
-              </MenuItem>
+              {hasLegacy && (
+                <MenuItem
+                  onSelect={() => {
+                    closeMenu();
+                    void rewrite([entry]);
+                  }}
+                >
+                  <Layers size={16} />
+                  Rewrite in new format
+                </MenuItem>
+              )}
               <MenuItem onSelect={pick({ type: "rename", entry })}>
                 <Pencil size={16} />
                 Rename
@@ -869,10 +878,12 @@ export default function BrowserPage() {
                 <Network size={16} />
                 WebDAV access
               </MenuItem>
-              <MenuItem onSelect={pick({ type: "reformat" })}>
-                <Layers size={16} />
-                Storage format
-              </MenuItem>
+              {hasLegacy && (
+                <MenuItem onSelect={pick({ type: "reformat" })}>
+                  <Layers size={16} />
+                  Storage format
+                </MenuItem>
+              )}
               <MenuItem onSelect={pick({ type: "shortcuts" })}>
                 <CircleHelp size={16} />
                 Keyboard shortcuts
@@ -1094,6 +1105,7 @@ export default function BrowserPage() {
         </main>
 
         <Dock>
+          <RewriteToast drive={drive} onDetails={() => setOpen({ type: "reformat" })} />
           {notice && (
             <Toast>
               <span className="min-w-0">{notice}</span>
@@ -1159,7 +1171,7 @@ export default function BrowserPage() {
               onBulkRename={() => setOpen({ type: "bulkRename", ...renameItems(chosen) })}
               onMove={() => setOpen({ type: "move", entries: chosen })}
               onDelete={() => setOpen({ type: "delete", entries: chosen })}
-              onRewrite={() => void rewrite(chosen)}
+              onRewrite={hasLegacy ? () => void rewrite(chosen) : undefined}
             />
           ) : (
             !searching &&

@@ -319,8 +319,9 @@ export function SelectionBar({
   onBulkRename: () => void;
   onMove: () => void;
   onDelete: () => void;
-  /** Rewrite the selection's old-format chunks (folders' contents included). */
-  onRewrite: () => void;
+  /** Rewrite the selection's old-format chunks (folders' contents included);
+   * left out when the drive has none. */
+  onRewrite?: () => void;
 }) {
   const one = chosen.length === 1 ? chosen[0] : null;
   return (
@@ -396,10 +397,12 @@ export function SelectionBar({
                   Advanced rename
                 </MenuItem>
               )}
-              <MenuItem onSelect={pick(onRewrite)}>
-                <Layers size={16} />
-                Rewrite in new format
-              </MenuItem>
+              {onRewrite && (
+                <MenuItem onSelect={pick(onRewrite)}>
+                  <Layers size={16} />
+                  Rewrite in new format
+                </MenuItem>
+              )}
             </>
           );
         }}

@@ -1537,32 +1537,50 @@ class Storage:
 
     def chunk_totals(self, drive: Drive, node_ids: list[str] | None = None) -> dict:
         """chunk_formats summed over the given files and everything under the
-        given folders (or the whole drive), with how many files that is."""
+        given folders (or the whole drive), with how many files that is.
+        Also how the files sit in Telegram: `messages`, how many messages
+        their chunks are in (a pack counts once), `packed`, how many files
+        share a message with others, and `waiting`, how many are still on
+        local disk waiting for their pack to be sent."""
         prefix, files, params = self._files_in(drive, node_ids)
         rows = self.conn.execute(
             f"{prefix}SELECT n.id, "
             f"(SELECT COUNT(*) FROM chunks c WHERE c.node_id = n.id) AS chunks, "
-            f"(SELECT COUNT(*) FROM chunks c WHERE c.node_id = n.id AND {_LEGACY}) AS legacy {files}",
-            params).fetchall()
-        total = {"files": len(rows), "chunks": 0, "legacy": 0}
+            f"(SELECT COUNT(*) FROM chunks c WHERE c.node_id = n.id AND {_LEGACY}) AS legacy, "
+            f"EXISTS (SELECT 1 FROM chunks c WHERE c.node_id = n.id AND c.pack_offset IS NOT NULL) AS packed "
+            f"{files}", params).fetchall()
+        messages = self.conn.execute(
+            f"{prefix}SELECT COUNT(*) FROM (SELECT DISTINCT c.chat_id, c.message_id FROM chunks c "
+            f"WHERE c.node_id IN (SELECT n.id {files}))", params).fetchone()[0]
+        total = {"files": len(rows), "chunks": 0, "legacy": 0, "messages": messages, "packed": 0, "waiting": 0}
         for r in rows:
             if r["chunks"] == 0:   # still on local disk, waiting for its pack
                 waiting = self._waiting.get(r["id"])
                 total["chunks"] += 1
                 total["legacy"] += int(waiting is not None and waiting.format == 1)
+                total["waiting"] += 1
                 continue
             total["chunks"] += r["chunks"]
             total["legacy"] += r["legacy"]
+            total["packed"] += r["packed"]
         return total
 
     def chunk_formats(self, drive: Drive, node_id: str) -> dict:
-        """How a file's chunks are stored: how many there are, and how many
-        of them are still in format 1."""
+        """How a file's chunks are stored: how many there are, how many of
+        them are still in format 1, how many Telegram messages hold them,
+        whether it is in a pack or waiting for one, and `shared`, how many
+        other files (of any drive) its pack holds."""
         entry = self.stat(drive, node_id)
         if entry.kind != "file":
             raise StorageError("not a file")
         total = self.chunk_totals(drive, [node_id])
-        return {"chunks": total["chunks"], "legacy": total["legacy"]}
+        shared = self.conn.execute(
+            "SELECT COUNT(DISTINCT o.node_id) FROM chunks c JOIN chunks o "
+            "ON o.chat_id = c.chat_id AND o.message_id = c.message_id "
+            "WHERE c.node_id = ? AND c.pack_offset IS NOT NULL AND o.node_id != ?",
+            (node_id, node_id)).fetchone()[0]
+        return {"chunks": total["chunks"], "legacy": total["legacy"], "messages": total["messages"],
+                "packed": total["packed"] == 1, "waiting": total["waiting"] == 1, "shared": shared}
 
     def file_key(self, drive: Drive, node_id: str) -> bytes:
         return self._file_key(drive, node_id)

@@ -360,7 +360,11 @@ its own; small files sharing a message are rewritten a whole pack at once.
   `legacy_packs(drive, ids)`, `chunk_formats(drive, id)` and
   `chunk_totals(drive, ids)` say what is left, for a file, a selection
   of files and folders, or the whole drive. Folders are walked with a
-  recursive query on ids (`_files_in`), so no name is decrypted.
+  recursive query on ids (`_files_in`), so no name is decrypted. Both also
+  say how the files sit in Telegram, for the details panel: `messages`
+  (distinct messages, a pack counting once) and how many files are
+  `packed` or still `waiting` for their pack; `chunk_formats` adds
+  `shared`, how many other files (of any drive) its pack holds.
 - `stop_reformatting()`, at shutdown, cancels the background rewrites. One
   cut off part-way may leave an unused message in the channel; its chunk
   simply stays in format 1 and is rewritten next time.
@@ -458,7 +462,9 @@ file chunks:
 chunks a message at a time: `Storage.reformat_chunk` for a chunk with a
 message to itself, `Storage.reformat_pack` for a pack. `add(drive, ids)`
 queues those of the given files and folders, or the whole drive, that
-aren't queued already. A file in a pack brings its whole pack, with every
+aren't queued already, onto the job running (one job per drive, so
+rewrites asked for in different folders merge), and resumes it if it was
+paused. A file in a pack brings its whole pack, with every
 file of that drive in it. Keys are unwrapped as they are queued, so a job
 carries on after the drive is locked; a chunk's are dropped as each file
 is finished. Counts (`total`, `done`, `skipped`, `failed`, `left`, and

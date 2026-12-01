@@ -260,11 +260,21 @@ class PackTest(unittest.IsolatedAsyncioTestCase):
         part = b"".join([c async for c in self.store.download(self.drive, ids["f2"], 10, 20)])
         self.assertEqual(part, files["f2"][10:20])
 
+        totals = self.store.chunk_totals(self.drive)
+        self.assertEqual((totals["messages"], totals["packed"], totals["waiting"]), (1, 0, 4))
+        self.assertTrue(self.store.chunk_formats(self.drive, ids["f1"])["waiting"])
+
         await self.store.flush_packs()
         self.assertEqual((len(self.messages()), self.waiting()), (2, []))
         for name, data in files.items():
             self.assertEqual(await read(self.store, self.drive, ids[name]), data)
         self.assertEqual(await read(self.store, self.drive, big_id), big)
+        # The big file has a message to itself; the four small ones share one.
+        totals = self.store.chunk_totals(self.drive)
+        self.assertEqual((totals["files"], totals["messages"], totals["packed"], totals["waiting"]), (5, 2, 4, 0))
+        f1 = self.store.chunk_formats(self.drive, ids["f1"])
+        self.assertEqual((f1["messages"], f1["packed"], f1["waiting"], f1["shared"]), (1, True, False, 3))
+        self.assertEqual(self.store.chunk_formats(self.drive, big_id)["shared"], 0)
 
     async def test_full_pack_goes_out_and_timer_sends_the_rest(self):
         self.store.pack_wait = 0.05

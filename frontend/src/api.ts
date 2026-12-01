@@ -61,8 +61,15 @@ export type UploadWait = {
 /** How a file is stored: `chunks` in all, and `legacy` of them in the old
  * format (sealed whole, so they can't be streamed), which can be rewritten. */
 export type ChunkFormats = { chunks: number; legacy: number };
-/** ChunkFormats summed over many files, folders' contents included. */
-export type ChunkTotals = ChunkFormats & { files: number };
+/** A file's ChunkFormats, and how it sits in Telegram: `messages` holding its
+ * chunks, whether it shares one with other small files (`packed`, with
+ * `shared` other files in it) or is still `waiting` on the server to be sent
+ * with them. */
+export type FileChunks = ChunkFormats & { messages: number; packed: boolean; waiting: boolean; shared: number };
+/** ChunkFormats summed over many files, folders' contents included, with the
+ * distinct Telegram `messages` they're in (a pack counts once), how many files
+ * are `packed` and how many still `waiting` for their pack. */
+export type ChunkTotals = ChunkFormats & { files: number; messages: number; packed: number; waiting: number };
 /** Rewriting a drive's old-format chunks, in the background on the server. */
 export type ReformatJob = {
   state: "running" | "waiting" | "paused" | "done";
@@ -510,7 +517,7 @@ export const api = {
   deleteThumbnail: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/files/${id}/thumbnail`),
 
   chunkFormats: (drive: string, id: string) =>
-    request<ChunkFormats>("GET", `${drivePath(drive)}/files/${id}/chunks`),
+    request<FileChunks>("GET", `${drivePath(drive)}/files/${id}/chunks`),
   reformat: (drive: string) => request<ReformatStatus>("GET", `${drivePath(drive)}/reformat`),
   /** Rewrites the old-format chunks of these files and folders, or the whole drive (`null`). */
   /** `added`: how many chunks this queued; none when everything there is new already. */

@@ -90,7 +90,8 @@ class Reformatter:
 
     def add(self, drive: Drive, node_ids: list[str] | None = None) -> dict:
         """Queues the format 1 chunks of the given files and folders (or the
-        whole drive) that aren't queued already, and starts unless paused.
+        whole drive) that aren't queued already, and starts, resuming a
+        paused job: asking for a rewrite means wanting it to run.
         A file in a pack brings the whole pack, so its neighbours in this
         drive are rewritten too. The status says, in `added`, how many
         pieces were queued."""
@@ -117,8 +118,8 @@ class Reformatter:
                 job.todo.append(_Item("pack", pack, pieces, keys))
                 added += pieces
         job.total += added
-        if not job.paused:
-            self._start(job)
+        job.paused, job.error = False, None
+        self._start(job)
         return {**job.status(), "added": added}
 
     def pause(self, drive: Drive) -> dict | None:
