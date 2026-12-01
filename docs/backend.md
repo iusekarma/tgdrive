@@ -543,8 +543,11 @@ the length, the library's is used. Each report's added time goes to its
 day in `listen_days`. `plays` pages the history by `(started_at, id)`;
 `song_stats` (each song's listens and first and last, cached until the
 history changes) feeds the `plays` fields on songs and the play-count
-sorts; `totals` and `days` feed the stats. Writes ask for a snapshot
-within `music_backup_debounce` (15 min) rather than the usual 30 s.
+sorts; `totals` and `days` feed the stats; `listens` (every listen as
+`(time, song)`, oldest first, cached the same way) feeds the mixes. A
+day's time is `seconds` plus `imported` (a Namida backup's total for the
+day). Writes ask for a snapshot within `music_backup_debounce` (15 min)
+rather than the usual 30 s.
 
 **`playlists.py`**: `Favourites`, the stars and ratings of songs, albums
 and artists (`stars`, `ratings`), read whole per drive and cached until
@@ -569,6 +572,28 @@ songs, the shuffled-from order, the place and position, or the star; any
 of them but the star makes it current. `use` makes a past queue current.
 Times are milliseconds and only move forwards, so `updated_at` works as a
 revision the player compares with its own copy's. At most 2000 songs.
+
+**`mixes.py`**: the mixes, Namida's nine Home mixes (rules in
+[music.md](music.md#mixes)). A `Facts` holds what they are made from (the
+index, `song_stats`, `listens`, marks, the time and time zone, the
+settings); each mix is a function of it. `Mixes` keeps each drive's
+mixes, made again on `refresh`, when the listener's day or the mix
+settings change, or after `forget` (the import); Supremacy is made on each
+request from the seed song. `similar` scores songs against seeds (heard
+near them, genre, artist, album artist, year), keeps those over a quarter
+of the best, at most three per album, and draws them weighted by score.
+
+**`namida.py`**: importing a Namida backup. `read` unpacks the zip of zips
+(each file at most 256 MB, 1 GB in all) into a `Backup`: history, queues
+(JSON, or the binary format `parse_binary_queue` reads), the current
+queue, favourites, playlists, `tracks.db` hints, daily listening time and
+the settings as tgdrive's. `Matcher` matches a phone path to a song: the
+path's end, else the file name, else size and length or title and artist.
+`plan` reports what importing would do; `commit` does it in one
+transaction, with ids made from the drive and the thing (`n-`, `nq-`,
+`np-`), so importing again adds nothing. Plays that matched nothing keep
+their path and hints sealed (`orphan|<id>`); `rematch` tries them again
+against a newer index.
 
 **`access.py`**: `MusicAccess`, the sign-ins of music apps
 (`music_access`). `create_key` makes an API key: `ts`, the row's id (8
@@ -598,7 +623,8 @@ element's text. `stream`/`download` go through `sendfile.file_response`,
 the same as downloads in the web UI. `NowPlaying` keeps what each player
 plays (from `scrobble(submission=false)` and the web player's reports);
 `Covers` reads and keeps the covers inside songs for `getCoverArt` with a
-`size` above 320. Folder browsing (`getIndexes`, `getMusicDirectory`) uses
+`size` above 320. Mixes are read-only playlists (`mix_json`, ids `mix-...`).
+Folder browsing (`getIndexes`, `getMusicDirectory`) uses
 the folders with songs in or below them, worked out once per index build
 from the `nodes` table's plain parent ids. The method list and what each
 does are in [music.md](music.md#phases).
@@ -833,7 +859,9 @@ The FastAPI application. Sections in the file:
    [README](../README.md#http-api) and live at `/api/docs`. The music
    routes are a section of their own, over `app.state.library`,
    `app.state.scanner`, `app.state.history`, `app.state.favourites`,
-   `app.state.playlists` and `app.state.queues`. Songs carry their plays,
+   `app.state.playlists`, `app.state.queues` and `app.state.mixes`
+   (`app.state.rematched` remembers which index build each drive's
+   unmatched imported plays were last tried against). Songs carry their plays,
    star and rating (`_songs_json`). The routes under `music/access` manage
    the sign-ins of music apps (`app.state.music_access`); making a key,
    showing one again and setting the password go through `_confirm`, the

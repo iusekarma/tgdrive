@@ -114,6 +114,8 @@ CREATE TABLE IF NOT EXISTS music_library (
 -- actually heard (seeking doesn't count), NULL when unknown; counted says
 -- whether it was enough to be a listen (see music/history.py). source is
 -- what playback started from, as a kind only ("album", "search"...).
+-- orphan_enc is set on a play imported from Namida that matched no file
+-- (node_id NULL): its path and details, sealed, to match it again later.
 CREATE TABLE IF NOT EXISTS plays (
     id          TEXT PRIMARY KEY,
     drive_id    TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
@@ -130,11 +132,14 @@ CREATE INDEX IF NOT EXISTS plays_by_time ON plays(drive_id, started_at);
 CREATE INDEX IF NOT EXISTS plays_by_node ON plays(node_id);
 
 -- Seconds listened per drive and day (the listener's own calendar day).
--- Fed by plays as they are reported.
+-- seconds is fed by plays as they are reported; imported is the day's
+-- total from a Namida backup, replaced (not added to) when it is imported
+-- again. A day's time is the two together.
 CREATE TABLE IF NOT EXISTS listen_days (
     drive_id TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
     day      TEXT NOT NULL,
     seconds  REAL NOT NULL DEFAULT 0,
+    imported REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (drive_id, day)
 );
 
@@ -251,6 +256,9 @@ def connect(path: str) -> sqlite3.Connection:
     if "format" not in chunk_cols:
         # Databases from before segments: every chunk in them is format 1.
         conn.execute("ALTER TABLE chunks ADD COLUMN format INTEGER NOT NULL DEFAULT 1")
+    if "imported" not in [r["name"] for r in conn.execute("PRAGMA table_info(listen_days)")]:
+        # Databases from before the Namida import.
+        conn.execute("ALTER TABLE listen_days ADD COLUMN imported REAL NOT NULL DEFAULT 0")
     conn.commit()
     return conn
 

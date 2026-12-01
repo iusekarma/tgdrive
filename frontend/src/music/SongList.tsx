@@ -1,8 +1,8 @@
-import { Disc3, FolderOpen, GripVertical, Heart, ListEnd, ListPlus, ListStart, Play, User } from "lucide-react";
+import { Disc3, FolderOpen, GripVertical, Heart, ListEnd, ListPlus, ListStart, Play, Sparkles, User } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 
-import type { Song } from "../api";
+import { api, type Song } from "../api";
 import { Menu, MenuDivider, MenuHeading, MenuItem } from "../components/menu";
 import { driveUrl, formatLength } from "../format";
 import { Cover } from "./Cover";
@@ -48,6 +48,17 @@ export function SongMenu({ drive, song, hide = {}, extra }: {
             <MenuItem onSelect={pick(() => setAdding(true))}>
               <ListPlus size={16} />
               Add to playlist…
+            </MenuItem>
+            <MenuItem
+              onSelect={pick(() =>
+                void api.similar(drive, song.id).then(
+                  ({ songs }) => player.play(drive, [song, ...songs], 0, `mix More like ${song.title}`),
+                  () => undefined,
+                ),
+              )}
+            >
+              <Sparkles size={16} />
+              Play similar songs
             </MenuItem>
             <MenuItem onSelect={pick(toggleStar)}>
               <Heart size={16} className={starred ? "fill-current !text-accent" : ""} />

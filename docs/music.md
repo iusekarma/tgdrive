@@ -1,9 +1,10 @@
 # Music: plan
 
-Status: phases 1 to 4 built (2026-12-01): the library, reading tags on
+Status: phases 1 to 5 built (2026-12-01): the library, reading tags on
 the server, the web player, listening history with its History and Stats
 pages, favourites, ratings, playlists (with M3U) and queues kept on the
-server, and the Subsonic API with its API keys. The rest is still a plan.
+server, the Subsonic API with its API keys, importing a Namida backup, and
+the mixes with the Home page. The rest is still a plan.
 
 A music library for tgdrive: a player in the web UI, listening history,
 past queues, playlists, generated mixes in the style of Namida, and a
@@ -68,7 +69,7 @@ New tables in [db.py](../backend/app/db.py), migrated like the existing ones.
 |---|---|---|
 | `music_library` | per drive: included folder ids, settings (listen rule, artist and genre separators, ignored folders, minimum duration and size) | settings sealed |
 | `plays` | `id`, `drive_id`, `node_id` (NULL once the file is gone), `started_at`, `listened_ms` (NULL if unknown, as for imports), `duration_ms`, `counted`, `source`, `client`, `orphan_enc` | ids and times plain; `orphan_enc` (path/title of a play not matched to a file) sealed |
-| `listen_days` | per drive and day: seconds listened (fed by plays, and by Namida's daily totals on import) | plain |
+| `listen_days` | per drive and day: seconds listened, fed by plays (`seconds`), and Namida's daily total (`imported`, replaced on each import) | plain |
 | `queues` | `id`, `drive_id`, `items` (node ids), `position`, `position_ms`, `source`, `label_enc`, `starred`, `created_at`, `updated_at` | label sealed |
 | `playlists` / `playlist_items` | name, comment, kind (`manual` or `smart`), `rules_enc`; items with position and `added_at` | names, comment, rules sealed |
 | `stars` | target kind (song, album, artist), target id, `starred_at` | ids only |
@@ -517,12 +518,65 @@ of it.
      as the label: the same app saving again updates its queue while it is
      the current one. `getPlayQueue` is the current queue, whoever saved it.
    - Empty lists are sent as `[]` in JSON, not left out.
-   - Not done yet: mixes as read-only playlists (they come with the mixes
-     in phase 5). Not yet tried against Namida, Symfonium or Feishin
-     themselves: only the API's own tests.
-5. **Namida import** (history, queues, favourites, playlists, settings) and
-   **mixes** with the Home page. The import comes first so the mixes have
-   history to work with.
+   - Not yet tried against Namida, Symfonium or Feishin themselves: only
+     the API's own tests.
+5. **Namida import and mixes (built).** As built:
+   - The import (`music/namida.py`, `POST .../music/import/namida`, the
+     zip as the body) runs twice from the dialog: first without `commit`,
+     a report of what would come in (listens and songs matched, and how;
+     paths matched by none or by several; queues, favourites, playlists,
+     listening time, the settings that would change), then with it. A
+     prefix (folders the drive has above Namida's paths) can be given and
+     checked again. The backup is read in memory, up to 512 MB.
+   - Matching: the path without its storage root as the end of exactly
+     one song's drive path, else a unique file name, else a unique size
+     and length (from `tracks.db`), or title and artist. A path that
+     matches several songs equally well is left unmatched, as ambiguous.
+   - Plays are counted listens (`source` `import`, `client` `namida`),
+     time heard unknown; their ids come from the drive, time and path, so
+     importing again adds nothing. Unmatched ones keep their path, sealed
+     in `orphan_enc`, show in History by Namida's title, and are matched
+     again whenever the library's index is rebuilt (checked when the Home
+     page loads).
+   - Namida's daily time goes to `listen_days.imported`, replaced on each
+     import. The sample backup keeps it for only 41 of its 299 days of
+     history (221,540 s of 1,193,360 in all); the report says so.
+   - Queues: each with songs in the library, used when it was made, so
+     Namida's newest only becomes the current queue if nothing has played
+     in tgdrive since. Only those the pruning keeps are imported (starred
+     ones, and the newest 200 unstarred with the drive's own), so a second
+     import finds none new. `latest_queue.json` is merged into the newest
+     saved queue when they hold the same songs (they did in the sample),
+     with where it was (`lastPlayedIndex` in
+     `namida_settings_extra.json`) and the unshuffled order.
+   - Favourites keep when they were starred. Playlists get "Imported from
+     Namida" as their comment; one imported before is left as it is, and
+     one with no songs in the library is left out. Namida's playlist order
+     (`custom_order.json`) isn't kept: tgdrive lists playlists by last
+     change.
+   - Settings (optional, on by default): artist and genre separators,
+     Namida's separator blacklist as `artist_keep`, the listen rule, and
+     the minimum length and size. Applied before matching, since the
+     minimums change which songs are in the library.
+   - Mixes (`music/mixes.py`): the nine, as in [Mixes](#mixes). They are
+     made on the server and kept in memory until the Home page's refresh
+     button, the listener's day changing, the import, or a change to the
+     two mix settings (`top_recents_days`, default 3, and `mix_length`,
+     default 50, in the library settings). "Top ratio" is
+     `log(1 + plays) / log(1 + average)`, capped at 1; Namida's
+     `LogScaledRatio` couldn't be checked against its code. Now Ago uses the
+     listener's time zone (the web UI sends it; for Subsonic, the
+     server's). Supremacy is made from the song the asking player plays,
+     else the one any player of the drive played last.
+   - The Home tab (now the first) has the mixes, the last songs listened
+     to, the last queues, the top albums and artists of the last 30 days,
+     and albums added last; with no history, a hint to import from Namida.
+     A mix opens as a page of its own (`/music/mixes/<id>`).
+   - Subsonic: the mixes with songs in them follow the playlists in
+     `getPlaylists`, read-only, named "Mix · Recommended", `changed` being
+     when they were made; changing or deleting one is error 50. Similar
+     songs (`getSimilarSongs`, and "Play similar songs" in a song's menu
+     in the web UI) use the scorer above.
 6. **Later:** smart playlists, lyrics (`songLyrics`), Your year.
 7. **After that:** optional ffmpeg transcoding.
 
@@ -542,7 +596,11 @@ Each phase adds tests in `backend/tests/` and updates `docs/`.
 - Whether Namida counts a listen at N seconds *or* P %, or only when both are
   met. Built as "or"; check against `startCounterToAListen` in its
   `basic_audio_handler` package once found, and match it.
-- The layout of `latest_queue.json` (binary, flags `0x01`).
+- ~~The layout of `latest_queue.json`~~: the binary queue format with
+  flags `0x01`, which adds a u32 before each path: the song's place in the
+  unshuffled order (a permutation of 0..n−1). It has no details (meta
+  length 0).
+- Namida's `LogScaledRatio`, to match the top ratio exactly.
 - The exact URL paths the `opensubsonic_api` package uses for `getAlbumList`
   and `getPlaylist`. Both `/rest/<method>` and `/rest/<method>.view` are
   answered, so either works.

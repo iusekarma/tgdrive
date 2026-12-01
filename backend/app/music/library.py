@@ -54,6 +54,9 @@ DEFAULTS = {
     # A play counts as a listen after this many seconds or this share of the song, whichever is less.
     "listen_seconds": 40,
     "listen_percent": 40,
+    # Mixes: the days Top Recents looks back over, and how long Supremacy is.
+    "top_recents_days": 3,
+    "mix_length": 50,
 }
 
 VARIOUS = "Various Artists"

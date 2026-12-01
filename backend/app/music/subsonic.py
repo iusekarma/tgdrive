@@ -22,9 +22,13 @@ a folder its node id, a playlist its own id; `pl-<id>` names a playlist's
 cover. Music folders are numbered in the order the library's settings list
 them.
 
+Mixes (see mixes.py) are read-only playlists, "Mix · Recommended", whose
+`changed` moves whenever they are made again, so apps fetch them anew; ids
+`mix-...`. Supremacy is there while a player of the drive plays a song.
+
 Not included: users (one fixed user, the drive's name), podcasts, shares,
 jukebox, radio, transcoding (`maxBitRate` and `format` are ignored and the
-file is sent as it is), lyrics, and mixes as playlists (with the mixes).
+file is sent as it is), and lyrics.
 """
 from __future__ import annotations
 
@@ -46,7 +50,7 @@ from .. import crypto
 from ..sendfile import disposition, file_response
 from ..storage import Drive, NotFound, Storage, StorageError, TransportUnavailable
 from . import library as music
-from . import tags
+from . import mixes, tags
 from .access import MusicAccess, SignedIn, parse_key
 from .history import History
 from .playlists import Favourites, Playlist, Playlists
@@ -458,6 +462,46 @@ def playlist_json(ctx: Ctx, p: Playlist, entries: bool = False) -> dict:
     return out
 
 
+def mix_json(ctx: Ctx, m: mixes.Mix, entries: bool = False) -> dict:
+    """A mix, as a playlist apps can't change."""
+    index = ctx.index()
+    out = {
+        "id": m.id, "name": f"Mix · {m.name}", "comment": m.description, "owner": ctx.user, "public": False,
+        "songCount": len(m.songs), "duration": round(sum(index.songs[s].duration or 0 for s in m.songs)),
+        "created": _iso(m.built_at), "changed": _iso(m.built_at),
+        "coverArt": "pl-" + m.id if any(_song_cover(index, index.songs[s]) for s in m.songs) else None,
+        "readonly": True,
+    }
+    if entries:
+        out["entry"] = [song_json(ctx, index.songs[s]) for s in m.songs]
+    return out
+
+
+def _mix_facts(ctx: Ctx) -> mixes.Facts:
+    now = time.time()
+    return mixes.facts(ctx.index(), ctx.stats(), ctx.state.history.listens(ctx.drive.id), ctx.marks(),
+                       ctx.settings(), _server_tz(now), now)
+
+
+def _mixes(ctx: Ctx) -> list[mixes.Mix]:
+    """The mixes with songs in them; Supremacy from what plays last."""
+    index = ctx.index()
+    seed = next((s for _, s, _ in ctx.state.now_playing.list(ctx.drive.id) if s in index.songs), None)
+    return [m for m in ctx.state.mixes.all(ctx.drive.id, _mix_facts(ctx), seed=seed) if m.songs]
+
+
+def _mix(ctx: Ctx, mix_id: str) -> mixes.Mix:
+    mix = next((m for m in _mixes(ctx) if m.id == mix_id), None)
+    if mix is None:
+        raise Fail(70, "no such playlist")
+    return mix
+
+
+def _not_a_mix(playlist_id: str | None) -> None:
+    if playlist_id and playlist_id.startswith(mixes.PREFIX):
+        raise Fail(50, "a mix can't be changed")
+
+
 def _sort_name(name: str) -> str:
     n = name.strip()
     for article in ARTICLES.split():
@@ -853,14 +897,16 @@ async def get_cover_art(ctx: Ctx) -> Response:
             song_id = next((index.albums[a].cover for a in artist.albums + artist.appears_on
                             if index.albums[a].cover), None)
     elif cover_id.startswith("pl-"):
-        try:
-            playlist = ctx.state.playlists.get(ctx.drive, cover_id[3:])
-        except NotFound:
-            playlist = None
-        if playlist:
-            song_id = next((s if index.songs[s].thumb else index.albums[index.songs[s].album_id].cover
-                            for s, _ in playlist.items
-                            if s in index.songs and _song_cover(index, index.songs[s])), None)
+        if cover_id.startswith("pl-" + mixes.PREFIX):
+            mix = next((m for m in _mixes(ctx) if m.id == cover_id[3:]), None)
+            items = mix.songs if mix else []
+        else:
+            try:
+                items = [s for s, _ in ctx.state.playlists.get(ctx.drive, cover_id[3:]).items]
+            except NotFound:
+                items = []
+        song_id = next((s if index.songs[s].thumb else index.albums[index.songs[s].album_id].cover
+                        for s in items if s in index.songs and _song_cover(index, index.songs[s])), None)
     elif cover_id in index.songs:
         song = index.songs[cover_id]
         song_id = song.id if song.thumb else index.albums[song.album_id].cover
@@ -1023,13 +1069,17 @@ async def get_starred(ctx: Ctx) -> dict:
 @method("getPlaylists")
 async def get_playlists(ctx: Ctx) -> dict:
     ctx.index()
-    return {"playlists": {"playlist": [playlist_json(ctx, p) for p in ctx.state.playlists.all(ctx.drive)]}}
+    return {"playlists": {"playlist": [playlist_json(ctx, p) for p in ctx.state.playlists.all(ctx.drive)]
+                          + [mix_json(ctx, m) for m in _mixes(ctx)]}}
 
 
 @method("getPlaylist")
 async def get_playlist(ctx: Ctx) -> dict:
     ctx.index()
-    return {"playlist": playlist_json(ctx, ctx.state.playlists.get(ctx.drive, ctx.p.need("id")), entries=True)}
+    playlist_id = ctx.p.need("id")
+    if playlist_id.startswith(mixes.PREFIX):
+        return {"playlist": mix_json(ctx, _mix(ctx, playlist_id), entries=True)}
+    return {"playlist": playlist_json(ctx, ctx.state.playlists.get(ctx.drive, playlist_id), entries=True)}
 
 
 def _song_ids(ctx: Ctx, name: str) -> list[str]:
@@ -1045,6 +1095,7 @@ async def create_playlist(ctx: Ctx) -> dict:
     index = ctx.index()
     songs = _song_ids(ctx, "songId")
     playlist_id = ctx.p.get("playlistId")
+    _not_a_mix(playlist_id)
     if playlist_id:
         old = store.get(ctx.drive, playlist_id)
         for at, (node_id, _) in enumerate(old.items):
@@ -1065,6 +1116,7 @@ async def update_playlist(ctx: Ctx) -> dict:
     store: Playlists = ctx.state.playlists
     index = ctx.index()
     playlist_id = ctx.p.need("playlistId")
+    _not_a_mix(playlist_id)
     playlist = store.get(ctx.drive, playlist_id)
     name, comment = ctx.p.get("name"), ctx.p.get("comment")
     if name is not None or comment is not None:
@@ -1089,6 +1141,7 @@ async def update_playlist(ctx: Ctx) -> dict:
 
 @method("deletePlaylist")
 async def delete_playlist(ctx: Ctx) -> dict:
+    _not_a_mix(ctx.p.need("id"))
     ctx.state.playlists.delete(ctx.drive, ctx.p.need("id"))
     _saved(ctx)
     return {}
@@ -1135,25 +1188,11 @@ async def save_play_queue(ctx: Ctx) -> dict:
 # --- similar and top songs -----------------------------------------------------------------------
 
 def _similar(ctx: Ctx, seeds: list[music.Song], count: int) -> list[music.Song]:
-    """Half by the seeds' artists, half by others in their genres, shuffled."""
-    seed_ids = {s.id for s in seeds}
-    artists = {music._norm(a) for s in seeds for a in s.artists}
-    genres = {g for s in seeds for g in s.genres}
-    same_artist, same_genre = [], []
-    for s in ctx.songs():
-        if s.id in seed_ids:
-            continue
-        if any(music._norm(a) in artists for a in s.artists):
-            same_artist.append(s)
-        elif genres & set(s.genres):
-            same_genre.append(s)
-    random.shuffle(same_artist)
-    random.shuffle(same_genre)
-    half = count // 2
-    picked = same_artist[:max(half, count - len(same_genre))] + same_genre
-    picked = picked[:count]
-    random.shuffle(picked)
-    return picked
+    """Scored as Namida does (mixes.similar), within the music folder asked for."""
+    index = ctx.index()
+    folder = ctx.folder()
+    found = [index.songs[s] for s in mixes.similar(_mix_facts(ctx), seeds, count if folder is None else 5 * count)]
+    return [s for s in found if folder is None or s.root == folder][:count]
 
 
 @method("getSimilarSongs", "getSimilarSongs2")

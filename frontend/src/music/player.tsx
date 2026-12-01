@@ -761,7 +761,7 @@ function playId(): string {
 
 const SOURCE_KINDS: Record<string, string> = {
   album: "album", artist: "artist", genre: "genre", search: "search", all: "songs", history: "history", stats: "stats",
-  playlist: "playlist", favourites: "favourites", queue: "queue",
+  playlist: "playlist", favourites: "favourites", queue: "queue", mix: "mix",
 };
 /** Only the kind of source goes to the server ("album"), not its name. */
 const sourceKind = (source: string | null) => (source ? SOURCE_KINDS[source.split(" ")[0]] ?? "other" : null);

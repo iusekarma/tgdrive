@@ -61,6 +61,7 @@ invalidation refreshes everything affected:
 | `["music", drive, "overview"]` | `GET /music`: settings, counts, tag reading | Polled every 1.5 s while tags are read; with the rest of `["music", drive]` when settings change |
 | `["music", drive, ...]` | Songs, albums, artists, genres, an album, an artist, search | Every 8 s while tags are read, and when reading ends |
 | `["music", drive, "history" \| "days" \| "stats", ...]` | Listening history, listens per day, stats | When a play first counts as a listen, or one is removed (with `["music", drive, "songs"]`, for the play counts) |
+| `["music", drive, "home" \| "mix", ...]` | The Home page and a mix, keyed by the song playing (for Supremacy) | With the rest of `["music", drive]`; the refresh button sets the Home page from a `refresh` request and refetches the mixes |
 | `["music", drive, "starred" \| "playlists" \| "playlist" \| "queues" \| "queue", ...]` | Favourites, playlists, queues | After any star, rating, playlist or queue change, with everything under `["music", drive]` but the overview (`useRefreshMarks`); a playlist's new order is shown before the server answers |
 
 Uploads and **Make thumbnails** change one file after another, so they refresh
@@ -510,6 +511,15 @@ A drive's music library (see [music.md](music.md) for the plan).
   `revision` is newer and nothing is playing, unless this browser has a
   queue it never sent. `resume` loads a past queue. A queue whose songs
   come from more than one drive stays in this browser.
+- **`HomeViews.tsx`**: the Home tab (the mixes, with a button to make them
+  again; recent listens and queues; the top albums and artists of the
+  last 30 days; albums added last; with no history yet, a hint to import
+  from Namida) and a mix's page. Both send the song this player plays,
+  for Supremacy.
+- **`NamidaImport.tsx`**: importing a Namida backup: choose the zip, see
+  what matched (and the paths that didn't), optionally a prefix to check
+  again and whether to take Namida's settings, then import. Opened from
+  the Home page's hint and the library dialog.
 - **`HistoryViews.tsx`**: the History tab (a year's calendar shaded by
   listens, where a day can be chosen; listens by day, newest or oldest
   first; remove one from the history) and the Stats tab (7 days, 30 days,
@@ -535,7 +545,8 @@ A drive's music library (see [music.md](music.md) for the plan).
   (newest first, the current one marked; star to keep, resume where it
   was) and a queue (resume, save as playlist, delete).
 - **`SongList.tsx`**: rows of songs; choosing one plays the whole list from
-  it. `SongMenu`: play next, add to queue, add to playlist, favourite,
+  it. `SongMenu`: play next, add to queue, add to playlist, play similar
+  songs (the song and up to 50 like it, as a queue of its own), favourite,
   extra items a list adds (remove from playlist), go to the album or an
   artist, show in folder, and the rating. A heart marks favourites; with
   `onMove` rows can be dragged to a new place. Rows, the player bar, the queue and history name a song's
@@ -543,15 +554,16 @@ A drive's music library (see [music.md](music.md) for the plan).
   tag as written, so a change to the separators shows everywhere.
 - **`LibraryDialog.tsx`**: setting the library up or changing it: folders
   (picked by walking the drive; at the top, the whole drive), how artists and genres are split, the
-  shortest song and smallest file, what counts as a listen, and whether to read the tags of songs
+  shortest song and smallest file, what counts as a listen, the two mix
+  settings, importing a Namida backup, and whether to read the tags of songs
   that have none, which the server does (it costs a couple of ranged reads
   from Telegram per song).
 - **`Cover.tsx`**: a song's thumbnail as a cover, through `thumbs.ts`.
-- **`pages/MusicPage.tsx`**: `/d/:drive/music` with tabs for albums,
-  artists, songs, genres, playlists, queues, history and stats (songs also
-  sort by most played, last played and first played); `/albums/:id`,
-  `/artists/:id`, `/genres/:name`, `/playlists/:id`, `/queues/:id`,
-  `/favourites`; `?q=` searches. Albums and artists have a heart, albums a
+- **`pages/MusicPage.tsx`**: `/d/:drive/music` with tabs for home (the
+  default), albums, artists, songs, genres, playlists, queues, history and
+  stats (songs also sort by most played, last played and first played);
+  `/albums/:id`, `/artists/:id`, `/genres/:name`, `/playlists/:id`,
+  `/queues/:id`, `/mixes/:id`, `/favourites`; `?q=` searches. Albums and artists have a heart, albums a
   rating. Long lists page in 300 at a time as they
   scroll. Without a library it offers to set one up; a locked drive asks to
   be unlocked. A banner shows songs still without tags, or the reading in
