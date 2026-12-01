@@ -1494,11 +1494,42 @@ class Storage:
         node_ids = list(dict.fromkeys(node_ids))
         for node_id in node_ids:
             self._node(drive, node_id)   # NotFound for one not in this drive
-        return ("WITH RECURSIVE sub(id) AS (SELECT value FROM json_each(?) "
-                "UNION SELECT c.id FROM nodes c JOIN sub ON c.parent_id = sub.id) ",
-                "FROM sub JOIN nodes n ON n.id = sub.id "
-                "WHERE n.drive_id = ? AND n.kind = 'file' AND n.state = 'ready'",
-                (json.dumps(node_ids), drive.id))
+        # drive_id in the step lets it use nodes_by_parent (drive_id, parent_id);
+        # on parent_id alone SQLite builds a throwaway index on every run. CROSS
+        # JOIN keeps the left side as the outer loop: with no statistics for
+        # json_each or sub, SQLite may otherwise scan the whole drive instead.
+        return ("WITH RECURSIVE sub(id) AS (SELECT n.id FROM json_each(?) j CROSS JOIN nodes n "
+                "ON n.id = j.value AND n.drive_id = ? "
+                "UNION SELECT c.id FROM sub CROSS JOIN nodes c ON c.drive_id = ? AND c.parent_id = sub.id) ",
+                "FROM sub CROSS JOIN nodes n ON n.id = sub.id "
+                "WHERE n.kind = 'file' AND n.state = 'ready'",
+                (json.dumps(node_ids), drive.id, drive.id))
+
+    def tree_size(self, drive: Drive, node_ids: list[str]) -> dict:
+        """The given files and folders and everything under the folders, at
+        any depth: how many `files` (ready ones) and `folders` that is, and
+        the files' `size` in bytes. Reads only the database; no name is
+        decrypted."""
+        node_ids = list(dict.fromkeys(node_ids))
+        for node_id in node_ids:
+            self._node(drive, node_id)   # NotFound for one not in this drive
+        r = self.conn.execute(
+            """
+            WITH RECURSIVE sub(id, kind, size, state) AS (
+                SELECT n.id, n.kind, n.size, n.state FROM json_each(?) j
+                CROSS JOIN nodes n ON n.id = j.value AND n.drive_id = ?
+                UNION
+                SELECT c.id, c.kind, c.size, c.state FROM sub
+                CROSS JOIN nodes c ON c.drive_id = ? AND c.parent_id = sub.id
+                WHERE sub.kind = 'dir'
+            )
+            SELECT COUNT(*) FILTER (WHERE kind = 'file' AND state = 'ready') AS files,
+                   COUNT(*) FILTER (WHERE kind = 'dir') AS folders,
+                   COALESCE(SUM(size) FILTER (WHERE kind = 'file' AND state = 'ready'), 0) AS size
+            FROM sub
+            """,
+            (json.dumps(node_ids), drive.id, drive.id)).fetchone()
+        return {"files": r["files"], "folders": r["folders"], "size": r["size"]}
 
     def legacy_chunks(self, drive: Drive, node_ids: list[str] | None = None) -> list[tuple[str, int]]:
         """(node id, idx) of the format 1 chunks with a message to themselves
@@ -1800,9 +1831,11 @@ class Storage:
             for node_id in node_ids:
                 rows = self.conn.execute(
                     """
-                    WITH RECURSIVE sub(id) AS (
-                        SELECT ? UNION ALL
-                        SELECT n.id FROM nodes n JOIN sub ON n.parent_id = sub.id
+                    WITH RECURSIVE sub(id, drive_id) AS (
+                        -- A row even for an id already gone, so its upload state is cleared.
+                        SELECT ?1, (SELECT drive_id FROM nodes WHERE id = ?1) UNION ALL
+                        SELECT n.id, n.drive_id FROM sub
+                        CROSS JOIN nodes n ON n.drive_id = sub.drive_id AND n.parent_id = sub.id
                     )
                     SELECT sub.id AS node_id, c.chat_id, c.message_id, c.file_id
                     FROM sub LEFT JOIN chunks c ON c.node_id = sub.id

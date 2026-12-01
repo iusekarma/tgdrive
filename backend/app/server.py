@@ -925,6 +925,13 @@ async def chunk_formats(node_id: str, drive: Drive = Depends(unlocked_drive), st
     return store.chunk_formats(drive, node_id)
 
 
+@router.post("/drives/{name}/sizes")
+async def tree_size(body: NodeList, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    """How many files and folders the given items and everything under them
+    come to, and the files' size in bytes. Reads only the database."""
+    return store.tree_size(drive, body.ids)
+
+
 @router.post("/drives/{name}/chunks")
 async def chunk_totals(body: ChunkCount, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
     """The same as a file's /chunks, summed over the given files and
