@@ -881,7 +881,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       {rows.length > 0 && (
         <section
           aria-label="Uploads"
-          className="fixed inset-x-3 bottom-[calc(var(--dock,0px)+0.75rem)] z-40 overflow-hidden rounded-2xl border border-line bg-surface shadow-xl shadow-black/25 transition-[bottom] duration-200 sm:left-auto sm:right-6 sm:w-96 sm:bottom-[calc(var(--dock,0px)+1.5rem)]"
+          className="fixed inset-x-3 bottom-[calc(var(--dock,0px)+var(--player,0px)+0.75rem)] z-40 overflow-hidden rounded-2xl border border-line bg-surface shadow-xl shadow-black/25 transition-[bottom] duration-200 sm:left-auto sm:right-6 sm:w-96 sm:bottom-[calc(var(--dock,0px)+var(--player,0px)+1.5rem)]"
         >
           <Summary
             items={shown}

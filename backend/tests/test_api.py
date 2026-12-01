@@ -363,6 +363,21 @@ class ApiTest(unittest.TestCase):
         fake = c.put("/api/drives/main/files", params={"filename": "b.heic"}, content=b"not an image").json()
         self.assertEqual(c.get(f"/api/drives/main/files/{fake['id']}/preview").status_code, 400)
 
+    def test_fetch_ahead(self):
+        c = self.c
+        f = c.put("/api/drives/main/files", params={"filename": "s.mp3"}, content=b"x" * 3000).json()
+        url = f"/api/drives/main/files/{f['id']}/ahead"
+        self.assertEqual(c.post(url).status_code, 204)
+        self.assertEqual(c.post(url, params={"length": 1000}).status_code, 204)
+        self.assertEqual(c.post(url, params={"length": 0}).status_code, 422)
+        self.assertEqual(c.post("/api/drives/main/files/nope/ahead").status_code, 404)
+        self.assertEqual(c.get(f"/api/drives/main/files/{f['id']}").content, b"x" * 3000)
+        state = c.post(f"/api/drives/main/files/{f['id']}/cache").json()
+        self.assertEqual(state["size"], 3000)
+        self.assertIn(c.get(f"/api/drives/main/files/{f['id']}/cache").json()["cached"], ([], [[0, 3000]]))
+        folder = c.post("/api/drives/main/folders", json={"name": "F"}).json()["id"]
+        self.assertEqual(c.post(f"/api/drives/main/files/{folder}/cache").status_code, 400)
+
     def test_file_info(self):
         c = self.c
         f = c.put("/api/drives/main/files", params={"filename": "v.mp4"}, content=b"\0" * 100).json()

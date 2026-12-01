@@ -34,6 +34,8 @@ flowchart TD
     MIX -- "wraps (password drives)" --> DMK
     DRK(["drive recovery key<br/>(random, shown once)"]) -- "HKDF → KEK, wraps" --> DMK
     DAV(["WebDAV password<br/>(random, shown once)"]) -- "HKDF → KEK, wraps" --> DMK
+    SK(["music app API key<br/>(random, one per device)"]) -- "HKDF → KEK, wraps" --> DMK
+    SP(["password for music apps<br/>(optional)"]) -- "Argon2id → KEK, wraps" --> DMK
 
     DMK["drive master key<br/>(random 32 bytes, one per drive)"]
     DMK -- "HKDF 'file-keys'" --> FW["file-key wrapping key"]
@@ -89,6 +91,31 @@ never chosen by a person. That has two consequences:
 The read-only flag is part of the AAD, so changing it in the database makes
 the password stop working instead of granting write access.
 
+### Music apps (Subsonic)
+
+Music apps sign in to one drive the same way, each with its own wrapping
+of the master key (`music_access`):
+
+- **API keys**: `HKDF(160 random bits, "tgdrive/subsonic-key")`, as cheap
+  to check as the WebDAV password, since apps send the key with every
+  request, covers and streams included. The key names its row (`ts` + the
+  row id + the secret), so one row is tried. Each key is also kept sealed
+  with the drive's music key, so it can be shown again; that needs the drive
+  open in the web UI and the password typed again, so someone at an
+  unlocked session can't copy a key that would keep working after
+  everything is locked. A stolen database gives nothing: the key is needed
+  to open the drive key, and the drive key to read the key.
+- **A password for apps** (optional, one per drive): Argon2id, like a drive
+  password but not bound to the vault, since apps have to work while
+  tgdrive is locked. After one check, an HMAC of it (under a secret made at
+  startup, in memory only) maps to the opened drive for the idle timeout.
+- **Token sign-in** (`md5(password + salt)`) is refused: checking it would
+  mean keeping the credential where it can be read back, and with it the
+  drive key.
+
+The drive id, the row's id and the kind are in the AAD, so a wrapped key
+can't be moved to another row or drive.
+
 ### Legacy drives
 
 Databases made before the vault existed have drives in mode `legacy`: the
@@ -107,6 +134,8 @@ around without detection:
 | Vault key, under the password / recovery key | `tgdrive/vault-key/pw` · `tgdrive/vault-key/rk` |
 | Drive master key | `tgdrive/drive-key/{open,bound,pw,rk}\|<drive id>` |
 | Drive master key, under the WebDAV password | `tgdrive/drive-key/dav\|<drive id>\|{ro,rw}` |
+| Drive master key, under a music app's key or password | `tgdrive/drive-key/subsonic\|<drive id>\|<row id>\|{key,password}` |
+| A music app key, its name, its last use | `tgdrive/music\|subsonic-{key,name,use}\|<row id>` |
 | File key | `tgdrive/file-key\|<node id>` |
 | Name | `tgdrive/name\|<node id>` |
 | Thumbnail | `tgdrive/thumbnail\|<node id>` |
@@ -194,7 +223,8 @@ reach it over a network.
 - **Password guessing**: after 5 wrong tries from one client IP for one
   scope (the vault, or one drive), each further try must wait 1 s, 2 s,
   4 s, ... up to 60 s. Combined with Argon2id at 64 MiB, this makes online
-  guessing slow. WebDAV sign-ins are throttled the same way, per drive.
+  guessing slow. WebDAV sign-ins are throttled the same way, per drive, and
+  music apps' per address.
 - **First-run setup** can be locked with `TGDRIVE_ADMIN_PASSWORD`, compared
   in constant time.
 - **Serving files**: only a short allow-list of types (PDF, plain text,

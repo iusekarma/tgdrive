@@ -12,6 +12,10 @@ flowchart TD
     server --> backup
     server --> config
     server --> httprange
+    server --> sendfile
+    server --> subsonic["music.subsonic"]
+    subsonic --> sendfile
+    sendfile --> httprange
     server --> thumbs
     server --> webdav
     server --> zipstream
@@ -43,6 +47,7 @@ flowchart TD
 - [backup.py](#backuppy)
 - [thumbs.py](#thumbspy)
 - [httprange.py](#httprangepy)
+- [sendfile.py](#sendfilepy)
 - [zipstream.py](#zipstreampy)
 - [server.py](#serverpy)
 - [webdav.py](#webdavpy)
@@ -75,7 +80,8 @@ no I/O, so they are safe to run in worker threads. Explained in full in
 | Vault | `new_vault_key`, `wrap_vault_with_password`, `unwrap_vault_with_password`, `wrap_vault_with_recovery`, `unwrap_vault_with_recovery` |
 | `VaultKeys` | An unlocked vault. Derives the open-drive key and binding key; `wrap_open`/`unwrap_open`, `bind` |
 | Drive master key | `new_master_key`, `wrap_with_password`, `unwrap_with_password` (vault-bound, or legacy without a vault), `wrap_with_recovery`, `unwrap_with_recovery` |
-| `DriveKeys` | An unlocked drive. `new_file_key`, `unwrap_file_key`, `encrypt_name`, `decrypt_name` |
+| Subsonic sign-ins | `wrap_with_music_key`/`unwrap_with_music_key` (a 160-bit random secret, HKDF), `wrap_with_music_password`/`unwrap_with_music_password` (Argon2); the drive id, the row's id and the kind are bound in |
+| `DriveKeys` | An unlocked drive. `new_file_key`, `unwrap_file_key`, `encrypt_name`, `decrypt_name`; for the music library `seal_music`/`open_music` (its settings, under a key of its own) and `music_id` (an HMAC naming an album or artist without giving its name away) |
 | Chunks | Format 2: `encrypt_segments`, `segment_opener` (checks one segment at a time, for streaming), `decrypt_segments`. Format 1: `encrypt_chunk`/`decrypt_chunk`. `open_chunk(format, ...)` for a whole chunk of either; `segment_count`, `sealed_size` |
 | Data | `encrypt_thumbnail`/`decrypt_thumbnail`, `encrypt_info`/`decrypt_info` |
 | Snapshot | `seal_snapshot`/`open_snapshot` (`TGD1` plain or `TGD2` passphrase-encrypted) |
@@ -268,9 +274,16 @@ Chunks read whole are kept in memory, **still encrypted**, up to
 `TGDRIVE_CHUNK_CACHE_MB` (128 by default; `0` turns it off), evicting the
 least recently used, keyed by message and place in it. That covers format 1
 chunks, a format 2 chunk read from start to end, and what `fetch_ahead`
-brings. Requests for a chunk already being fetched wait on that fetch
-(shielded, so one client going away doesn't cancel it for the others).
-Deleted and rewritten chunks are dropped from it.
+brings. Deleted and rewritten chunks are dropped from it.
+
+**Shared fetches** (`_Fetch`). A chunk fetched ahead, cached, or read whole
+(format 1, or any chunk from a transport without ranges) is fetched once,
+however many readers want it: each takes the pieces as they arrive
+(`_Fetch.read`), so a format 2 reader still gets each segment as soon as it
+is here. A reader more than `FETCH_NEAR` (2 MiB) past what has arrived asks
+Telegram for its own range instead, as that is the shorter wait. A fetch
+runs to the end even when its readers go away, and lands in memory (and on
+disk, for `cache_file`).
 
 The download endpoints close the stream when the client goes away, which
 closes the range request to Telegram too.
@@ -281,6 +294,35 @@ needs two far-apart chunks, as a comic's cover needs the zip's index at the
 end and then the first page, has both downloaded at once on one connection.
 It does nothing if the cache couldn't hold two chunks.
 
+`fetch_ahead(drive, id, offset, length)` (`POST /files/{id}/ahead`) fetches
+only the chunk's **head**: the segments from its start up to `offset +
+length`, with one range request. Heads are kept apart from whole chunks,
+encrypted too, in a quarter of the cache's room. A reader starting inside
+the head is sent it at once and the rest of the chunk streams in behind
+(`_chain`); read to its end, the whole chunk is kept and the head dropped.
+A format 1 chunk can't be opened in parts, and a transport without ranges
+can't fetch them, so those, or a length covering the chunk, fetch the
+whole chunk as above. The music player uses it for the next songs.
+
+**Whole files and the disk cache.** `cache_file(drive, id)` (`POST
+/files/{id}/cache`) brings a whole file in, chunk by chunk in order: the
+music player calls it once a song plays, so seeking anywhere in it is
+quick. One file at a time; starting another stops the last after the chunk
+it is on. `cached(drive, id)` (`GET /files/{id}/cache`) gives the byte
+ranges that are here, counting a fetch in progress by its whole segments.
+
+With a disk cache (`chunkcache.DiskCache`, in `TGDRIVE_CACHE_DIR/music`, up
+to `TGDRIVE_MUSIC_CACHE_MB`, 2048 by default, `0` turns it off), those
+chunks are also written to disk **exactly as they came from Telegram**,
+still sealed with their file's key. Readers look in memory, then on disk
+(and keep what they read there in memory for the seeks that follow), then
+fetch. The limit is hard: the least recently used are evicted *before* a
+chunk is written, and one larger than the limit is never kept. Use is the
+file's modification time, touched on every read, so the order survives a
+restart; on startup the directory is scanned, leftover `.tmp` files from a
+write cut short are removed, and it is trimmed to a lowered limit. Names
+are a hash of the message, so they don't list message ids. Deleted and
+rewritten chunks are removed from disk too.
 ### Reformatting
 
 Rewrites format 1 chunks as format 2 in new messages, so old files stream
@@ -360,10 +402,17 @@ on failure.
 | `infos(drive, ids)` | `info()` for many files, `{id: details}`, leaving out folders, unfinished uploads and unknown ids (`POST /files/info`) |
 | `set_info(drive, id, fields)` | Merges `fields` in, seals the JSON with the file key (AAD `tgdrive/info\|<id>`) and saves it |
 
-Details are never worth fetching a file from Telegram for. Browsers send
+Details are rarely worth fetching a file from Telegram for. Browsers send
 them from the local copy after an upload and from previews they are already
 showing (`PUT /files/{id}/info`); `thumbnail()`, which has the whole image
-in hand anyway, adds an image's own with `thumbs.describe`.
+in hand anyway, adds an image's own with `thumbs.describe`. The one
+exception is songs, whose tags the music library needs: its tag reading
+(`music/scan.py`, started from the UI) fetches a couple of ranges of each
+and adds `bitrate` and `tags: 1` to what browsers send.
+
+`Storage.version` goes up whenever a node is added, renamed, moved, deleted,
+or has its details or thumbnail changed, in any drive. The music index is
+rebuilt when it has moved.
 
 #### Thumbnail packs
 
@@ -420,6 +469,133 @@ that message first for `resume`; a piece that fails its integrity check
 is counted in `failed` and left as it is. Retries are reported through
 `on_wait`, as for uploads. Jobs live in memory only: after a restart,
 starting again picks up what is still in format 1.
+
+---
+
+## music/
+
+A drive's music library. Phases and what comes next are in
+[music.md](music.md).
+
+**`library.py`**: `Library` keeps each drive's settings (one row of
+`music_library`, sealed with `DriveKeys.seal_music`) and its `Index`,
+rebuilt when `Storage.version` or the settings have changed since. `build`
+walks the chosen folders (each file once, even with one folder inside
+another; `ROOT`, `""`, is the whole drive and is walked first, so paths
+start at the drive's name), keeps audio files by extension that pass `min_size` and, when
+their length is known, `min_duration`, decrypts their details with
+`Storage.infos`, and groups them:
+
+- Songs are their node ids. Titles fall back to the file name.
+- An album is the album tag with the album artist tag when there is one
+  (so one album across two folders is still one), else the album tag
+  within its folder (a compilation stays together; two artists' "Greatest
+  Hits" don't merge), else the folder itself (`from_folder`). Its artist is
+  the album artist, the one artist its songs share, "Various Artists", or
+  "Unknown artist".
+- Artist, album artist and genre tags are split on the settings'
+  separators, except the artist names in `artist_keep`; odd spaces
+  (non-breaking, doubled) count as one plain space first. A split album
+  artist ("A feat. B") makes the album A's, and B appears on it. One
+  spelling of each name wins: the most used.
+- Album and artist ids are `al-`/`ar-` plus `music_id`: stable from one
+  build to the next.
+
+Building decrypts every name and song's details under the folders, on the
+event loop, about a second per 50,000 songs; the index is then reused until
+something changes. `find_songs`, `find_albums`, `find_artists` filter
+(every word of `q` in any tag), `song_order` and the `*_SORTS` sort, and
+the `*_json` functions shape answers.
+
+**`tags.py`**: `read(fetch, size, name)` reads a song's tags, length,
+bitrate and cover with mutagen, without fetching it whole. mutagen gets a
+`_Sparse` file holding the first 256 KiB and the last 128 KiB; a read
+outside what is there records where and raises, the piece (at least 64
+KiB) is fetched, and mutagen starts over, up to 24 rounds or 24 MB. Most
+files take the first two reads. `describe` maps mutagen's tags (ID3, MP4,
+Vorbis comments, APEv2, ASF, and raw ID3 in WAV and AIFF) to the
+`FileInfo` fields; `_picture` finds the front cover, else the first
+picture.
+
+**`scan.py`**: `TagScanner`, one `ScanJob` per drive in memory, like the
+reformat job: a queue of songs, three read at a time, holding the unlocked
+drive so it carries on after the drive is locked. Each song read is merged
+into its details with `tags: 1` (even when it had none, so it isn't read
+again), and its cover becomes its thumbnail if it has none. Songs whose
+tags and length a browser already sent are skipped unless asked `again`. A
+transport failure pauses the job with `error`, the song first again for
+`resume`; data that fails its integrity check counts in `failed`.
+
+**`history.py`**: `History`, the listening history (`plays` and
+`listen_days`). The player makes a play's id when the song starts and
+reports it every 30 s and on pause, skip, end and page close; `record`
+upserts it. The time heard (`listened_ms`) only grows, and is capped at the
+time since the play started. A play counts as a listen once it reaches
+`listen_seconds` or `listen_percent` of the song (library settings, 40 and
+40), whichever is less, and stays counted; when the player doesn't know
+the length, the library's is used. Each report's added time goes to its
+day in `listen_days`. `plays` pages the history by `(started_at, id)`;
+`song_stats` (each song's listens and first and last, cached until the
+history changes) feeds the `plays` fields on songs and the play-count
+sorts; `totals` and `days` feed the stats. Writes ask for a snapshot
+within `music_backup_debounce` (15 min) rather than the usual 30 s.
+
+**`playlists.py`**: `Favourites`, the stars and ratings of songs, albums
+and artists (`stars`, `ratings`), read whole per drive and cached until
+they change (`marks()` gives a `Marks`; `liked()` is starred or rated 3+,
+for the mixes). `Playlists`, the playlists: name and comment sealed with
+`seal_music` (`playlist-name|<id>`, `playlist-comment|<id>`), items as node
+ids in order, at most 5000. `set_songs` replaces the order (songs kept keep
+their `added_at`), `add` inserts at a place; every edit moves
+`updated_at` (by at least a second), which is Subsonic's `changed`. The
+routes keep songs that left the library in a playlist through reorders.
+`export_m3u` writes paths relative to the folder all the songs share;
+`parse_m3u` reads entries (file:// URLs as paths, other URLs left out);
+`resolve_m3u` matches each to the song whose drive path matches the most
+names from the file name up, then to one of the same name with another
+extension, and leaves out ties (`ambiguous`) and misses (`missing`).
+
+**`queues.py`**: `Queues`, play queues. The current queue is the one with
+the newest `used_at`. `start` applies Namida's rule: the same `source` and
+label as the current queue replaces its songs, anything else makes a new
+queue; then all but the newest 200 unstarred go (`KEEP`). `update` saves
+songs, the shuffled-from order, the place and position, or the star; any
+of them but the star makes it current. `use` makes a past queue current.
+Times are milliseconds and only move forwards, so `updated_at` works as a
+revision the player compares with its own copy's. At most 2000 songs.
+
+**`access.py`**: `MusicAccess`, the sign-ins of music apps
+(`music_access`). `create_key` makes an API key: `ts`, the row's id (8
+base32 characters) and a 160-bit secret (32), so `open_key` finds the one
+row to try and opens the drive with an HKDF and an AES-GCM open, no Argon2.
+`reveal` shows a key again from `key_enc` (the route checks a password
+first). `set_password` replaces the drive's one password for apps;
+`open_password` checks it with Argon2 once, then keeps the opened drive
+under an HMAC of the password (with a secret made at startup) for the
+session idle time. `used` notes each request's time, address and app
+(`c=`) in memory and writes them on the first request after a start and
+then at most every 10 minutes (`flush` at shutdown), sealed with
+`seal_music` (`subsonic-use|<id>`). `revoke` and `remove_password` drop the
+row and anything cached for it.
+
+**`subsonic.py`**: the Subsonic API, `/rest/<method>` and
+`/rest/<method>.view`, GET or POST (form bodies too). Only translates, to
+and from the services above. `_sign_in` takes `apiKey`, or `u` (the drive's
+name) with `p` (a key or the password, plain or `enc:` hex); `t`/`s` is
+error 42, both kinds at once 43, and failures go through `LoginThrottle`
+under `("subsonic", address)`. Every request opens the drive by itself.
+Each method is a function registered with `@method`, given a `Ctx` (the
+parameters, the drive, the index, stats and marks, `musicFolderId`) and
+returning a dict, which `_reply` sends as XML or JSON (`f=json`/`jsonp`):
+plain values become attributes, dicts and lists child elements, `value` an
+element's text. `stream`/`download` go through `sendfile.file_response`,
+the same as downloads in the web UI. `NowPlaying` keeps what each player
+plays (from `scrobble(submission=false)` and the web player's reports);
+`Covers` reads and keeps the covers inside songs for `getCoverArt` with a
+`size` above 320. Folder browsing (`getIndexes`, `getMusicDirectory`) uses
+the folders with songs in or below them, worked out once per index build
+from the `nodes` table's plain parent ids. The method list and what each
+does are in [music.md](music.md#phases).
 
 ---
 
@@ -545,19 +721,22 @@ sequenceDiagram
     participant S as Storage.backup()
     R->>B: mark_dirty()
     R->>B: mark_dirty()
-    Note over B: wakes on the first mark,<br/>then sleeps `debounce` (30 s)
+    Note over B: wakes on the first mark,<br/>then sleeps until it is due<br/>(`debounce`, 30 s, or a longer delay)
     R->>B: mark_dirty()
     B->>B: clear dirty flag
     B->>S: backup()
     alt failure
-        B->>B: set dirty again, wait 60 s, retry
+        B->>B: due again in 60 s, retry
     end
     Note over B: on shutdown, stop() cancels the loop<br/>and flushes if still dirty
 ```
 
 Routes call `_changed(request)` (which is `mark_dirty`) after anything that
 alters the database: setup, password changes, drive create/rename/delete,
-folder and node changes, completed uploads.
+folder and node changes, completed uploads. `mark_dirty(delay)` asks for
+the snapshot within a longer time instead: listening history uses 15
+minutes, so playing music doesn't upload a snapshot per song. Whichever
+change is due first sets the time, and the snapshot covers them all.
 
 ---
 
@@ -599,6 +778,18 @@ answers 416).
 
 ---
 
+## sendfile.py
+
+`file_response(request, store, drive, node_id, size=, media_type=,
+disposition=, base=)` sends a stored file, or `size` bytes of it from
+`base`, honouring `Range`. It pulls the first piece of the stream **before**
+returning the `StreamingResponse`, so a missing chunk or failed integrity
+check becomes a proper error response instead of a `200` cut off half-way,
+and closes the stream when the client goes away (which stops the fetch from
+Telegram). Used by `download_file` and Subsonic's `stream` and `download`.
+
+---
+
 ## zipstream.py
 
 `ZipStream(members)` writes a zip as it is sent, for downloading folders
@@ -633,7 +824,16 @@ The FastAPI application. Sections in the file:
    for backup), `_discard_later` (delete Telegram messages in a background
    task tracked in `app.state.discards`).
 3. **Routes**, all under `/api`. The full list is in the
-   [README](../README.md#http-api) and live at `/api/docs`.
+   [README](../README.md#http-api) and live at `/api/docs`. The music
+   routes are a section of their own, over `app.state.library`,
+   `app.state.scanner`, `app.state.history`, `app.state.favourites`,
+   `app.state.playlists` and `app.state.queues`. Songs carry their plays,
+   star and rating (`_songs_json`). The routes under `music/access` manage
+   the sign-ins of music apps (`app.state.music_access`); making a key,
+   showing one again and setting the password go through `_confirm`, the
+   same password check as turning WebDAV on. The Subsonic API itself is
+   `music/subsonic.py`'s router at `/rest`, which the web UI's catch-all
+   leaves alone like `/api` and `/dav`.
 4. **Web UI** serving and its Content-Security-Policy.
 5. **`lifespan`** (startup/shutdown, see
    [architecture.md](architecture.md#startup-and-shutdown)) and
@@ -641,10 +841,10 @@ The FastAPI application. Sections in the file:
 
 Two route details worth knowing:
 
-- `download_file` pulls the first piece of the stream **before** returning
-  the `StreamingResponse`. A missing chunk or failed integrity check then
-  becomes a proper error response, instead of a `200` that is cut off
-  half-way.
+- `download_file` sends through `sendfile.file_response`, which pulls the
+  first piece of the stream **before** returning the `StreamingResponse`.
+  A missing chunk or failed integrity check then becomes a proper error
+  response, instead of a `200` that is cut off half-way.
 - Zips take two requests. `create_zip` checks the selection and keeps it
   in the device's `Session.zips` (the newest 16) under a random id;
   `download_zip` then walks it (`Storage.walk`) and streams it. The
@@ -710,8 +910,10 @@ runs against `LocalTransport` in a temporary folder.
 | File | Covers |
 |---|---|
 | `test_core.py` | Crypto round trips and tamper detection, chunking, upload/download, ranges, the chunk cache, snapshot and restore, packs |
-| `test_segments.py` | Format 2 chunks (64 KiB chunks of several segments, with a transport that takes ranges): segment tampering, range reads fetching only their segments, pieces released before a chunk has arrived, packed files fetched alone, old `.chunk` files waiting for a pack; files with format 1 chunks, rewriting them (one chunk, on read, a whole drive, paused, failed), old messages deleted only after the next snapshot, a reader holding a rewritten chunk's old message; packs rewritten whole (on read, by a job, shared with a locked drive's files, a file deleted meanwhile); the Telegram range stream against a fake Bot API; the reformat API |
+| `test_segments.py` | Format 2 chunks (64 KiB chunks of several segments, with a transport that takes ranges): segment tampering, range reads fetching only their segments, pieces released before a chunk has arrived, packed files fetched alone, chunk heads fetched ahead (read on into the whole chunk; old chunks fetched whole), whole files cached on disk (one shared fetch per chunk while played, read back after a restart, one file at a time), the disk cache's hard limit, eviction order and restart, old `.chunk` files waiting for a pack; files with format 1 chunks, rewriting them (one chunk, on read, a whole drive, paused, failed), old messages deleted only after the next snapshot, a reader holding a rewritten chunk's old message; packs rewritten whole (on read, by a job, shared with a locked drive's files, a file deleted meanwhile); the Telegram range stream against a fake Bot API; the reformat API |
 | `test_vault.py` | Vault setup, unlock and recovery; open vs password drives; legacy drive migration; bulk move/delete; Telegram `deleteMessages` batching (with a fake); thumbnail encoding; search ranking |
-| `test_services.py` | `Storage` API surface, resumable uploads (including a flaky transport), the shared `Sessions` and its idle expiry, `UploadQueue`, `LoginThrottle`, Range parsing, `BackupScheduler` |
+| `test_services.py` | `Storage` API surface, resumable uploads (including a flaky transport), the shared `Sessions` and its idle expiry, `UploadQueue`, `LoginThrottle`, Range parsing, `BackupScheduler` (including a longer delay brought forward by an ordinary change) |
 | `test_webdav.py` | WebDAV end to end: turning it on and off, new passwords, sign-in and throttling, files and folders (PUT, overwrite, ranges, COPY, MOVE, DELETE), locks, PROPPATCH, read-only access and its binding to the key |
+| `test_music.py` | The music library: settings (sealed, folders checked), which files count, the whole drive as a folder, grouping into albums, artists and genres (album artists across folders, compilations, folders as albums, split artists and album artists, names kept whole), search, sorting and paging, the index following renames, moves and deletes, reading tags on the server (MP3 and FLAC built in the test, a cover becoming the thumbnail, files that aren't songs, reading again), and the tag reader on its own (a long file read only at its ends, a cover larger than the first read), and listening history (the listen rule and its settings, time heard only growing and capped, history pages and order, removing a play, a deleted file's plays, days by the listener's clock, top songs, albums, artists and genres, play-count sorts) |
+| `test_subsonic.py` | The Subsonic API end to end: API keys (plain, as `p=`, `enc:`, wrong, revoked, another drive's, token sign-in refused, conflicting sign-ins), managing them (password to make and show, last use, sealed in the database), the password for apps and its cache, throttling, browsing by tags and by folder, `getAlbumList` paging, `search3` listing everything, XML replies, streaming with ranges, covers (thumbnail and the full one inside the song), scrobbles and now playing, stars and ratings, playlists, the play queue shared with the web player, similar songs, a drive with no library, deleting the drive |
 | `test_api.py` | The HTTP API end to end with FastAPI's `TestClient`: files and folders, locking, cookies and errors, drive passwords, rename, resumable upload, thumbnails, search, zip downloads (read back with `zipfile`, ZIP64 included), admin-password setup, static UI serving |

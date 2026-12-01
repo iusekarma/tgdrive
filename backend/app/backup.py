@@ -9,33 +9,60 @@ log = logging.getLogger("tgdrive.backup")
 
 
 class BackupScheduler:
+    """Each change asks for a snapshot within some time: `debounce` seconds
+    by default, or a longer `delay` for changes that can wait, such as
+    listening history (a snapshot per song played would be one upload per
+    song). The snapshot is taken when the earliest of those comes due, and
+    covers every change made before it."""
+
     def __init__(self, backup: Callable[[], Awaitable], debounce: float = 30.0, retry: float = 60.0):
         self._backup = backup
         self.debounce = debounce
         self.retry = retry
-        self._dirty = asyncio.Event()
+        self._wake = asyncio.Event()
+        self._due: float | None = None
         self._task: asyncio.Task | None = None
 
-    def mark_dirty(self) -> None:
-        self._dirty.set()
+    @property
+    def dirty(self) -> bool:
+        return self._due is not None
+
+    def mark_dirty(self, delay: float | None = None) -> None:
+        due = asyncio.get_running_loop().time() + (self.debounce if delay is None else delay)
+        if self._due is None or due < self._due:
+            self._due = due
+            self._wake.set()
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run())
 
     async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
         while True:
-            await self._dirty.wait()
-            await asyncio.sleep(self.debounce)
-            self._dirty.clear()
+            await self._wake.wait()
+            # Sleep until due; an earlier deadline set meanwhile wakes us.
+            while True:
+                self._wake.clear()
+                if self._due is None:
+                    break
+                wait = self._due - loop.time()
+                if wait <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(self._wake.wait(), wait)
+                except TimeoutError:
+                    pass
+            if self._due is None:
+                continue
+            self._due = None
             try:
                 await self._backup()
             except asyncio.CancelledError:
-                self._dirty.set()
+                self._due = loop.time()
                 raise
             except Exception:
                 log.exception("snapshot failed; will retry")
-                self._dirty.set()
-                await asyncio.sleep(self.retry)
+                self.mark_dirty(self.retry)
 
     async def stop(self) -> None:
         """Stop the loop and flush any change that has not been snapshotted."""
@@ -45,9 +72,9 @@ class BackupScheduler:
                 await self._task
             except asyncio.CancelledError:
                 pass
-        if self._dirty.is_set():
+        if self._due is not None:
             try:
                 await self._backup()
-                self._dirty.clear()
+                self._due = None
             except Exception:
                 log.exception("final snapshot failed")

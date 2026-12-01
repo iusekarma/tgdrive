@@ -67,8 +67,97 @@ erDiagram
         INTEGER pack_offset "where in the message"
         INTEGER pack_length
     }
+    music_library {
+        TEXT drive_id PK,FK
+        BLOB settings_enc "folders and grouping rules, JSON, sealed with the drive's music key"
+        INTEGER updated_at
+    }
+    plays {
+        TEXT id PK "made by the client"
+        TEXT drive_id FK
+        TEXT node_id FK "NULL once the file is deleted"
+        INTEGER started_at
+        INTEGER listened_ms "time heard, seeking excluded"
+        INTEGER duration_ms
+        INTEGER counted "a listen, by the library's rule"
+        TEXT source "a kind only: album, search..."
+        TEXT client
+        BLOB orphan_enc "unused until imports"
+    }
+    listen_days {
+        TEXT drive_id PK,FK
+        TEXT day PK "the listener's date"
+        REAL seconds
+    }
+    stars {
+        TEXT drive_id PK,FK
+        TEXT kind PK "song, album or artist"
+        TEXT target_id PK "node id, al-... or ar-..."
+        INTEGER starred_at
+    }
+    ratings {
+        TEXT drive_id PK,FK
+        TEXT target_id PK
+        INTEGER rating "1 to 5"
+        INTEGER rated_at
+    }
+    playlists {
+        TEXT id PK
+        TEXT drive_id FK
+        TEXT kind "manual; smart later"
+        BLOB name_enc "sealed with the music key"
+        BLOB comment_enc
+        BLOB rules_enc "unused until smart playlists"
+        INTEGER created_at
+        INTEGER updated_at "moves on every edit"
+    }
+    playlist_items {
+        TEXT playlist_id PK,FK
+        INTEGER position PK "may have gaps"
+        TEXT node_id FK
+        INTEGER added_at
+    }
+    queues {
+        TEXT id PK
+        TEXT drive_id FK
+        TEXT items "JSON node ids, in playing order"
+        TEXT original "JSON node ids, the order made in, while shuffled"
+        INTEGER position "the song playing"
+        INTEGER position_ms "how far into it"
+        TEXT source "a kind only"
+        BLOB label_enc "its name, sealed"
+        INTEGER starred
+        INTEGER created_at
+        INTEGER updated_at "ms"
+        INTEGER used_at "ms; the newest is the current queue"
+    }
+    music_access {
+        TEXT id PK "in the key itself, so a key finds its row"
+        TEXT drive_id FK
+        TEXT kind "key or password"
+        BLOB name_enc "sealed with the music key"
+        BLOB kdf_salt "a password's Argon2"
+        TEXT kdf_params
+        BLOB wrapped_key "the drive's master key, under the key or password"
+        BLOB key_enc "the key, sealed, to show again"
+        INTEGER created_at
+        INTEGER first_used_at
+        INTEGER last_used_at
+        BLOB use_enc "addresses and app name, sealed"
+    }
     drives ||--o{ nodes : "ON DELETE CASCADE"
     drives ||--o| webdav : "ON DELETE CASCADE"
+    drives ||--o| music_library : "ON DELETE CASCADE"
+    drives ||--o{ plays : "ON DELETE CASCADE"
+    drives ||--o{ listen_days : "ON DELETE CASCADE"
+    nodes ||--o{ plays : "ON DELETE SET NULL"
+    drives ||--o{ stars : "ON DELETE CASCADE"
+    drives ||--o{ ratings : "ON DELETE CASCADE"
+    drives ||--o{ playlists : "ON DELETE CASCADE"
+    drives ||--o{ queues : "ON DELETE CASCADE"
+    drives ||--o{ music_access : "ON DELETE CASCADE"
+    playlists ||--o{ playlist_items : "ON DELETE CASCADE"
+    nodes ||--o{ playlist_items : "ON DELETE CASCADE"
     nodes ||--o{ nodes : "parent_id, CASCADE"
     nodes ||--o{ chunks : "ON DELETE CASCADE"
     nodes ||--o| thumbs : "ON DELETE CASCADE"
@@ -140,6 +229,52 @@ Nothing in `chunks` points at them any more, but the snapshot in the
 channel may, so each is deleted only after a snapshot taken after it was
 replaced has been uploaded (`Storage.backup`).
 
+**`music_library`** has a row for each drive with a music library: the
+folders it covers (`""` for the whole drive) and how tags are split, as JSON sealed with
+`DriveKeys.seal_music`, so even the chosen folders' ids don't show. The
+library itself (songs, albums, artists) is never stored: it is built in
+memory from the tree and the files' details (see
+[backend.md](backend.md#music)). A song's tags are in its `info_enc` with
+everything else known about the file.
+
+**`plays`** is the listening history: a row each time a song was played,
+which the player keeps updating as it plays (see
+[backend.md](backend.md#music)). Unlike the rest of the music data, its
+ids and times are plain, so counts and ranges are SQL: someone holding the
+database learns when a file was played, not what it is, as with the sizes
+and dates already in `nodes`. `source` is only the kind of thing playback
+started from, never its name. A deleted file's plays stay, with `node_id`
+NULL, and still count towards the time listened. **`listen_days`** totals
+the seconds heard per day, by the listener's own calendar (the player
+sends its offset from UTC); it is kept apart from `plays` so a Namida
+import can add its daily totals later. Fifty listens a day for ten years is
+about 180,000 rows, roughly 10 MB.
+
+**`stars`** and **`ratings`** are favourites and 1–5 ratings of songs,
+albums and artists, by id only: a song's node id, an album's or artist's
+`al-`/`ar-` HMAC id, so they stay the same from one index build to the
+next and give no names away. They have no foreign key to `nodes` (albums
+and artists aren't nodes), so a star stays when its song leaves the
+library, and lists leave out what isn't in the library now.
+**`playlists`** keep their name and comment sealed with
+`DriveKeys.seal_music`; **`playlist_items`** are node ids in `position`
+order, so deleting a file takes it out of every playlist. **`queues`** are
+the current play queue and past ones (see
+[backend.md](backend.md#music)): node ids as JSON, plain like `plays`,
+with the label sealed. Their times are in milliseconds, so a device can
+tell whether another changed a queue since it last saw it.
+
+**`music_access`** holds the sign-ins of music apps (the Subsonic API, see
+[backend.md](backend.md#music)): API keys, and at most one password per
+drive (a partial unique index). Each wraps the drive's master key on its
+own, as the `webdav` row does, so an app opens the drive while the web UI
+is locked: a key with an HKDF of its random secret, the password with
+Argon2. The key is also kept in `key_enc`, sealed with the drive's music
+key, so it can be shown again while the drive is open; a stolen database
+gives nothing, since the key is needed to open the drive key and the drive
+key to read the key. The addresses and app name of a sign-in's first and
+last use are sealed the same way; only the times are plain.
+
 `thumbs` says where a file's thumbnail is in Telegram: always in a pack of
 thumbnails (see
 [backend.md](backend.md#thumbnail-packs)), at `pack_offset`, sealed with
@@ -184,6 +319,14 @@ Two ordering rules keep the database and the channel consistent:
 | Wrong-password counters | `LoginThrottle._fails` | Counters reset |
 | "Thumbnail could not be made" set | `Storage._thumb_failed` | One more attempt per image |
 | Thumbnails waiting for their pack | `Storage._thumb_queue` | Nothing: `resume_thumbnails()` finds them in the cache again |
+| Each drive's music index | `Library._cache` | Nothing: built again on first use |
+| Each song's listen count | `History._stats` | Nothing: counted again on first use |
+| Each drive's stars and ratings | `Favourites._cache` | Nothing: read again on first use |
+| Tag reading in progress | `TagScanner.jobs` | Starting it again reads what still has no tags |
+| Music apps' password, opened (by an HMAC of it) | `MusicAccess._passwords` | One Argon2 check on the next request |
+| Music apps' last use not written yet (at most 10 min of it) | `MusicAccess._use` | Written at shutdown; a crash loses that much |
+| What each player is playing | `NowPlaying` | `getNowPlaying` is empty until the next report |
+| Covers read from inside songs (32 MB) | `Covers._cache` | Read again when asked for |
 
 ## On disk, outside the database
 

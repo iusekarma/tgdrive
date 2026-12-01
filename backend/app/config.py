@@ -16,12 +16,15 @@ class Config:
     backup_passphrase: str | None
     chunk_size: int = 16 * 1024 * 1024
     backup_debounce: float = 30.0
+    music_backup_debounce: float = 900.0   # listening history waits longer: a snapshot per song is too many
     session_idle: float = 1800.0
     cookie_secure: bool = False
     admin_password: str | None = None
     thumb_dir: str | None = None
     thumb_cache_mb: int = 512           # 0 means no limit
     chunk_cache_mb: int = 128           # recently read chunks, kept encrypted in memory; 0 turns it off
+    music_cache_dir: str | None = None  # songs played, kept encrypted on disk
+    music_cache_mb: int = 2048          # a hard limit; 0 turns the disk cache off
     static_dir: str | None = None       # the built web UI, served at / when set
     pack_small_files: bool = True       # small files share Telegram messages; see Storage
     pack_max_file_mb: float = 4.0       # what counts as small (at most the chunk size)
@@ -51,12 +54,15 @@ class Config:
             backup_passphrase=os.environ.get("TGDRIVE_BACKUP_PASSPHRASE") or None,
             chunk_size=int(os.environ.get("TGDRIVE_CHUNK_SIZE", 16 * 1024 * 1024)),
             backup_debounce=float(os.environ.get("TGDRIVE_BACKUP_DEBOUNCE_SECONDS", "30")),
+            music_backup_debounce=float(os.environ.get("TGDRIVE_MUSIC_BACKUP_DEBOUNCE_SECONDS", "900")),
             session_idle=60 * float(os.environ.get("TGDRIVE_SESSION_IDLE_MINUTES", "30")),
             cookie_secure=os.environ.get("TGDRIVE_COOKIE_SECURE", "false").lower() in ("1", "true", "yes"),
             admin_password=os.environ.get("TGDRIVE_ADMIN_PASSWORD") or None,
             thumb_dir=os.path.join(os.environ.get("TGDRIVE_CACHE_DIR", "./cache"), "thumbs"),
             thumb_cache_mb=int(os.environ.get("TGDRIVE_THUMB_CACHE_MB", "512")),
             chunk_cache_mb=int(os.environ.get("TGDRIVE_CHUNK_CACHE_MB", "128")),
+            music_cache_dir=os.path.join(os.environ.get("TGDRIVE_CACHE_DIR", "./cache"), "music"),
+            music_cache_mb=int(os.environ.get("TGDRIVE_MUSIC_CACHE_MB", "2048")),
             static_dir=os.environ.get("TGDRIVE_STATIC_DIR") or None,
             pack_small_files=os.environ.get("TGDRIVE_PACK_SMALL_FILES", "true").lower() in ("1", "true", "yes"),
             pack_max_file_mb=float(os.environ.get("TGDRIVE_PACK_MAX_FILE_MB", "4")),

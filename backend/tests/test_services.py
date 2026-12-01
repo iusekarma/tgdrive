@@ -368,6 +368,24 @@ class BackupSchedulerTest(unittest.IsolatedAsyncioTestCase):
         await b.stop()
         self.assertEqual(len(calls), 1)
 
+    async def test_longer_delay_and_earlier_deadline(self):
+        calls = []
+
+        async def backup():
+            calls.append(1)
+
+        b = BackupScheduler(backup, debounce=0.05)
+        b.start()
+        b.mark_dirty(60)                            # listening history: can wait
+        await asyncio.sleep(0.1)
+        self.assertEqual(calls, [])
+        b.mark_dirty()                              # an ordinary change brings it forward
+        await asyncio.sleep(0.15)
+        self.assertEqual(len(calls), 1)
+        b.mark_dirty(60)
+        await b.stop()                              # still flushed on the way out
+        self.assertEqual(len(calls), 2)
+
     async def test_failure_is_retried(self):
         calls = []
 

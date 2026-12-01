@@ -11,6 +11,7 @@ from unittest import mock
 import httpx
 
 from app import crypto, db
+from app.chunkcache import DiskCache
 from app.reformat import Reformatter
 from app.storage import Storage, StorageError
 from app.transport import BlobRef
@@ -52,6 +53,41 @@ class RangedTransport(LocalTransport):
             if i and self.gate is not None:
                 await self.gate.wait()
             yield data[i:i + self.piece]
+
+
+class DiskCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "c")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_hard_limit_and_least_recently_used(self):
+        cache = DiskCache(self.root, 250)
+        k = [("chat", i, 0) for i in range(4)]
+        self.assertTrue(cache.put(k[0], b"a" * 100))
+        self.assertTrue(cache.put(k[1], b"b" * 100))
+        self.assertEqual(cache.get(k[0]), b"a" * 100)          # used: now the newest
+        self.assertTrue(cache.put(k[2], b"c" * 100))           # k[1] makes room
+        self.assertEqual((k[1] in cache, cache.total), (False, 200))
+        self.assertFalse(cache.put(k[3], b"d" * 251))          # never fits
+        self.assertLessEqual(sum(os.path.getsize(os.path.join(self.root, f)) for f in os.listdir(self.root)), 250)
+        # The names don't show message ids; a pack's chunks are told apart.
+        self.assertTrue(all("chat" not in f for f in os.listdir(self.root)))
+        cache.put(("chat", 2, 500), b"e" * 10)
+        cache.forget({("chat", 2)})
+        self.assertEqual((k[2] in cache, ("chat", 2, 500) in cache, cache.total), (False, False, 100))
+
+    def test_survives_a_restart(self):
+        cache = DiskCache(self.root, 1000)
+        cache.put(("c", 1, 0), b"x" * 100)
+        time.sleep(0.01)
+        cache.put(("c", 2, 0), b"y" * 100)
+        open(os.path.join(self.root, "half.tmp"), "wb").write(b"z")   # a write cut short
+        again = DiskCache(self.root, 150)                              # and the limit lowered
+        self.assertEqual((("c", 1, 0) in again, again.get(("c", 2, 0)), again.total), (False, b"y" * 100, 100))
+        self.assertEqual(len(os.listdir(self.root)), 1)
 
 
 class SegmentCryptoTest(unittest.TestCase):
@@ -105,6 +141,7 @@ class StoreCase(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.store.stop_reformatting()
+        await self.store.stop_fetching()
         await self.store.stop_packing()
         self.store.conn.close()
         self.tmp.cleanup()
@@ -180,7 +217,99 @@ class SegmentedReadTest(StoreCase):
         nid = await self.upload("f", data)
         self.store.fetch_ahead(self.drive, nid, CHUNK)
         self.assertEqual(await self.read(nid, CHUNK + 5, CHUNK + 9), data[CHUNK + 5:CHUNK + 9])
-        self.assertEqual((len(self.transport.gets), self.transport.streams), (1, []))
+        second = self.rows(nid)[1]["message_id"]
+        self.assertEqual(self.transport.streams, [(second, 0, crypto.sealed_size(2, CHUNK))])   # once, shared
+
+    async def settle(self):
+        """Waits for fetches started ahead to land."""
+        fetches = [*(f.task for f in self.store._fetches.values()), *self.store._head_fetches.values()]
+        await asyncio.gather(*fetches, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    async def test_fetch_ahead_a_head(self):
+        self.store.blob_cache_bytes = 8 * crypto.sealed_size(2, CHUNK)
+        data = os.urandom(2 * CHUNK)
+        nid = await self.upload("f", data)
+        first = self.rows(nid)[0]["message_id"]
+        sealed = crypto.sealed_size(2, CHUNK)
+        # Only the segments covering the length, from the chunk's start.
+        self.store.fetch_ahead(self.drive, nid, 0, SEG + 10)
+        await self.settle()
+        self.assertEqual(self.transport.streams, [(first, 0, 2 * STRIDE)])
+        self.transport.streams.clear()
+        self.store.fetch_ahead(self.drive, nid, 0, 100)           # already here
+        self.assertEqual(await self.read(nid, 0, 2 * SEG), data[:2 * SEG])
+        self.assertEqual(self.transport.streams, [])
+        # Reading on: the head goes out first, the rest streams in behind, and the
+        # whole chunk is kept in its place.
+        self.assertEqual(await self.read(nid, 5, CHUNK), data[5:CHUNK])
+        self.assertEqual(self.transport.streams, [(first, 2 * STRIDE, sealed)])
+        self.assertEqual(await self.read(nid, 0, CHUNK), data[:CHUNK])
+        self.assertEqual((len(self.transport.streams), self.transport.gets), (1, []))
+        self.assertEqual((self.store._heads, self.store._head_total), ({}, 0))
+        # A length that covers the chunk fetches it whole, as without one.
+        self.store.fetch_ahead(self.drive, nid, CHUNK, CHUNK)
+        await self.settle()
+        self.assertEqual(self.transport.streams[1:], [(self.rows(nid)[1]["message_id"], 0, sealed)])
+        self.assertEqual(self.store._heads, {})
+        await self.store.delete(self.drive, nid)
+        self.assertEqual((len(self.store._blobs), self.store._head_total), (0, 0))
+
+    async def test_fetch_ahead_a_head_of_an_old_chunk(self):
+        self.store.blob_cache_bytes = 8 * crypto.sealed_size(2, CHUNK)
+        data = os.urandom(CHUNK)
+        nid = await self.legacy_upload("f", data)
+        self.store.fetch_ahead(self.drive, nid, 0, 100)   # sealed whole: all of it
+        await self.settle()
+        self.assertEqual((self.transport.streams, self.store._heads),
+                         ([(self.rows(nid)[0]["message_id"], 0, crypto.sealed_size(1, CHUNK))], {}))
+
+    async def test_cache_a_whole_file_on_disk(self):
+        self.store.blob_cache_bytes = 8 * crypto.sealed_size(2, CHUNK)
+        self.store.disk = DiskCache(os.path.join(self.tmp.name, "music"), 10 * CHUNK)
+        data = os.urandom(2 * CHUNK + 100)
+        nid = await self.upload("song.flac", data)
+        sealed = [crypto.sealed_size(2, r["size"]) for r in self.rows(nid)]
+        self.assertEqual(self.store.cached(self.drive, nid), [])
+        # Played while it is being cached: one fetch per chunk, shared.
+        self.transport.piece = STRIDE + 10   # the first piece, then the gate: one segment so far
+        self.transport.gate = asyncio.Event()
+        self.store.cache_file(self.drive, nid)
+        self.store.cache_file(self.drive, nid)                 # already on it
+        reading = asyncio.ensure_future(self.read(nid))
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.store.cached(self.drive, nid), [(0, SEG)])
+        self.transport.gate.set()
+        self.assertEqual(await reading, data)
+        await self.store._caching[1]
+        self.assertEqual([st[1:] for st in self.transport.streams], [(0, n) for n in sealed])
+        self.assertEqual(self.store.cached(self.drive, nid), [(0, len(data))])
+        self.assertEqual(self.store.disk.total, sum(sealed))
+        # Out of memory (a restart), it is still read from disk, and seeks too.
+        self.store._blobs.clear()
+        self.store._blob_total = 0
+        self.store.disk = DiskCache(self.store.disk.root, 10 * CHUNK)
+        self.transport.streams.clear()
+        self.assertEqual(await self.read(nid, CHUNK + 7, 2 * CHUNK), data[CHUNK + 7:2 * CHUNK])
+        self.assertEqual(await self.read(nid), data)
+        self.assertEqual(self.transport.streams, [])
+        await self.store.delete(self.drive, nid)
+        self.assertEqual((self.store.disk.total, os.listdir(self.store.disk.root)), (0, []))
+
+    async def test_caching_another_file_stops_the_last(self):
+        self.store.blob_cache_bytes = 8 * crypto.sealed_size(2, CHUNK)
+        self.store.disk = DiskCache(os.path.join(self.tmp.name, "music"), 10 * CHUNK)
+        a = await self.upload("a", os.urandom(3 * CHUNK))
+        b = await self.upload("b", os.urandom(CHUNK))
+        self.transport.gate = asyncio.Event()
+        self.store.cache_file(self.drive, a)
+        await asyncio.sleep(0.01)
+        self.store.cache_file(self.drive, b)
+        self.transport.gate.set()
+        await self.store._caching[1]
+        await self.settle()
+        self.assertEqual(self.store.cached(self.drive, a), [(0, CHUNK)])   # the chunk it was on still landed
+        self.assertEqual(self.store.cached(self.drive, b), [(0, CHUNK)])
 
     async def test_damage_fails_where_it_is(self):
         data = os.urandom(CHUNK)
@@ -274,10 +403,10 @@ class ReformatTest(StoreCase):
         data = os.urandom(2 * CHUNK)
         nid = await self.legacy_upload("f", data)
         old = self.rows(nid)[1]["message_id"]
-        real_get = self.transport.get
+        real_stream = self.transport.stream
         swapped = False
 
-        async def get(ref):
+        async def stream(ref, start, end):
             nonlocal swapped
             if ref.message_id == old and not swapped:
                 # The reader has the old row in hand; the chunk is rewritten
@@ -285,9 +414,10 @@ class ReformatTest(StoreCase):
                 swapped = True
                 await self.store.reformat_chunk(self.store.file_key(self.drive, nid), nid, 1)
                 await self.store.backup()
-            return await real_get(ref)
+            async for piece in real_stream(ref, start, end):
+                yield piece
 
-        self.transport.get = get
+        self.transport.stream = stream
         self.assertEqual(await self.read(nid), data)
         self.assertTrue(swapped)
         self.assertNotIn(old, self.messages())

@@ -527,7 +527,7 @@ export function DeleteDriveDialog({
   );
 }
 
-function CopyRow({ label, value }: { label: string; value: string }) {
+export function CopyRow({ label, value }: { label: string; value: string }) {
   return (
     <div>
       <p className="text-sm font-medium">{label}</p>

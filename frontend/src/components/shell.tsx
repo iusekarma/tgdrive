@@ -2,6 +2,7 @@ import { Menu as MenuIcon } from "lucide-react";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Outlet, useLocation } from "react-router-dom";
 
+import { PlayerBar } from "../music/PlayerBar";
 import { useSavedFlag } from "../saved";
 import { MasterPasswordDialog } from "./driveDialogs";
 import Sidebar from "./Sidebar";
@@ -49,13 +50,16 @@ export default function Shell() {
 
   return (
     <OpenDrawer.Provider value={() => setDrawer(true)}>
-      <div className="lg:flex lg:h-dvh lg:overflow-hidden">
-        <aside className={`hidden shrink-0 transition-[width] duration-200 lg:block ${rail ? "w-[60px]" : "w-64"}`}>
-          <Sidebar rail={rail} onToggleRail={() => setRail(!rail)} onMasterPassword={() => setMasterPassword(true)} />
-        </aside>
-        <div className="relative flex min-h-dvh min-w-0 flex-1 bg-paper lg:my-2 lg:mr-2 lg:min-h-0 lg:overflow-hidden lg:rounded-2xl lg:border lg:border-line">
-          <Outlet />
+      <div className="pb-[var(--player-over)] lg:flex lg:h-dvh lg:flex-col lg:overflow-hidden lg:pb-0">
+        <div className="lg:flex lg:min-h-0 lg:flex-1">
+          <aside className={`hidden shrink-0 transition-[width] duration-200 lg:block ${rail ? "w-[60px]" : "w-64"}`}>
+            <Sidebar rail={rail} onToggleRail={() => setRail(!rail)} onMasterPassword={() => setMasterPassword(true)} />
+          </aside>
+          <div className="relative flex min-h-[calc(100dvh-var(--player-over))] min-w-0 flex-1 bg-paper lg:my-2 lg:mr-2 lg:min-h-0 lg:overflow-hidden lg:rounded-2xl lg:border lg:border-line">
+            <Outlet />
+          </div>
         </div>
+        <PlayerBar />
       </div>
       {drawer && (
         <Drawer
@@ -128,7 +132,7 @@ export function Dock({ children }: { children: ReactNode }) {
     <div className="pointer-events-none sticky bottom-0 z-20 mt-auto h-0 shrink-0">
       <div
         ref={ref}
-        className="absolute inset-x-3 bottom-3 flex flex-col items-center gap-2 *:pointer-events-auto *:animate-rise @3xl:bottom-5"
+        className="absolute inset-x-3 bottom-[calc(0.75rem+var(--player-over))] flex flex-col items-center gap-2 *:pointer-events-auto *:animate-rise @3xl:bottom-[calc(1.25rem+var(--player-over))]"
       >
         {children}
       </div>

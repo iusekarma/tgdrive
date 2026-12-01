@@ -13,7 +13,7 @@
     drive recovery key (random) --wraps--> drive master key  (password drives only)
     WebDAV password (random) -----wraps--> drive master key  (drives with WebDAV on)
 
-    drive master key --HKDF--> file-key wrapping key, name key
+    drive master key --HKDF--> file-key wrapping key, name key, music key, music id key
     per-file random key --AES-256-GCM--> chunks (in 64 KiB segments) and the thumbnail
 
 Nothing here is ever stored unwrapped. The passwords and recovery keys
@@ -22,6 +22,8 @@ exist only outside the system.
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import os
 import struct
 
@@ -216,6 +218,49 @@ def unwrap_with_access(drive_id: str, password: str, read_only: bool, wrapped: b
     return _open(kek, wrapped, _access_aad(drive_id, read_only))
 
 
+# --- Subsonic sign-ins ------------------------------------------------------
+#
+# Music apps sign in to one drive with an API key (random, checked with a
+# fast HKDF like the WebDAV password, since apps send it with every request,
+# covers and streams included) or a password chosen for them (Argon2). Each
+# wraps the drive's master key by itself, so an app keeps working while the
+# web UI is locked. The access id is bound in, so a wrapped key can't be
+# moved to another row.
+
+MUSIC_KEY_LEN = 20
+
+
+def _music_aad(drive_id: str, access_id: str, kind: str) -> bytes:
+    return f"tgdrive/drive-key/subsonic|{drive_id}|{access_id}|{kind}".encode()
+
+
+def wrap_with_music_key(drive_id: str, access_id: str, master_key: bytes) -> tuple[bytes, bytes]:
+    """Returns (the key's random secret, wrapped_key)."""
+    secret = os.urandom(MUSIC_KEY_LEN)
+    kek = _hkdf(secret, b"tgdrive/subsonic-key")
+    return secret, _seal(kek, master_key, _music_aad(drive_id, access_id, "key"))
+
+
+def unwrap_with_music_key(drive_id: str, access_id: str, secret: bytes, wrapped: bytes) -> bytes:
+    kek = _hkdf(secret, b"tgdrive/subsonic-key")
+    return _open(kek, wrapped, _music_aad(drive_id, access_id, "key"))
+
+
+def wrap_with_music_password(drive_id: str, access_id: str, master_key: bytes,
+                             password: str) -> tuple[bytes, dict, bytes]:
+    """Returns (salt, kdf_params, wrapped_key)."""
+    salt = os.urandom(SALT_LEN)
+    params = dict(KDF_PARAMS)
+    kek = _kdf(password, salt, params)
+    return salt, params, _seal(kek, master_key, _music_aad(drive_id, access_id, "password"))
+
+
+def unwrap_with_music_password(drive_id: str, access_id: str, password: str, salt: bytes, params: dict,
+                               wrapped: bytes) -> bytes:
+    kek = _kdf(password, salt, params)
+    return _open(kek, wrapped, _music_aad(drive_id, access_id, "password"))
+
+
 def new_master_key() -> bytes:
     return os.urandom(KEY_LEN)
 
@@ -227,6 +272,8 @@ class DriveKeys:
         self.master_key = master_key
         self._file_wrap = _hkdf(master_key, b"tgdrive/file-keys")
         self._names = _hkdf(master_key, b"tgdrive/names")
+        self._music = _hkdf(master_key, b"tgdrive/music")
+        self._music_ids = _hkdf(master_key, b"tgdrive/music-ids")
 
     def new_file_key(self, node_id: str) -> tuple[bytes, bytes]:
         """Returns (file_key, wrapped_file_key)."""
@@ -241,6 +288,22 @@ class DriveKeys:
 
     def decrypt_name(self, node_id: str, blob: bytes) -> str:
         return _open(self._names, blob, b"tgdrive/name|" + node_id.encode()).decode("utf-8")
+
+    # The music library: its settings (and later its playlists and the like)
+    # sealed with a key of their own, and ids for albums and artists that stay
+    # the same from one build to the next without giving away their names.
+
+    def seal_music(self, what: str, data: bytes) -> bytes:
+        """`what` says what the data is ("library", ...), and is bound to it."""
+        return _seal(self._music, data, b"tgdrive/music|" + what.encode())
+
+    def open_music(self, what: str, blob: bytes) -> bytes:
+        return _open(self._music, blob, b"tgdrive/music|" + what.encode())
+
+    def music_id(self, kind: str, key: str) -> str:
+        """A short id for an album or artist, from what identifies it."""
+        mac = hmac.new(self._music_ids, kind.encode() + b"\0" + key.encode("utf-8"), hashlib.sha256)
+        return mac.hexdigest()[:16]
 
 
 # --- thumbnails -------------------------------------------------------------
