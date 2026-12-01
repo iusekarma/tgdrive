@@ -49,6 +49,7 @@ tgdrive/
 │   │   ├── zipstream.py    zips written as they are sent (folder downloads)
 │   │   ├── config.py       environment variables → Config
 │   │   ├── cli.py          command-line access to storage.py
+│   │   ├── music/          the music library: the index, tags, history, favourites, playlists, queues, the Subsonic API and its sign-ins
 │   │   └── transport/
 │   │       ├── base.py     Transport interface, BlobRef, retry notifications
 │   │       ├── telegram.py Telegram Bot API transport
@@ -62,6 +63,7 @@ tgdrive/
         ├── format.ts               sizes, dates, preview types, validation constants
         ├── zip.ts                  lists a zip and reads single entries, by range requests
         ├── pdf/                    draws a PDF's first page (PDFium, in a worker)
-        ├── pages/                  DrivesPage (drive list), BrowserPage (file browser)
+        ├── music/                  the music player (one for the app), its bar and queue, library, playlist and queue views
+        ├── pages/                  DrivesPage (drive list), BrowserPage (file browser), MusicPage (a drive's music)
         └── components/             VaultGate, uploads, Sidebar, viewer, dialogs, UI primitives
 ```

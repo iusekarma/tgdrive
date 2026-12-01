@@ -23,9 +23,20 @@ from starlette.requests import ClientDisconnect
 
 from . import crypto, db, thumbs
 from .backup import BackupScheduler
+from .chunkcache import DiskCache
 from .config import Config
-from .httprange import RangeNotSatisfiable, parse_range
+from .music import library as music
+from .music import playlists, queues
+from .music.access import MusicAccess
+from .music.history import SOURCES, History
+from .music.library import Library
+from .music.playlists import Favourites, Playlists
+from .music.queues import Queues
+from .music.scan import TagScanner
+from .music.subsonic import Covers, NowPlaying
+from .music.subsonic import router as subsonic_router
 from .reformat import Reformatter
+from .sendfile import disposition, file_response
 from .sessions import LoginThrottle, Session, Sessions
 from .storage import (Conflict, Drive, Gone, NoSnapshot, NotFound, NoVault, Storage, StorageError,
                       TransportUnavailable, UploadState, restore_database)
@@ -217,6 +228,138 @@ class ChunkCount(BaseModel):
 class ZipCreate(BaseModel):
     ids: NodeIds
     name: str | None = Field(None, max_length=255)
+
+
+Separator = Annotated[str, Field(min_length=1, max_length=20)]
+KeptName = Annotated[str, Field(min_length=1, max_length=200)]
+
+
+class MusicSettings(BaseModel):
+    """A drive's music library. `folders` are the folders it covers, all
+    their subfolders included. Artist and genre tags are split on the
+    separators ("A; B", "A feat. B"), except names in `artist_keep`
+    ("AC/DC"). Files shorter than `min_duration` seconds (when known) or
+    smaller than `min_size` bytes aren't songs. A play counts as a listen
+    after `listen_seconds`, or `listen_percent` of the song, whichever is
+    less."""
+    model_config = {"extra": "forbid"}
+    folders: list[str] = Field(max_length=200)
+    artist_separators: list[Separator] = Field(default=music.DEFAULTS["artist_separators"], max_length=30)
+    artist_keep: list[KeptName] = Field(default=[], max_length=1000)
+    genre_separators: list[Separator] = Field(default=music.DEFAULTS["genre_separators"], max_length=30)
+    min_duration: int = Field(default=music.DEFAULTS["min_duration"], ge=0, le=3600)
+    min_size: int = Field(default=music.DEFAULTS["min_size"], ge=0, le=100 * 1024 * 1024)
+    listen_seconds: int = Field(default=music.DEFAULTS["listen_seconds"], ge=1, le=3600)
+    listen_percent: int = Field(default=music.DEFAULTS["listen_percent"], ge=1, le=100)
+
+
+class ScanStart(BaseModel):
+    """Songs to read the tags of; none means every song in the library that
+    has none yet. With `again`, songs already read are read again."""
+    ids: list[str] | None = Field(default=None, max_length=100_000)
+    again: bool = False
+
+
+PlayId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")]
+TzMinutes = Annotated[int, Field(ge=-16 * 60, le=16 * 60)]
+MusicId = Annotated[str, Field(min_length=1, max_length=64)]
+
+
+class Stars(BaseModel):
+    """What to star or unstar: songs, albums and artists, by id."""
+    model_config = {"extra": "forbid"}
+    songs: list[MusicId] = Field(default=[], max_length=5000)
+    albums: list[MusicId] = Field(default=[], max_length=5000)
+    artists: list[MusicId] = Field(default=[], max_length=5000)
+
+
+class Rating(BaseModel):
+    """1 to 5; 0 takes the rating away."""
+    rating: int = Field(ge=0, le=5)
+
+
+class PlaylistCreate(BaseModel):
+    model_config = {"extra": "forbid"}
+    name: str = Field(min_length=1, max_length=playlists.NAME_MAX)
+    comment: str | None = Field(default=None, max_length=playlists.COMMENT_MAX)
+    songs: list[MusicId] = Field(default=[], max_length=playlists.MAX_ITEMS)
+
+
+class PlaylistEdit(BaseModel):
+    """What is given changes; an empty or null comment removes it."""
+    model_config = {"extra": "forbid"}
+    name: str | None = Field(default=None, min_length=1, max_length=playlists.NAME_MAX)
+    comment: str | None = Field(default=None, max_length=playlists.COMMENT_MAX)
+
+
+class PlaylistSongs(BaseModel):
+    model_config = {"extra": "forbid"}
+    songs: list[MusicId] = Field(max_length=playlists.MAX_ITEMS)
+
+
+class PlaylistAdd(PlaylistSongs):
+    #: Where in the playlist they go; the end when left out.
+    position: int | None = Field(default=None, ge=0)
+
+
+class PlaylistImport(BaseModel):
+    """An M3U or M3U8 playlist's text, to make a playlist from."""
+    model_config = {"extra": "forbid"}
+    name: str = Field(min_length=1, max_length=playlists.NAME_MAX)
+    text: str = Field(max_length=4_000_000)
+
+
+class QueueStart(BaseModel):
+    """A queue started from a source. `songs` in playing order; `original`,
+    while shuffled, the order it was made in. `index` is the song playing,
+    `position` the seconds into it. `source` is the kind ("album"), `label`
+    the name shown ("album Record")."""
+    model_config = {"extra": "forbid"}
+    songs: list[MusicId] = Field(max_length=queues.MAX_ITEMS)
+    original: list[MusicId] | None = Field(default=None, max_length=queues.MAX_ITEMS)
+    index: int = Field(default=0, ge=0)
+    position: float = Field(default=0, ge=0, le=7 * 24 * 3600)
+    source: str | None = Field(default=None, max_length=20)
+    label: str | None = Field(default=None, max_length=queues.LABEL_MAX)
+
+
+class QueueEdit(BaseModel):
+    """What is given changes. `original` null turns shuffle off."""
+    model_config = {"extra": "forbid"}
+    songs: list[MusicId] | None = Field(default=None, max_length=queues.MAX_ITEMS)
+    original: list[MusicId] | None = Field(default=None, max_length=queues.MAX_ITEMS)
+    index: int | None = Field(default=None, ge=0)
+    position: float | None = Field(default=None, ge=0, le=7 * 24 * 3600)
+    starred: bool | None = None
+
+
+class MusicKeyCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    password: Password   # the drive's, or the master password: to confirm it's you
+
+
+class MusicKeyRename(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+
+
+class MusicPassword(BaseModel):
+    password: Password   # to confirm it's you
+    new_password: NewPassword
+
+
+class PlayReport(BaseModel):
+    """How far a play has got. The client makes `id` when the song starts
+    and sends it again with each report; `listened` is the seconds actually
+    heard so far (not the position: seeking doesn't count). `tz` is the
+    listener's offset from UTC in minutes east, for which day it was."""
+    model_config = {"extra": "forbid"}
+    id: PlayId
+    song: str = Field(max_length=64)
+    started_at: int = Field(ge=0)
+    listened: float | None = Field(default=None, ge=0, le=7 * 24 * 3600)
+    duration: float | None = Field(default=None, ge=0, le=7 * 24 * 3600)
+    source: str | None = Field(default=None, max_length=20)
+    tz: TzMinutes = 0
 
 
 # --- dependencies ------------------------------------------------------------
@@ -502,6 +645,7 @@ async def delete_drive(name: str, body: Unlock, request: Request, session: Sessi
     drive = await _confirm(request, session, store, name, body.password)
     _discard_later(request, store.detach_drive(drive))
     request.app.state.sessions.forget_drive(name)
+    request.app.state.music_access.forget_drive(drive.id)
     _changed(request)
     return Response(status_code=204)
 
@@ -705,6 +849,46 @@ async def leave_uploads(body: QueueLeave, request: Request, session: Session = D
     return Response(status_code=204)
 
 
+@router.post("/drives/{name}/files/{node_id}/ahead", status_code=204)
+async def fetch_ahead(node_id: str, offset: Annotated[int, Query(ge=0)] = 0,
+                      length: Annotated[int | None, Query(ge=1)] = None,
+                      drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)) -> None:
+    """Starts bringing the file's bytes from `offset` into the server's chunk
+    cache, for a download that will start there soon (the next songs in a
+    queue), and returns at once. With `length`, only about that much of the
+    chunk is fetched when it can be (a format 2 chunk, a transport with
+    ranges); otherwise the whole chunk."""
+    store.fetch_ahead(drive, node_id, offset, length)
+
+
+class CacheState(BaseModel):
+    size: int
+    #: Byte ranges [start, end) that can be read without waiting on Telegram.
+    cached: list[tuple[int, int]]
+
+
+def _cache_state(store: Storage, drive: Drive, node_id: str) -> CacheState:
+    return CacheState(size=store.stat(drive, node_id).size, cached=store.cached(drive, node_id))
+
+
+@router.post("/drives/{name}/files/{node_id}/cache")
+async def cache_file(node_id: str, drive: Drive = Depends(unlocked_drive),
+                     store: Storage = Depends(get_store)) -> CacheState:
+    """Starts bringing the whole file into the server's cache, onto disk when
+    there is a music cache (a song once it starts playing, so seeking in it
+    is quick), and says how much is there already. One file at a time."""
+    state = _cache_state(store, drive, node_id)
+    store.cache_file(drive, node_id)
+    return state
+
+
+@router.get("/drives/{name}/files/{node_id}/cache")
+async def file_cache_state(node_id: str, drive: Drive = Depends(unlocked_drive),
+                           store: Storage = Depends(get_store)) -> CacheState:
+    """How much of the file is in the server's cache."""
+    return _cache_state(store, drive, node_id)
+
+
 @router.get("/drives/{name}/files/{node_id}")
 async def download_file(node_id: str, request: Request, inline: bool = False,
                         offset: Annotated[int | None, Query(ge=0)] = None,
@@ -726,43 +910,12 @@ async def download_file(node_id: str, request: Request, inline: bool = False,
             raise HTTPException(400, "offset and length must both be given, within the file")
         base, size = offset, length
         shown_name = filename or shown_name
-    try:
-        rng = parse_range(request.headers.get("range"), size)
-    except RangeNotSatisfiable:
-        return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
-    start, end = rng or (0, size)
     if ahead is not None:
         store.fetch_ahead(drive, node_id, ahead)
-
     media = mimetypes.guess_type(shown_name)[0] or "application/octet-stream"
     show = inline and (media in INLINE_TYPES or media.startswith(("video/", "audio/")))
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Content-Length": str(end - start),
-        "Content-Disposition": f"{'inline' if show else 'attachment'}; filename*=UTF-8''{quote(shown_name)}",
-        "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "private, no-store",
-    }
-    if rng:
-        headers["Content-Range"] = f"bytes {start}-{end - 1}/{size}"
-
-    # Pull the first piece before committing to a status line, so a missing
-    # or corrupted chunk becomes a real error response, not a cut-off 200.
-    stream = store.download(drive, node_id, base + start, base + end)
-    try:
-        first = await anext(stream)
-    except StopAsyncIteration:
-        first = b""
-
-    async def body():
-        try:
-            yield first
-            async for piece in stream:
-                yield piece
-        finally:
-            await stream.aclose()   # a client that went away stops the fetch from Telegram too
-
-    return StreamingResponse(body(), status_code=206 if rng else 200, media_type=media, headers=headers)
+    return await file_response(request, store, drive, node_id, size=size, media_type=media, base=base,
+                               disposition=disposition("inline" if show else "attachment", shown_name))
 
 
 @router.get("/drives/{name}/files/{node_id}/chunks")
@@ -961,6 +1114,767 @@ async def delete_thumbnail(node_id: str, drive: Drive = Depends(unlocked_drive),
     return Response(status_code=204)
 
 
+# --- music ---------------------------------------------------------------------
+
+def _library(request: Request, drive: Drive) -> music.Index:
+    index = request.app.state.library.index(drive)
+    if index is None:
+        raise HTTPException(404, "this drive has no music library")
+    return index
+
+
+def _music_overview(request: Request, drive: Drive) -> dict:
+    lib: Library = request.app.state.library
+    settings = lib.settings(drive)
+    index = lib.index(drive) if settings else None
+    return {
+        "settings": settings,
+        "counts": index and {
+            "songs": len(index.songs), "albums": len(index.albums), "artists": len(index.artists),
+            "genres": len(index.genres), "untagged": len(index.untagged),
+            "duration": round(sum(s.duration or 0 for s in index.songs.values())),
+        },
+        "scan": request.app.state.scanner.status(drive),
+    }
+
+
+def _song_extras(song_id: str, stats: dict, marks: playlists.Marks) -> dict:
+    """How often a song has been listened to (`plays`), when first and last
+    (`first_played`, `last_played`), when it was starred and its rating."""
+    played = stats.get(song_id)
+    return {"plays": played.plays if played else 0,
+            "first_played": played and played.first, "last_played": played and played.last,
+            "starred": marks.starred("song", song_id), "rating": marks.ratings.get(song_id)}
+
+
+def _songs_json(request: Request, drive: Drive, index: music.Index, songs) -> list[dict]:
+    """Songs as JSON, each with its plays, star and rating (_song_extras)."""
+    stats = request.app.state.history.song_stats(drive.id)
+    marks = request.app.state.favourites.marks(drive.id)
+    return [{**music.song_json(index, s), **_song_extras(s.id, stats, marks)} for s in songs]
+
+
+def _marked(request: Request, drive: Drive, kind: str, item: dict) -> dict:
+    """An album or artist as JSON, with when it was starred and its rating."""
+    marks = request.app.state.favourites.marks(drive.id)
+    return {**item, "starred": marks.starred(kind, item["id"]), "rating": marks.ratings.get(item["id"])}
+
+
+PLAY_SORTS = {
+    "plays": lambda p: (p.plays, p.last) if p else (0, 0),
+    "last_played": lambda p: p.last if p else 0,
+    "first_played": lambda p: p.first if p else 0,
+}
+SongSort = Literal[tuple(music.SONG_SORTS) + tuple(PLAY_SORTS)]
+
+
+def _page(items: list, offset: int, limit: int) -> tuple[int, list]:
+    return len(items), items[offset:offset + limit]
+
+
+Offset = Annotated[int, Query(ge=0)]
+Limit = Annotated[int, Query(ge=1, le=2000)]
+Text = Annotated[str | None, Query(max_length=200)]
+
+
+@router.get("/drives/{name}/music")
+async def music_overview(request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The library's settings (null when the drive has none), how many songs,
+    albums, artists and genres it has, how many songs still have no tags
+    (`untagged`), and the tag reading in progress, or the last one."""
+    return _music_overview(request, drive)
+
+
+@router.put("/drives/{name}/music")
+async def save_music_settings(body: MusicSettings, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Creates the library, or replaces its settings."""
+    request.app.state.library.save(drive, body.model_dump())
+    _changed(request)
+    return _music_overview(request, drive)
+
+
+@router.delete("/drives/{name}/music", status_code=204)
+async def remove_music_library(request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Turns the library off. The songs themselves stay where they are."""
+    request.app.state.scanner.cancel(drive)
+    request.app.state.library.remove(drive)
+    _changed(request)
+    return Response(status_code=204)
+
+
+@router.get("/drives/{name}/music/songs")
+async def music_songs(request: Request, q: Text = None, artist: str | None = None, album: str | None = None,
+                      genre: Text = None, sort: SongSort = "album", desc: bool = False,
+                      offset: Offset = 0, limit: Limit = 500, drive: Drive = Depends(unlocked_drive)):
+    """Songs, filtered by words in their tags (`q`), by `artist` or `album`
+    id, or by `genre` name, and sorted: by their tags, or by how often or
+    how lately they were listened to. `total` counts them all."""
+    index = _library(request, drive)
+    found = music.find_songs(index, q, artist, album, genre)
+    if sort in PLAY_SORTS:
+        stats, by = request.app.state.history.song_stats(drive.id), PLAY_SORTS[sort]
+        title = music.SONG_SORTS["title"]
+        # Ties (never played, most often) in title order, whichever way the sort goes.
+        found = sorted(found, key=title)
+        songs = sorted(found, key=lambda s: by(stats.get(s.id)), reverse=desc)
+    else:
+        songs = sorted(found, key=music.song_order(index, sort), reverse=desc)
+    total, page = _page(songs, offset, limit)
+    return {"total": total, "songs": _songs_json(request, drive, index, page)}
+
+
+@router.get("/drives/{name}/music/albums")
+async def music_albums(request: Request, q: Text = None, artist: str | None = None, genre: Text = None,
+                       sort: Literal[tuple(music.ALBUM_SORTS)] = "name", desc: bool = False,
+                       offset: Offset = 0, limit: Limit = 500, drive: Drive = Depends(unlocked_drive)):
+    index = _library(request, drive)
+    albums = sorted(music.find_albums(index, q, artist, genre), key=music.ALBUM_SORTS[sort], reverse=desc)
+    total, page = _page(albums, offset, limit)
+    return {"total": total, "albums": [music.album_json(a) for a in page]}
+
+
+@router.get("/drives/{name}/music/albums/{album_id}")
+async def music_album(album_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The album and its songs, in track order."""
+    index = _library(request, drive)
+    album = index.albums.get(album_id)
+    if album is None:
+        raise HTTPException(404, "no such album")
+    return {**_marked(request, drive, "album", music.album_json(album)),
+            "tracks": _songs_json(request, drive, index, (index.songs[s] for s in album.songs))}
+
+
+@router.get("/drives/{name}/music/artists")
+async def music_artists(request: Request, q: Text = None, sort: Literal[tuple(music.ARTIST_SORTS)] = "name",
+                        desc: bool = False, offset: Offset = 0, limit: Limit = 500,
+                        drive: Drive = Depends(unlocked_drive)):
+    index = _library(request, drive)
+    artists = sorted(music.find_artists(index, q), key=music.ARTIST_SORTS[sort], reverse=desc)
+    total, page = _page(artists, offset, limit)
+    return {"total": total, "artists": [music.artist_json(index, a) for a in page]}
+
+
+@router.get("/drives/{name}/music/artists/{artist_id}")
+async def music_artist(artist_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The artist, their albums (as album artist), the albums of others they
+    appear on, and all their songs."""
+    index = _library(request, drive)
+    artist = index.artists.get(artist_id)
+    if artist is None:
+        raise HTTPException(404, "no such artist")
+    by_year = lambda ids: sorted((index.albums[a] for a in ids), key=lambda a: (a.year or 0, music._norm(a.name)))
+    return {
+        **_marked(request, drive, "artist", music.artist_json(index, artist)),
+        "album_list": [music.album_json(a) for a in by_year(artist.albums)],
+        "appears_on_list": [music.album_json(a) for a in by_year(artist.appears_on)],
+        "tracks": _songs_json(request, drive, index, sorted(
+            (index.songs[s] for s in artist.songs), key=music.song_order(index, "album"))),
+    }
+
+
+@router.get("/drives/{name}/music/genres")
+async def music_genres(request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Every genre, most songs first."""
+    index = _library(request, drive)
+    genres = sorted(index.genres.values(), key=lambda g: (-len(g.songs), music._norm(g.name)))
+    return {"genres": [music.genre_json(index, g) for g in genres]}
+
+
+@router.get("/drives/{name}/music/search")
+async def music_search(request: Request, q: Annotated[str, Query(max_length=200)],
+                       limit: Annotated[int, Query(ge=1, le=200)] = 20, drive: Drive = Depends(unlocked_drive)):
+    """Songs, albums and artists whose tags hold every word of `q`, up to
+    `limit` of each; `totals` counts all the matches."""
+    index = _library(request, drive)
+    songs = sorted(music.find_songs(index, q), key=music.SONG_SORTS["title"])
+    albums = sorted(music.find_albums(index, q), key=music.ALBUM_SORTS["name"])
+    artists = sorted(music.find_artists(index, q), key=music.ARTIST_SORTS["name"])
+    return {
+        "totals": {"songs": len(songs), "albums": len(albums), "artists": len(artists)},
+        "songs": _songs_json(request, drive, index, songs[:limit]),
+        "albums": [music.album_json(a) for a in albums[:limit]],
+        "artists": [music.artist_json(index, a) for a in artists[:limit]],
+    }
+
+
+# --- listening history --------------------------------------------------------------
+
+Tz = Annotated[int, Query(ge=-16 * 60, le=16 * 60)]
+Since = Annotated[int | None, Query(ge=0)]
+
+
+def _music_settings(request: Request, drive: Drive) -> dict:
+    settings = request.app.state.library.settings(drive)
+    if settings is None:
+        raise HTTPException(404, "this drive has no music library")
+    return settings
+
+
+def _played_song(request: Request, drive: Drive, index: music.Index, node_id: str | None,
+                 stats: dict, names: dict) -> dict | None:
+    """The song a play was of: from the library, or, for a file no longer in
+    it, just its id and name. None once the file is deleted."""
+    if node_id is None:
+        return None
+    song = index.songs.get(node_id)
+    if song is not None:
+        marks = request.app.state.favourites.marks(drive.id)
+        return {**music.song_json(index, song), **_song_extras(node_id, stats, marks)}
+    if node_id not in names:
+        try:
+            names[node_id] = request.app.state.store.stat(drive, node_id).name
+        except NotFound:
+            names[node_id] = None
+    name = names[node_id]
+    return name and {"id": node_id, "name": name, "title": os.path.splitext(name)[0], "missing": True}
+
+
+@router.post("/drives/{name}/music/plays")
+async def report_play(body: PlayReport, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Records a play, or updates it with a later report: the player sends
+    one every 30 s, and when the song is skipped or ends or the page closes.
+    `counted` says whether it is a listen yet. Saved to the channel within
+    the music snapshot delay rather than the usual one."""
+    settings = _music_settings(request, drive)
+    to_ms = lambda seconds: None if seconds is None else int(seconds * 1000)
+    duration = body.duration
+    if not duration:   # the player may not know it yet; the library may
+        song = request.app.state.library.index(drive).songs.get(body.song)
+        duration = song and song.duration
+    result = request.app.state.history.record(
+        drive.id, body.id, body.song, body.started_at, to_ms(body.listened), to_ms(duration),
+        body.source, "web", body.tz, settings)
+    request.app.state.now_playing.set(drive.id, "tgdrive", body.song, duration)
+    request.app.state.backup.mark_dirty(request.app.state.cfg.music_backup_debounce)
+    return result
+
+
+@router.delete("/drives/{name}/music/plays/{play_id}", status_code=204)
+async def remove_play(play_id: str, request: Request, tz: Tz = 0, drive: Drive = Depends(unlocked_drive)):
+    """Takes a play out of the history."""
+    request.app.state.history.remove(drive.id, play_id, tz)
+    request.app.state.backup.mark_dirty(request.app.state.cfg.music_backup_debounce)
+    return Response(status_code=204)
+
+
+@router.get("/drives/{name}/music/history")
+async def music_history(request: Request, since: Since = None, until: Since = None,
+                        after: Annotated[str | None, Query(max_length=100)] = None,
+                        order: Literal["newest", "oldest"] = "newest", every: bool = False,
+                        limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+                        drive: Drive = Depends(unlocked_drive)):
+    """Listens, newest first (or oldest), from `since` up to `until` (unix
+    seconds). With `every`, plays too short to count as well. A page ends
+    with `next`, to pass as `after` for the one after it. `song` is null for
+    a file since deleted, and has `missing` for one no longer in the library."""
+    index = _library(request, drive)
+    cursor = None
+    if after:
+        at, _, play_id = after.partition(":")
+        if not at.isdigit() or not play_id:
+            raise HTTPException(400, "bad cursor")
+        cursor = (int(at), play_id)
+    history: History = request.app.state.history
+    rows = history.plays(drive.id, since=since, until=until, after=cursor, oldest_first=order == "oldest",
+                         every=every, limit=limit)
+    stats, names = history.song_stats(drive.id), {}
+    plays = [{
+        "id": r["id"], "started_at": r["started_at"], "listened": r["listened_ms"] and r["listened_ms"] / 1000,
+        "duration": r["duration_ms"] and r["duration_ms"] / 1000, "counted": bool(r["counted"]),
+        "source": r["source"], "client": r["client"],
+        "song": _played_song(request, drive, index, r["node_id"], stats, names),
+    } for r in rows]
+    last = rows[-1] if len(rows) == limit else None
+    return {"plays": plays, "next": last and f"{last['started_at']}:{last['id']}"}
+
+
+@router.get("/drives/{name}/music/days")
+async def music_days(request: Request, since: Since = None, until: Since = None, tz: Tz = 0,
+                     drive: Drive = Depends(unlocked_drive)):
+    """Listens and seconds heard per day (the listener's days, `tz` minutes
+    east of UTC), oldest first, leaving out days with none."""
+    _music_settings(request, drive)
+    return {"days": request.app.state.history.days(drive.id, tz, since, until)}
+
+
+@router.get("/drives/{name}/music/stats")
+async def music_stats(request: Request, since: Since = None, until: Since = None, tz: Tz = 0,
+                      limit: Annotated[int, Query(ge=1, le=500)] = 50, drive: Drive = Depends(unlocked_drive)):
+    """The songs, albums, artists and genres listened to most from `since`
+    up to `until` (all time when left out), up to `limit` of each, with the
+    listens and seconds heard per day. An album or genre's listens are its
+    songs'; a song by two artists counts for both."""
+    index = _library(request, drive)
+    history: History = request.app.state.history
+    totals = history.totals(drive.id, since, until)
+    days = history.days(drive.id, tz, since, until)
+    songs, albums, artists, genres = [], {}, {}, {}
+
+    def add(table: dict, key, plays: int, ms: int):
+        n, t = table.get(key, (0, 0))
+        table[key] = (n + plays, t + ms)
+
+    for node_id, (plays, ms) in totals.items():
+        song = index.songs.get(node_id) if node_id else None
+        if song is None:
+            continue
+        songs.append((song, plays, ms))
+        add(albums, song.album_id, plays, ms)
+        for name in song.artists:
+            artist_id = index.artist_ids.get(music._norm(name))
+            if artist_id:
+                add(artists, artist_id, plays, ms)
+        for g in song.genres:
+            add(genres, g, plays, ms)
+
+    def top(table: dict) -> list:
+        return sorted(table.items(), key=lambda kv: (-kv[1][0], -kv[1][1]))[:limit]
+
+    songs.sort(key=lambda x: (-x[1], -x[2], music._norm(x[0].title)))
+    song_list = _songs_json(request, drive, index, [s for s, _, _ in songs[:limit]])
+    return {
+        "plays": sum(n for n, _ in totals.values()),
+        "seconds": sum(d["seconds"] for d in days),
+        "songs": [{"song": j, "plays": n, "seconds": round(ms / 1000)}
+                  for j, (_, n, ms) in zip(song_list, songs)],
+        "albums": [{"album": music.album_json(index.albums[a]), "plays": n, "seconds": round(ms / 1000)}
+                   for a, (n, ms) in top(albums)],
+        "artists": [{"artist": music.artist_json(index, index.artists[a]), "plays": n, "seconds": round(ms / 1000)}
+                    for a, (n, ms) in top(artists)],
+        "genres": [{"genre": music.genre_json(index, index.genres[g]), "plays": n, "seconds": round(ms / 1000)}
+                   for g, (n, ms) in top(genres)],
+        "days": days,
+    }
+
+
+# --- favourites, ratings, playlists, queues ------------------------------------------
+
+def _music_saved(request: Request) -> None:
+    """A music write: saved to the channel within the music snapshot delay."""
+    request.app.state.backup.mark_dirty(request.app.state.cfg.music_backup_debounce)
+
+
+def _check_songs(index: music.Index, ids: list[str]) -> list[str]:
+    missing = [i for i in ids if i not in index.songs]
+    if missing:
+        raise HTTPException(400, f"not a song in the library: {missing[0]}")
+    return ids
+
+
+def _covers(index: music.Index, song_ids, count: int = 4) -> list[str]:
+    """Up to `count` covers of the songs' albums, in the order they come."""
+    out: list[str] = []
+    for song_id in song_ids:
+        cover = index.albums[index.songs[song_id].album_id].cover
+        if cover and cover not in out:
+            out.append(cover)
+            if len(out) == count:
+                break
+    return out
+
+
+@router.get("/drives/{name}/music/starred")
+async def music_starred(request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Starred songs, albums and artists in the library, the newest star first."""
+    index = _library(request, drive)
+    stars = request.app.state.favourites.marks(drive.id).stars
+    newest = lambda kind, pool: sorted((i for i in stars[kind] if i in pool), key=lambda i: -stars[kind][i])
+    return {
+        "songs": _songs_json(request, drive, index, (index.songs[i] for i in newest("song", index.songs))),
+        "albums": [_marked(request, drive, "album", music.album_json(index.albums[i]))
+                   for i in newest("album", index.albums)],
+        "artists": [_marked(request, drive, "artist", music.artist_json(index, index.artists[i]))
+                    for i in newest("artist", index.artists)],
+    }
+
+
+@router.post("/drives/{name}/music/star", status_code=204)
+async def star_music(body: Stars, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Stars songs, albums and artists of the library. Those already starred keep their time."""
+    index = _library(request, drive)
+    favourites: Favourites = request.app.state.favourites
+    for kind, ids, pool in (("song", body.songs, index.songs), ("album", body.albums, index.albums),
+                            ("artist", body.artists, index.artists)):
+        unknown = [i for i in ids if i not in pool]
+        if unknown:
+            raise HTTPException(404, f"no such {kind}: {unknown[0]}")
+    for kind, ids in (("song", body.songs), ("album", body.albums), ("artist", body.artists)):
+        if ids:
+            favourites.star(drive.id, kind, ids)
+    _music_saved(request)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/music/unstar", status_code=204)
+async def unstar_music(body: Stars, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Takes the stars away; ids not starred are fine."""
+    _music_settings(request, drive)
+    favourites: Favourites = request.app.state.favourites
+    for kind, ids in (("song", body.songs), ("album", body.albums), ("artist", body.artists)):
+        if ids:
+            favourites.unstar(drive.id, kind, ids)
+    _music_saved(request)
+    return Response(status_code=204)
+
+
+@router.put("/drives/{name}/music/ratings/{target_id}", status_code=204)
+async def rate_music(target_id: str, body: Rating, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Rates a song, album or artist 1 to 5, or takes its rating away (0)."""
+    index = _library(request, drive)
+    if body.rating and target_id not in index.songs and target_id not in index.albums \
+            and target_id not in index.artists:
+        raise HTTPException(404, "no such song, album or artist")
+    request.app.state.favourites.rate(drive.id, target_id, body.rating)
+    _music_saved(request)
+    return Response(status_code=204)
+
+
+def _playlist_json(request: Request, drive: Drive, index: music.Index, p: playlists.Playlist,
+                   tracks: bool = False) -> dict:
+    """A playlist; `songs` counts the songs in it that are in the library now,
+    `missing` the ones that aren't. With `tracks`, the songs, each with when
+    it was added (`added_at`)."""
+    here = [(s, at) for s, at in p.items if s in index.songs]
+    out = {
+        "id": p.id, "name": p.name, "comment": p.comment, "kind": p.kind,
+        "created_at": p.created_at, "updated_at": p.updated_at,
+        "songs": len(here), "missing": len(p.items) - len(here),
+        "duration": round(sum(index.songs[s].duration or 0 for s, _ in here)),
+        "covers": _covers(index, (s for s, _ in here)),
+    }
+    if tracks:
+        songs = _songs_json(request, drive, index, (index.songs[s] for s, _ in here))
+        out["tracks"] = [{**j, "added_at": at} for j, (_, at) in zip(songs, here)]
+    return out
+
+
+@router.get("/drives/{name}/music/playlists")
+async def music_playlists(request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Every playlist, the one changed last first."""
+    index = _library(request, drive)
+    return {"playlists": [_playlist_json(request, drive, index, p) for p in request.app.state.playlists.all(drive)]}
+
+
+@router.post("/drives/{name}/music/playlists", status_code=201)
+async def create_playlist(body: PlaylistCreate, request: Request, drive: Drive = Depends(unlocked_drive)):
+    index = _library(request, drive)
+    p = request.app.state.playlists.create(drive, body.name, body.comment, _check_songs(index, body.songs))
+    _music_saved(request)
+    return _playlist_json(request, drive, index, p, tracks=True)
+
+
+@router.get("/drives/{name}/music/playlists/{playlist_id}")
+async def music_playlist(playlist_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The playlist and its songs, in order."""
+    index = _library(request, drive)
+    return _playlist_json(request, drive, index, request.app.state.playlists.get(drive, playlist_id), tracks=True)
+
+
+@router.patch("/drives/{name}/music/playlists/{playlist_id}")
+async def edit_playlist(playlist_id: str, body: PlaylistEdit, request: Request,
+                        drive: Drive = Depends(unlocked_drive)):
+    """Renames it, or changes its comment."""
+    index = _library(request, drive)
+    p = request.app.state.playlists.update(drive, playlist_id, name=body.name, comment=body.comment,
+                                           clear_comment="comment" in body.model_fields_set and not body.comment)
+    _music_saved(request)
+    return _playlist_json(request, drive, index, p, tracks=True)
+
+
+@router.put("/drives/{name}/music/playlists/{playlist_id}/songs")
+async def set_playlist_songs(playlist_id: str, body: PlaylistSongs, request: Request,
+                             drive: Drive = Depends(unlocked_drive)):
+    """Replaces its songs with these, in this order: to move songs or take
+    them out. Songs in it that aren't in the library now (and so weren't
+    listed) stay, where they were."""
+    index = _library(request, drive)
+    store: Playlists = request.app.state.playlists
+    songs = list(_check_songs(index, body.songs))
+    for at, (node_id, _) in enumerate(store.get(drive, playlist_id).items):
+        if node_id not in index.songs:
+            songs.insert(min(at, len(songs)), node_id)
+    p = store.set_songs(drive, playlist_id, songs)
+    _music_saved(request)
+    return _playlist_json(request, drive, index, p, tracks=True)
+
+
+@router.post("/drives/{name}/music/playlists/{playlist_id}/songs")
+async def add_to_playlist(playlist_id: str, body: PlaylistAdd, request: Request,
+                          drive: Drive = Depends(unlocked_drive)):
+    """Adds songs, at `position` or at the end."""
+    index = _library(request, drive)
+    p = request.app.state.playlists.add(drive, playlist_id, _check_songs(index, body.songs), body.position)
+    _music_saved(request)
+    return _playlist_json(request, drive, index, p)
+
+
+@router.delete("/drives/{name}/music/playlists/{playlist_id}", status_code=204)
+async def delete_playlist(playlist_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    request.app.state.playlists.delete(drive, playlist_id)
+    _music_saved(request)
+    return Response(status_code=204)
+
+
+def _drive_paths(request: Request, drive: Drive, songs: list[music.Song]) -> dict[str, list[str]]:
+    """Each song's path from the top of the drive, as names."""
+    store: Storage = request.app.state.store
+    folders: dict[str | None, list[str]] = {}
+    out = {}
+    for s in songs:
+        if s.parent_id not in folders:
+            folders[s.parent_id] = [e.name for e in store.path(drive, s.parent_id)]
+        out[s.id] = folders[s.parent_id] + [s.name]
+    return out
+
+
+@router.get("/drives/{name}/music/playlists/{playlist_id}/m3u")
+async def export_playlist(playlist_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The playlist as an M3U8 file, each song's path relative to the folder
+    they are all in: put it in that folder and a music app finds them."""
+    index = _library(request, drive)
+    p = request.app.state.playlists.get(drive, playlist_id)
+    songs = [index.songs[s] for s, _ in p.items if s in index.songs]
+    paths = _drive_paths(request, drive, songs)
+    text = playlists.export_m3u([(paths[s.id], s.duration, s.artist, s.title) for s in songs])
+    filename = "".join(c if c not in '/\\\0' else "_" for c in p.name) + ".m3u8"
+    return Response(text.encode(), media_type="audio/x-mpegurl; charset=utf-8", headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+    })
+
+
+@router.post("/drives/{name}/music/playlists/import", status_code=201)
+async def import_playlist(body: PlaylistImport, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Makes a playlist of an M3U file's songs, matched to the library by
+    their paths (see music/playlists.py). Says which entries matched no song
+    (`missing`) and which matched several equally well (`ambiguous`)."""
+    index = _library(request, drive)
+    entries = playlists.parse_m3u(body.text)
+    if not entries:
+        raise HTTPException(400, "that isn't an M3U playlist, or it is empty")
+    paths = _drive_paths(request, drive, list(index.songs.values()))
+    found = playlists.resolve_m3u(entries, paths)
+    if not found.songs:
+        raise HTTPException(400, f"none of its {len(entries)} songs are in the library")
+    p = request.app.state.playlists.create(drive, body.name, None, found.songs[:playlists.MAX_ITEMS])
+    _music_saved(request)
+    return {"playlist": _playlist_json(request, drive, index, p), "entries": len(entries),
+            "missing": found.missing, "ambiguous": found.ambiguous}
+
+
+def _queue_json(request: Request, drive: Drive, index: music.Index, q: queues.Queue, current: str | None,
+                songs: bool = False) -> dict:
+    """A queue, leaving out songs no longer in the library; `index` and
+    `position` (seconds into it) say where it is. `revision` changes with
+    every change, for a device to tell whether its copy is behind. With
+    `songs`, the songs, and while shuffled `original`, their ids in the
+    order the queue was made in."""
+    kept = [i for i, s in enumerate(q.items) if s in index.songs]
+    before = sum(1 for i in kept if i < q.position)
+    at = min(before, max(0, len(kept) - 1))
+    position = q.position_ms / 1000 if q.position in kept else 0
+    ids = [q.items[i] for i in kept]
+    out = {
+        "id": q.id, "source": q.source, "label": q.label, "starred": q.starred, "current": q.id == current,
+        "created_at": q.created_at, "updated_at": q.updated_at // 1000, "revision": q.updated_at,
+        "used_at": q.used_at // 1000, "count": len(ids), "index": at, "position": position,
+        "duration": round(sum(index.songs[s].duration or 0 for s in ids)),
+        "covers": _covers(index, ids),
+    }
+    if songs:
+        out["songs"] = _songs_json(request, drive, index, (index.songs[s] for s in ids))
+        out["original"] = q.original and [s for s in q.original if s in index.songs]
+    return out
+
+
+def _queue_source(source: str | None) -> str | None:
+    return None if source is None else source if source in SOURCES else "other"
+
+
+def _in_library(index: music.Index, ids: list[str] | None) -> list[str] | None:
+    """A queue's songs, leaving out any that left the library meanwhile."""
+    return None if ids is None else [i for i in ids if i in index.songs]
+
+
+@router.get("/drives/{name}/music/queue")
+async def current_queue(request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The queue used last, with its songs: to carry on where another device
+    left off. Null when there is none."""
+    index = _library(request, drive)
+    q = request.app.state.queues.current(drive)
+    return {"queue": q and _queue_json(request, drive, index, q, q.id, songs=True)}
+
+
+@router.post("/drives/{name}/music/queues", status_code=201)
+async def start_queue(body: QueueStart, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Playback started from a source (an album, a playlist, a search...): a
+    new current queue, or, from the same source as the current queue (the
+    same `source` and `label`), the current queue with these songs."""
+    index = _library(request, drive)
+    store: Queues = request.app.state.queues
+    q = store.start(drive, _in_library(index, body.songs), original=_in_library(index, body.original),
+                    position=body.index, position_ms=int(body.position * 1000),
+                    source=_queue_source(body.source), label=body.label)
+    _music_saved(request)
+    return _queue_json(request, drive, index, q, q.id)
+
+
+@router.get("/drives/{name}/music/queues")
+async def music_queues(request: Request, offset: Offset = 0, limit: Annotated[int, Query(ge=1, le=200)] = 50,
+                       drive: Drive = Depends(unlocked_drive)):
+    """Queues, the one used last (the current one) first."""
+    index = _library(request, drive)
+    store: Queues = request.app.state.queues
+    total, page = store.list(drive, offset, limit)
+    current = store.current(drive)
+    return {"total": total,
+            "queues": [_queue_json(request, drive, index, q, current and current.id) for q in page]}
+
+
+@router.get("/drives/{name}/music/queues/{queue_id}")
+async def music_queue(queue_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    index = _library(request, drive)
+    store: Queues = request.app.state.queues
+    current = store.current(drive)
+    return _queue_json(request, drive, index, store.get(drive, queue_id), current and current.id, songs=True)
+
+
+@router.patch("/drives/{name}/music/queues/{queue_id}")
+async def edit_queue(queue_id: str, body: QueueEdit, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Saves changes to a queue: its songs, where in it playback is, or its
+    star. Any change but the star makes it the current queue."""
+    index = _library(request, drive)
+    store: Queues = request.app.state.queues
+    q = store.update(drive, queue_id, items=_in_library(index, body.songs),
+                     original=_in_library(index, body.original),
+                     clear_original="original" in body.model_fields_set and body.original is None,
+                     position=body.index,
+                     position_ms=None if body.position is None else int(body.position * 1000),
+                     starred=body.starred)
+    _music_saved(request)
+    current = store.current(drive)
+    return _queue_json(request, drive, index, q, current and current.id)
+
+
+@router.post("/drives/{name}/music/queues/{queue_id}/resume")
+async def resume_queue(queue_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Makes a past queue the current one, and returns it with its songs."""
+    index = _library(request, drive)
+    q = request.app.state.queues.use(drive, queue_id)
+    _music_saved(request)
+    return _queue_json(request, drive, index, q, q.id, songs=True)
+
+
+@router.delete("/drives/{name}/music/queues/{queue_id}", status_code=204)
+async def delete_queue(queue_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    request.app.state.queues.delete(drive, queue_id)
+    _music_saved(request)
+    return Response(status_code=204)
+
+
+# --- sign-ins for music apps (the Subsonic API) -----------------------------------
+
+def _music_access(request: Request, drive: Drive) -> dict:
+    keys, password = request.app.state.music_access.list(drive)
+    return {"keys": keys, "password": password, "path": "/rest"}
+
+
+@router.get("/drives/{name}/music/access")
+async def music_access(request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The drive's API keys for music apps, and its password for them
+    (null when it has none), each with when it was first and last used, from
+    which address, and by which app (`client`). Apps reach the Subsonic API
+    at `path` on this server."""
+    return _music_access(request, drive)
+
+
+@router.post("/drives/{name}/music/access/keys", status_code=201)
+async def create_music_key(name: str, body: MusicKeyCreate, request: Request,
+                           session: Session = Depends(unlocked_vault), store: Storage = Depends(get_store)):
+    """A new API key (`secret`). It opens this drive's music on its own,
+    without the master password, so it is only made after confirming one."""
+    drive = await _confirm(request, session, store, name, body.password)
+    entry, secret = request.app.state.music_access.create_key(drive, body.name)
+    _changed(request)
+    return {"key": entry, "secret": secret}
+
+
+@router.post("/drives/{name}/music/access/keys/{key_id}/show")
+async def show_music_key(name: str, key_id: str, body: Unlock, request: Request,
+                         session: Session = Depends(unlocked_vault), store: Storage = Depends(get_store)):
+    """The key again, after its password is entered again: someone at an
+    unlocked session can't copy it."""
+    drive = await _confirm(request, session, store, name, body.password)
+    return {"secret": request.app.state.music_access.reveal(drive, key_id)}
+
+
+@router.patch("/drives/{name}/music/access/keys/{key_id}")
+async def rename_music_key(key_id: str, body: MusicKeyRename, request: Request,
+                           drive: Drive = Depends(unlocked_drive)):
+    entry = request.app.state.music_access.rename(drive, key_id, body.name)
+    _changed(request)
+    return entry
+
+
+@router.delete("/drives/{name}/music/access/keys/{key_id}", status_code=204)
+async def revoke_music_key(name: str, key_id: str, request: Request, session: Session = Depends(unlocked_vault),
+                           store: Storage = Depends(get_store)):
+    """Revokes a key; every other way in stays as it is. Needs no drive key."""
+    request.app.state.music_access.revoke(store._drive_row(name)["id"], key_id)
+    _changed(request)
+    return Response(status_code=204)
+
+
+@router.put("/drives/{name}/music/access/password")
+async def set_music_password(name: str, body: MusicPassword, request: Request,
+                             session: Session = Depends(unlocked_vault), store: Storage = Depends(get_store)):
+    """Sets the password music apps can sign in with (user name: the
+    drive's name), replacing the one before."""
+    drive = await _confirm(request, session, store, name, body.password)
+    entry = await request.app.state.music_access.set_password(drive, body.new_password)
+    _changed(request)
+    return entry
+
+
+@router.delete("/drives/{name}/music/access/password", status_code=204)
+async def remove_music_password(name: str, request: Request, session: Session = Depends(unlocked_vault),
+                                store: Storage = Depends(get_store)):
+    request.app.state.music_access.remove_password(store._drive_row(name)["id"])
+    _changed(request)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/music/scan")
+async def start_music_scan(body: ScanStart, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Reads songs' tags, length and cover on the server, in the background:
+    a couple of ranged reads of each from Telegram. Adds to a job already
+    running; `added` says how many songs that was."""
+    index = _library(request, drive)
+    if body.ids is None:
+        ids = list(index.songs) if body.again else list(index.untagged)
+    else:
+        ids = [i for i in body.ids if i in index.songs]
+    scanner: TagScanner = request.app.state.scanner
+    job = scanner.add(drive, ids, again=body.again)
+    added = job.pop("added")
+    return {"job": job, "added": added}
+
+
+@router.post("/drives/{name}/music/scan/pause")
+async def pause_music_scan(request: Request, drive: Drive = Depends(unlocked_drive)):
+    return {"job": request.app.state.scanner.pause(drive)}
+
+
+@router.post("/drives/{name}/music/scan/resume")
+async def resume_music_scan(request: Request, drive: Drive = Depends(unlocked_drive)):
+    return {"job": request.app.state.scanner.resume(drive)}
+
+
+@router.delete("/drives/{name}/music/scan", status_code=204)
+async def cancel_music_scan(request: Request, drive: Drive = Depends(unlocked_drive)):
+    request.app.state.scanner.cancel(drive)
+    return Response(status_code=204)
+
+
 # --- web UI ------------------------------------------------------------------
 
 # For the page itself. The app needs no inline script, no third-party origin,
@@ -1012,7 +1926,7 @@ def _serve_ui(app: FastAPI, static_dir: str) -> None:
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def ui(path: str):
-        if path in ("api", "dav") or path.startswith(("api/", "dav/")):
+        if path in ("api", "dav", "rest") or path.startswith(("api/", "dav/", "rest/")):
             raise HTTPException(404, "not found")
         file = os.path.realpath(os.path.join(root, path))
         if path and file.startswith(root + os.sep) and os.path.isfile(file):
@@ -1042,7 +1956,9 @@ async def lifespan(app: FastAPI):
                     thumb_cache_bytes=cfg.thumb_cache_mb * 1024 * 1024 if cfg.thumb_cache_mb else None,
                     blob_cache_bytes=cfg.chunk_cache_mb * 1024 * 1024,
                     pack_dir=cfg.pack_dir, pack_max_file=cfg.pack_max_file, pack_wait=cfg.pack_wait,
-                    thumb_pack_wait=cfg.thumb_pack_wait, reformat_on_read=cfg.reformat_on_read)
+                    thumb_pack_wait=cfg.thumb_pack_wait, reformat_on_read=cfg.reformat_on_read,
+                    disk_cache=(DiskCache(cfg.music_cache_dir, cfg.music_cache_mb * 1024 * 1024)
+                                if cfg.music_cache_dir and cfg.music_cache_mb > 0 else None))
     removed = await store.cleanup_incomplete()
     if removed:
         log.info("removed %d interrupted upload(s)", removed)
@@ -1078,15 +1994,28 @@ async def lifespan(app: FastAPI):
     app.state.uploads = UploadQueue()
     app.state.discards = set()
     app.state.reformat = Reformatter(store)
+    app.state.library = Library(store)
+    app.state.history = History(store.conn)
+    app.state.favourites = Favourites(store.conn)
+    app.state.playlists = Playlists(store.conn)
+    app.state.queues = Queues(store.conn)
+    app.state.scanner = TagScanner(store)
+    app.state.music_access = MusicAccess(store, idle_seconds=cfg.session_idle)
+    app.state.now_playing = NowPlaying()
+    app.state.covers = Covers(store)
     try:
         yield
     finally:
         expiry.cancel()
+        await app.state.scanner.stop()
         await app.state.reformat.stop()
         await store.stop_reformatting()
+        await store.stop_fetching()
         if app.state.discards:
             await asyncio.gather(*app.state.discards, return_exceptions=True)
         await store.stop_packing()
+        if app.state.music_access.flush():
+            backup.mark_dirty()
         await backup.stop()
         store.conn.close()
         await transport.close()
@@ -1098,6 +2027,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     app.state.cfg = cfg or Config.from_env()
     app.include_router(router)
     app.include_router(webdav_router)
+    app.include_router(subsonic_router)
     if app.state.cfg.static_dir:
         _serve_ui(app, app.state.cfg.static_dir)  # after the API, so /api routes match first
 

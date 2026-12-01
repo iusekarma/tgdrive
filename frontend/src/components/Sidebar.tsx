@@ -7,6 +7,7 @@ import {
   LayoutGrid,
   LocateFixed,
   Lock,
+  Music,
   PanelLeft,
   Plus,
   Settings,
@@ -17,6 +18,7 @@ import { Link, useMatch, useNavigate } from "react-router-dom";
 
 import { api, type DriveInfo } from "../api";
 import { driveUrl } from "../format";
+import { musicUrl } from "../music/links";
 import { forgetThumbnails } from "../thumbs";
 import { useTheme } from "../theme";
 import { Mark } from "./LockDial";
@@ -30,8 +32,9 @@ const key = (drive: string, id: string | null) => `${drive}\n${id ?? ""}`;
 const ROW = "flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-lg pr-2 text-sm transition-colors";
 const state = (here: boolean) => (here ? "bg-ink/9 text-ink" : "text-ink/75 hover:bg-ink/5 hover:text-ink");
 
-/** The folder being viewed (no drive on the drives page), and a count bumped each time it is asked to be shown. */
-type Current = { drive: string | null; folder: string | null; reveal: number };
+/** The folder being viewed (no drive on the drives page), whether it is the
+ * drive's music instead, and a count bumped each time it is asked to be shown. */
+type Current = { drive: string | null; folder: string | null; music: boolean; reveal: number };
 
 /** Scrolls the current row into view once it is asked to be shown. The row may
  * only appear after its parents load, so this also runs when it mounts. */
@@ -191,7 +194,8 @@ function DriveRow({
   const queryClient = useQueryClient();
   const k = key(drive.name, null);
   const open = drive.unlocked && expanded.has(k);
-  const here = current.drive === drive.name && current.folder === null;
+  const here = current.drive === drive.name && current.folder === null && !current.music;
+  const inMusic = current.drive === drive.name && current.music;
   const ref = useReveal<HTMLDivElement>(here, current.reveal);
   const label = (
     <>
@@ -251,7 +255,20 @@ function DriveRow({
         )}
       </div>
       {open && (
-        <Folders drive={drive.name} parent={null} depth={1} current={current} expanded={expanded} onToggle={onToggle} />
+        <>
+          <div className="flex items-center pt-px" style={{ paddingLeft: 14 }}>
+            <span className="w-6 shrink-0" aria-hidden="true" />
+            <Link
+              to={musicUrl(drive.name)}
+              aria-current={inMusic ? "page" : undefined}
+              className={`${ROW} pl-1.5 ${state(inMusic)}`}
+            >
+              <Music size={15} className="shrink-0 opacity-60" aria-hidden="true" />
+              <span className="truncate">Music</span>
+            </Link>
+          </div>
+          <Folders drive={drive.name} parent={null} depth={1} current={current} expanded={expanded} onToggle={onToggle} />
+        </>
       )}
     </li>
   );
@@ -337,10 +354,12 @@ export default function Sidebar({
 }) {
   const navigate = useNavigate();
   const lockEverything = useLockEverything();
+  // The music pages sit under the drive too; "music" there isn't a folder.
+  const inMusic = useMatch("/d/:drive/music/*");
   const inFolder = useMatch("/d/:drive/:folderId");
   const inDrive = useMatch("/d/:drive");
-  const drive = (inFolder ?? inDrive)?.params.drive ?? null;
-  const folder = inFolder?.params.folderId ?? null;
+  const drive = (inMusic ?? inFolder ?? inDrive)?.params.drive ?? null;
+  const folder = inMusic ? null : inFolder?.params.folderId ?? null;
   // The page's own listing, shared through the cache: the folders above the one being viewed.
   const listing = useQuery({
     queryKey: ["nodes", drive, folder],
@@ -478,7 +497,7 @@ export default function Sidebar({
             <DriveRow
               key={d.name}
               drive={d}
-              current={{ drive, folder, reveal }}
+              current={{ drive, folder, music: inMusic !== null, reveal }}
               expanded={expanded}
               onToggle={toggle}
             />

@@ -184,7 +184,7 @@ export function Segmented<T extends string>({
           aria-label={Icon ? text : undefined}
           title={Icon ? text : undefined}
           onClick={() => onChange(v)}
-          className={`inline-flex h-6 flex-1 items-center justify-center rounded-[5px] text-[13px] transition-colors ${Icon ? "min-w-7 px-1" : "px-2.5"} ${value === v ? "bg-ink/10 text-ink" : "text-muted hover:text-ink"}`}
+          className={`inline-flex h-6 flex-1 items-center justify-center whitespace-nowrap rounded-[5px] text-[13px] transition-colors ${Icon ? "min-w-7 px-1" : "px-2.5"} ${value === v ? "bg-ink/10 text-ink" : "text-muted hover:text-ink"}`}
         >
           {Icon ? <Icon size={15} aria-hidden="true" /> : text}
         </button>

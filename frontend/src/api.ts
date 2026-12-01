@@ -2,6 +2,20 @@ export type VaultStatus = { initialized: boolean; unlocked: boolean; setup_needs
 export type DriveInfo = { name: string; protected: boolean; unlocked: boolean; webdav: boolean };
 /** Whether a drive can be mounted over WebDAV, at `path` on this server. */
 export type WebDavStatus = { enabled: boolean; read_only: boolean; created_at: number | null; path: string };
+/** A sign-in for music apps (the Subsonic API): an API key, or the drive's password for them. */
+export type MusicAccess = {
+  id: string;
+  kind: "key" | "password";
+  name: string | null;
+  created_at: number;
+  first_used_at: number | null;
+  last_used_at: number | null;
+  first_address: string | null;
+  last_address: string | null;
+  /** The app's name, as it gives it. */
+  client: string | null;
+};
+export type MusicAccessList = { keys: MusicAccess[]; password: MusicAccess | null; path: string };
 export type Entry = {
   id: string;
   kind: "file" | "dir";
@@ -62,6 +76,179 @@ export type ReformatJob = {
 };
 /** `legacy`: old-format chunks still in the drive. `job`: the current or last rewrite. */
 export type ReformatStatus = { legacy: number; job: ReformatJob | null };
+
+// --- music library ---------------------------------------------------------------
+
+/** What a drive's music library covers. See backend/app/music/library.py. */
+export type MusicSettings = {
+  folders: string[];
+  artist_separators: string[];
+  artist_keep: string[];
+  genre_separators: string[];
+  /** Seconds; shorter files (when their length is known) aren't songs. */
+  min_duration: number;
+  /** Bytes; smaller files aren't songs. */
+  min_size: number;
+  /** A play counts as a listen after this many seconds, or this percent of the song, whichever is less. */
+  listen_seconds: number;
+  listen_percent: number;
+};
+/** Reading songs' tags on the server, in the background. Same shape as ReformatJob. */
+export type ScanJob = ReformatJob;
+export type MusicCounts = {
+  songs: number;
+  albums: number;
+  artists: number;
+  genres: number;
+  /** Songs whose tags haven't been read yet. */
+  untagged: number;
+  /** Seconds, all songs together (those whose length is known). */
+  duration: number;
+};
+/** `settings` and `counts` are null when the drive has no library. */
+export type MusicOverview = { settings: MusicSettings | null; counts: MusicCounts | null; scan: ScanJob | null };
+/** How much of a file is in the server's cache: byte ranges [start, end). */
+export type CacheState = { size: number; cached: [number, number][] };
+
+/** A song in the library. Its id is its file's; `folder` is folder names from the library folder down. */
+export type Song = {
+  id: string;
+  name: string;
+  size: number;
+  created_at: number;
+  thumb: boolean;
+  parent_id: string | null;
+  folder: string[];
+  title: string;
+  /** As tagged; `artists` is it split, each linked to the artist. */
+  artist: string | null;
+  artists: { id: string; name: string }[];
+  album: string;
+  album_id: string;
+  album_artist: string | null;
+  track: number | null;
+  disc: number | null;
+  year: number | null;
+  genre: string | null;
+  genres: string[];
+  duration: number | null;
+  bitrate: number | null;
+  /** Its tags have been read; untagged songs show their file name. */
+  tagged: boolean;
+  /** Times listened to, and when first and last (unix seconds). */
+  plays: number;
+  first_played: number | null;
+  last_played: number | null;
+} & Marks;
+/** When it was starred (unix seconds), and its rating, 1 to 5. */
+export type Marks = { starred: number | null; rating: number | null };
+export type Album = {
+  id: string;
+  name: string;
+  /** The album artist, the one artist all its songs share, or "Various Artists" (with no id). */
+  artist: string;
+  artist_id: string | null;
+  /** It had no album tag: it is its folder, and named after it. */
+  from_folder: boolean;
+  songs: number;
+  year: number | null;
+  genres: string[];
+  duration: number;
+  created_at: number;
+  /** A song whose thumbnail is the album's cover. */
+  cover: string | null;
+};
+export type AlbumDetail = Album & Marks & { tracks: Song[] };
+export type Artist = { id: string; name: string; songs: number; albums: number; appears_on: number; cover: string | null };
+export type ArtistDetail = Artist & Marks & { album_list: Album[]; appears_on_list: Album[]; tracks: Song[] };
+export type Genre = { name: string; songs: number; albums: number; cover: string | null };
+export type SongSort = "album" | "title" | "artist" | "year" | "added" | "duration" | "plays" | "last_played" | "first_played";
+/** What the player tells the server as a song plays. See backend/app/music/history.py. */
+export type PlayReport = {
+  id: string;
+  song: string;
+  started_at: number;
+  /** Seconds actually heard, not the position. */
+  listened: number;
+  duration: number | null;
+  source: string | null;
+  /** Minutes east of UTC. */
+  tz: number;
+};
+/** A play in the history. `song` is null once the file is deleted; `missing` when it left the library. */
+export type Play = {
+  id: string;
+  started_at: number;
+  listened: number | null;
+  duration: number | null;
+  counted: boolean;
+  source: string | null;
+  client: string | null;
+  song: Song | { id: string; name: string; title: string; missing: true } | null;
+};
+export type ListenDay = { day: string; plays: number; seconds: number };
+export type MusicStats = {
+  plays: number;
+  seconds: number;
+  songs: { song: Song; plays: number; seconds: number }[];
+  albums: { album: Album; plays: number; seconds: number }[];
+  artists: { artist: Artist; plays: number; seconds: number }[];
+  genres: { genre: Genre; plays: number; seconds: number }[];
+  days: ListenDay[];
+};
+/** Unix seconds; `until` is not included. */
+export type TimeRange = { since?: number; until?: number };
+/** Starred songs, albums and artists, the newest star first. */
+export type Starred = { songs: Song[]; albums: (Album & Marks)[]; artists: (Artist & Marks)[] };
+export type StarTargets = { songs?: string[]; albums?: string[]; artists?: string[] };
+/** A playlist. `songs` counts those in the library now, `missing` those that aren't; `covers` are up to four songs with covers. */
+export type Playlist = {
+  id: string;
+  name: string;
+  comment: string | null;
+  kind: "manual" | "smart";
+  created_at: number;
+  updated_at: number;
+  songs: number;
+  missing: number;
+  duration: number;
+  covers: string[];
+};
+export type PlaylistDetail = Playlist & { tracks: (Song & { added_at: number })[] };
+export type PlaylistImport = { playlist: Playlist; entries: number; missing: string[]; ambiguous: string[] };
+/**
+ * A play queue kept on the server. `index` is the song playing and
+ * `position` the seconds into it; `revision` changes with every change.
+ * `current`: the one used last, which another device carries on with.
+ */
+export type QueueSummary = {
+  id: string;
+  source: string | null;
+  label: string | null;
+  starred: boolean;
+  current: boolean;
+  created_at: number;
+  updated_at: number;
+  used_at: number;
+  revision: number;
+  count: number;
+  index: number;
+  position: number;
+  duration: number;
+  covers: string[];
+};
+/** With its songs, and while shuffled the song ids in the order it was made in. */
+export type QueueDetail = QueueSummary & { songs: Song[]; original: string[] | null };
+export type QueueStart = { songs: string[]; original: string[] | null; index: number; position: number; source: string | null; label: string | null };
+export type QueueEdit = { songs?: string[]; original?: string[] | null; index?: number; position?: number; starred?: boolean };
+export type AlbumSort = "name" | "artist" | "year" | "added";
+export type ArtistSort = "name" | "songs" | "albums";
+export type MusicSearch = {
+  totals: { songs: number; albums: number; artists: number };
+  songs: Song[];
+  albums: Album[];
+  artists: Artist[];
+};
 /** `stored` bytes are safe in Telegram; an interrupted upload resumes from there. */
 export type UploadStatus =
   | {
@@ -155,13 +342,15 @@ function detailOf(body: unknown, fallback: string): string {
   return fallback;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+/** `keepalive` lets the request finish after the page closes. */
+async function request<T>(method: string, path: string, body?: unknown, keepalive = false): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`/api${path}`, {
       method,
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
+      keepalive,
     });
   } catch {
     throw new ApiError(0, "Can't reach the server. Check that it is running.");
@@ -177,6 +366,12 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 const drivePath = (name: string) => `/drives/${encodeURIComponent(name)}`;
+
+/** "?a=1&b=2", leaving out what is null or undefined. */
+function query(params: Record<string, string | number | boolean | null | undefined>): string {
+  const entries = Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== "");
+  return entries.length ? `?${new URLSearchParams(entries.map(([k, v]) => [k, String(v)]))}` : "";
+}
 
 type RecoveryResult = { recovery_key: string | null };
 
@@ -214,6 +409,19 @@ export const api = {
       read_only: readOnly,
     }),
   disableWebdav: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/webdav`),
+  musicAccess: (drive: string) => request<MusicAccessList>("GET", `${drivePath(drive)}/music/access`),
+  /** A new API key for music apps. `password` confirms: the drive's own, or the master password. */
+  createMusicKey: (drive: string, name: string, password: string) =>
+    request<{ key: MusicAccess; secret: string }>("POST", `${drivePath(drive)}/music/access/keys`, { name, password }),
+  showMusicKey: (drive: string, id: string, password: string) =>
+    request<{ secret: string }>("POST", `${drivePath(drive)}/music/access/keys/${id}/show`, { password }),
+  renameMusicKey: (drive: string, id: string, name: string) =>
+    request<MusicAccess>("PATCH", `${drivePath(drive)}/music/access/keys/${id}`, { name }),
+  revokeMusicKey: (drive: string, id: string) =>
+    request<void>("DELETE", `${drivePath(drive)}/music/access/keys/${id}`),
+  setMusicPassword: (drive: string, password: string, newPassword: string) =>
+    request<MusicAccess>("PUT", `${drivePath(drive)}/music/access/password`, { password, new_password: newPassword }),
+  removeMusicPassword: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/music/access/password`),
   deleteDrive: (drive: string, password: string) => request<void>("POST", `${drivePath(drive)}/delete`, { password }),
   logout: () => request<void>("POST", "/logout"),
 
@@ -271,6 +479,12 @@ export const api = {
   fileUrl: (drive: string, id: string, inline = false) =>
     `/api${drivePath(drive)}/files/${id}${inline ? "?inline=true" : ""}`,
   /** The same file, and the server starts on the chunk holding byte `ahead`, which will be read next. */
+  /** Starts the server bringing the whole file into its cache (a song once it plays); says how much is there. */
+  cacheFile: (drive: string, id: string) => request<CacheState>("POST", `${drivePath(drive)}/files/${id}/cache`),
+  cacheState: (drive: string, id: string) => request<CacheState>("GET", `${drivePath(drive)}/files/${id}/cache`),
+  /** Starts the server fetching about `length` bytes of the file's start from Telegram, for a read soon. */
+  fetchAhead: (drive: string, id: string, length?: number) =>
+    request<void>("POST", `${drivePath(drive)}/files/${id}/ahead${query({ length })}`),
   fileUrlAhead: (drive: string, id: string, ahead: number) => `/api${drivePath(drive)}/files/${id}?ahead=${ahead}`,
   /** `length` bytes from `offset`, served as a file called `name` (a file stored uncompressed in a zip). */
   fileSliceUrl: (drive: string, id: string, offset: number, length: number, name: string) =>
@@ -307,6 +521,80 @@ export const api = {
   pauseReformat: (drive: string) => request<ReformatStatus>("POST", `${drivePath(drive)}/reformat/pause`),
   resumeReformat: (drive: string) => request<ReformatStatus>("POST", `${drivePath(drive)}/reformat/resume`),
   cancelReformat: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/reformat`),
+
+  music: (drive: string) => request<MusicOverview>("GET", `${drivePath(drive)}/music`),
+  /** Creates the library, or replaces its settings. */
+  saveMusic: (drive: string, settings: MusicSettings) =>
+    request<MusicOverview>("PUT", `${drivePath(drive)}/music`, settings),
+  /** Turns the library off; the songs stay where they are. */
+  removeMusic: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/music`),
+  songs: (drive: string, params: { q?: string; artist?: string; album?: string; genre?: string; sort?: SongSort; desc?: boolean; offset?: number; limit?: number }) =>
+    request<{ total: number; songs: Song[] }>("GET", `${drivePath(drive)}/music/songs${query(params)}`),
+  albums: (drive: string, params: { q?: string; artist?: string; genre?: string; sort?: AlbumSort; desc?: boolean; offset?: number; limit?: number }) =>
+    request<{ total: number; albums: Album[] }>("GET", `${drivePath(drive)}/music/albums${query(params)}`),
+  album: (drive: string, id: string) => request<AlbumDetail>("GET", `${drivePath(drive)}/music/albums/${encodeURIComponent(id)}`),
+  artists: (drive: string, params: { q?: string; sort?: ArtistSort; desc?: boolean; offset?: number; limit?: number }) =>
+    request<{ total: number; artists: Artist[] }>("GET", `${drivePath(drive)}/music/artists${query(params)}`),
+  artist: (drive: string, id: string) => request<ArtistDetail>("GET", `${drivePath(drive)}/music/artists/${encodeURIComponent(id)}`),
+  genres: (drive: string) => request<{ genres: Genre[] }>("GET", `${drivePath(drive)}/music/genres`),
+  searchMusic: (drive: string, q: string, limit = 20) =>
+    request<MusicSearch>("GET", `${drivePath(drive)}/music/search${query({ q, limit })}`),
+  reportPlay: (drive: string, report: PlayReport) =>
+    request<{ id: string; counted: boolean; listened_ms: number | null }>("POST", `${drivePath(drive)}/music/plays`, report),
+  /** The same, for a page that is closing: the browser sends it even as the page goes. */
+  reportPlayOnExit: (drive: string, report: PlayReport) =>
+    navigator.sendBeacon(`/api${drivePath(drive)}/music/plays`, new Blob([JSON.stringify(report)], { type: "application/json" })),
+  removePlay: (drive: string, id: string, tz: number) =>
+    request<void>("DELETE", `${drivePath(drive)}/music/plays/${encodeURIComponent(id)}${query({ tz })}`),
+  history: (drive: string, params: TimeRange & { after?: string; order?: "newest" | "oldest"; limit?: number }) =>
+    request<{ plays: Play[]; next: string | null }>("GET", `${drivePath(drive)}/music/history${query(params)}`),
+  listenDays: (drive: string, params: TimeRange & { tz: number }) =>
+    request<{ days: ListenDay[] }>("GET", `${drivePath(drive)}/music/days${query(params)}`),
+  musicStats: (drive: string, params: TimeRange & { tz: number; limit?: number }) =>
+    request<MusicStats>("GET", `${drivePath(drive)}/music/stats${query(params)}`),
+  /** Reads tags on the server: these songs, or every song that has none (`null`). `again` re-reads. */
+  startScan: (drive: string, ids: string[] | null, again = false) =>
+    request<{ job: ScanJob; added: number }>("POST", `${drivePath(drive)}/music/scan`, { ids, again }),
+  pauseScan: (drive: string) => request<{ job: ScanJob | null }>("POST", `${drivePath(drive)}/music/scan/pause`),
+  resumeScan: (drive: string) => request<{ job: ScanJob | null }>("POST", `${drivePath(drive)}/music/scan/resume`),
+  cancelScan: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/music/scan`),
+
+  starred: (drive: string) => request<Starred>("GET", `${drivePath(drive)}/music/starred`),
+  star: (drive: string, targets: StarTargets) => request<void>("POST", `${drivePath(drive)}/music/star`, targets),
+  unstar: (drive: string, targets: StarTargets) => request<void>("POST", `${drivePath(drive)}/music/unstar`, targets),
+  /** 1 to 5 for a song, album or artist; 0 takes the rating away. */
+  rate: (drive: string, id: string, rating: number) =>
+    request<void>("PUT", `${drivePath(drive)}/music/ratings/${encodeURIComponent(id)}`, { rating }),
+
+  playlists: (drive: string) => request<{ playlists: Playlist[] }>("GET", `${drivePath(drive)}/music/playlists`),
+  playlist: (drive: string, id: string) => request<PlaylistDetail>("GET", `${drivePath(drive)}/music/playlists/${id}`),
+  createPlaylist: (drive: string, name: string, songs: string[] = [], comment: string | null = null) =>
+    request<PlaylistDetail>("POST", `${drivePath(drive)}/music/playlists`, { name, songs, comment }),
+  /** An empty comment removes it. */
+  editPlaylist: (drive: string, id: string, edit: { name?: string; comment?: string | null }) =>
+    request<PlaylistDetail>("PATCH", `${drivePath(drive)}/music/playlists/${id}`, edit),
+  /** Replaces its songs: to move or remove them. */
+  setPlaylistSongs: (drive: string, id: string, songs: string[]) =>
+    request<PlaylistDetail>("PUT", `${drivePath(drive)}/music/playlists/${id}/songs`, { songs }),
+  addToPlaylist: (drive: string, id: string, songs: string[], position?: number) =>
+    request<Playlist>("POST", `${drivePath(drive)}/music/playlists/${id}/songs`, { songs, position }),
+  deletePlaylist: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/music/playlists/${id}`),
+  playlistM3uUrl: (drive: string, id: string) => `/api${drivePath(drive)}/music/playlists/${id}/m3u`,
+  importPlaylist: (drive: string, name: string, text: string) =>
+    request<PlaylistImport>("POST", `${drivePath(drive)}/music/playlists/import`, { name, text }),
+
+  currentQueue: (drive: string) => request<{ queue: QueueDetail | null }>("GET", `${drivePath(drive)}/music/queue`),
+  queues: (drive: string, params: { offset?: number; limit?: number } = {}) =>
+    request<{ total: number; queues: QueueSummary[] }>("GET", `${drivePath(drive)}/music/queues${query(params)}`),
+  queue: (drive: string, id: string) => request<QueueDetail>("GET", `${drivePath(drive)}/music/queues/${id}`),
+  /** Playback started from a source; the same source as the current queue replaces its songs. */
+  startQueue: (drive: string, start: QueueStart) =>
+    request<QueueSummary>("POST", `${drivePath(drive)}/music/queues`, start),
+  editQueue: (drive: string, id: string, edit: QueueEdit, keepalive = false) =>
+    request<QueueSummary>("PATCH", `${drivePath(drive)}/music/queues/${id}`, edit, keepalive),
+  resumeQueue: (drive: string, id: string) =>
+    request<QueueDetail>("POST", `${drivePath(drive)}/music/queues/${id}/resume`),
+  deleteQueue: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/music/queues/${id}`),
 };
 
 /** Sends `body`, the file from `offset` on, to an upload made with api.startUpload.

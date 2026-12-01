@@ -1,5 +1,17 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRight, HardDrive, KeyRound, Lock, LockOpen, Network, Pencil, Plus, ShieldPlus, Trash2 } from "lucide-react";
+import {
+  ChevronRight,
+  HardDrive,
+  KeyRound,
+  Lock,
+  LockOpen,
+  Music,
+  Network,
+  Pencil,
+  Plus,
+  ShieldPlus,
+  Trash2,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
@@ -15,6 +27,7 @@ import {
   type PasswordAction,
 } from "../components/driveDialogs";
 import LockDial from "../components/LockDial";
+import { MusicAppsDialog } from "../components/MusicAppsDialog";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
 import { Page, Topbar } from "../components/shell";
 import { Button, ErrorNote, useSavedView, ViewToggle } from "../components/ui";
@@ -33,6 +46,7 @@ type Open =
   | { type: "delete"; drive: DriveInfo }
   | { type: "recoveryKey"; drive: string; recoveryKey: string; open: boolean }
   | { type: "webdav"; drive: DriveInfo }
+  | { type: "musicApps"; drive: DriveInfo }
   | null;
 
 function status(d: DriveInfo): string {
@@ -144,6 +158,12 @@ export default function DrivesPage() {
                 <Network size={16} />
                 WebDAV access
               </MenuItem>
+              {d.unlocked && (
+                <MenuItem onSelect={pick({ type: "musicApps", drive: d })}>
+                  <Music size={16} />
+                  Music apps
+                </MenuItem>
+              )}
               <MenuDivider />
               <MenuItem danger onSelect={pick({ type: "delete", drive: d })}>
                 <Trash2 size={16} />
@@ -340,6 +360,9 @@ export default function DrivesPage() {
           onClose={close}
           onChanged={() => void refreshDrives()}
         />
+      )}
+      {open?.type === "musicApps" && (
+        <MusicAppsDialog drive={open.drive.name} isProtected={open.drive.protected} onClose={close} />
       )}
     </>
   );

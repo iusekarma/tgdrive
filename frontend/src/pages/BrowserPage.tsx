@@ -28,6 +28,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from "reac
 
 import { api, ApiError, type Crumb, type DriveInfo, type Entry, type FileInfo } from "../api";
 import { infoKey } from "../fileinfo";
+import { musicUrl } from "../music/links";
 import {
   DeleteDriveDialog,
   DrivePasswordDialog,
@@ -920,6 +921,9 @@ export default function BrowserPage() {
               <Lock size={17} aria-hidden="true" />
             </button>
           )}
+          <Link to={musicUrl(drive)} aria-label="Music" title="Music" className={`${ICON_BUTTON} @max-2xl:hidden`}>
+            <Music size={17} aria-hidden="true" />
+          </Link>
           <button
             type="button"
             aria-pressed={showDetails}

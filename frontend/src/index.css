@@ -21,6 +21,22 @@
   --danger-ink: light-dark(#ffffff, #2a0d0a);
 }
 
+/* The music player's bar along the foot of the window, while it shows. What
+ * floats over the window's foot sits above it (--player); on narrow screens,
+ * where it covers the page too, the page leaves room for it (--player-over). */
+:root {
+  --player: 0px;
+  --player-over: 0px;
+}
+:root[data-player] {
+  --player: 4.5rem;
+}
+@media (width < 64rem) {
+  :root[data-player] {
+    --player-over: 4.5rem;
+  }
+}
+
 /* Settings → Appearance; without a choice, the system's. */
 :root[data-theme="light"] {
   color-scheme: light;

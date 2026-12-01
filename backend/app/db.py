@@ -98,6 +98,136 @@ CREATE TABLE IF NOT EXISTS thumbs (
     pack_length INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS thumbs_by_message ON thumbs(chat_id, message_id);
+
+-- A drive's music library: which folders it covers and how songs are
+-- grouped, as JSON sealed with the drive's music key. No row, no library.
+CREATE TABLE IF NOT EXISTS music_library (
+    drive_id     TEXT PRIMARY KEY REFERENCES drives(id) ON DELETE CASCADE,
+    settings_enc BLOB NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+
+-- Listening history: one row per time a song was played. The ids and
+-- times are plain, so counts and ranges are plain SQL; what a node is
+-- stays sealed in nodes. node_id goes NULL when the file is deleted, and
+-- the play still counts towards the time listened. listened_ms is the time
+-- actually heard (seeking doesn't count), NULL when unknown; counted says
+-- whether it was enough to be a listen (see music/history.py). source is
+-- what playback started from, as a kind only ("album", "search"...).
+CREATE TABLE IF NOT EXISTS plays (
+    id          TEXT PRIMARY KEY,
+    drive_id    TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    node_id     TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+    started_at  INTEGER NOT NULL,
+    listened_ms INTEGER,
+    duration_ms INTEGER,
+    counted     INTEGER NOT NULL DEFAULT 0,
+    source      TEXT,
+    client      TEXT,
+    orphan_enc  BLOB
+);
+CREATE INDEX IF NOT EXISTS plays_by_time ON plays(drive_id, started_at);
+CREATE INDEX IF NOT EXISTS plays_by_node ON plays(node_id);
+
+-- Seconds listened per drive and day (the listener's own calendar day).
+-- Fed by plays as they are reported.
+CREATE TABLE IF NOT EXISTS listen_days (
+    drive_id TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    day      TEXT NOT NULL,
+    seconds  REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (drive_id, day)
+);
+
+-- Favourites: songs (by node id), albums (al-...) and artists (ar-...)
+-- starred, and when. Ids only, so a star outlives its song leaving the
+-- library, and comes back with it.
+CREATE TABLE IF NOT EXISTS stars (
+    drive_id   TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL CHECK (kind IN ('song', 'album', 'artist')),
+    target_id  TEXT NOT NULL,
+    starred_at INTEGER NOT NULL,
+    PRIMARY KEY (drive_id, kind, target_id)
+);
+
+-- Ratings, 1 to 5, of songs, albums and artists (their ids don't overlap).
+CREATE TABLE IF NOT EXISTS ratings (
+    drive_id  TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL,
+    rating    INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    rated_at  INTEGER NOT NULL,
+    PRIMARY KEY (drive_id, target_id)
+);
+
+-- Playlists. Name, comment and (for smart playlists, later) the rules are
+-- sealed with the drive's music key; updated_at moves on every edit.
+-- Items are in `position` order, which may have gaps: a deleted file takes
+-- its items with it.
+CREATE TABLE IF NOT EXISTS playlists (
+    id          TEXT PRIMARY KEY,
+    drive_id    TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL DEFAULT 'manual' CHECK (kind IN ('manual', 'smart')),
+    name_enc    BLOB NOT NULL,
+    comment_enc BLOB,
+    rules_enc   BLOB,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS playlists_by_drive ON playlists(drive_id);
+CREATE TABLE IF NOT EXISTS playlist_items (
+    playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    position    INTEGER NOT NULL,
+    node_id     TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    added_at    INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, position)
+);
+CREATE INDEX IF NOT EXISTS playlist_items_by_node ON playlist_items(node_id);
+
+-- Play queues: the current one (the one used last) and the past ones.
+-- items and original are JSON lists of node ids: the queue as it plays,
+-- and, while shuffled, the order it was made in. position is the index of
+-- the song playing, position_ms how far into it. source is the kind of
+-- thing it was started from ("album"), label_enc its name, sealed.
+-- updated_at and used_at are in milliseconds: a device compares
+-- updated_at with its own copy's to tell whether another changed it.
+CREATE TABLE IF NOT EXISTS queues (
+    id          TEXT PRIMARY KEY,
+    drive_id    TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    items       TEXT NOT NULL,
+    original    TEXT,
+    position    INTEGER NOT NULL DEFAULT 0,
+    position_ms INTEGER NOT NULL DEFAULT 0,
+    source      TEXT,
+    label_enc   BLOB,
+    starred     INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    used_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS queues_by_use ON queues(drive_id, used_at);
+
+-- Sign-ins for music apps (the Subsonic API): API keys, and at most one
+-- password per drive. wrapped_key is the drive's master key under the key
+-- or password (the password's Argon2 salt and parameters in kdf_*), so an
+-- app opens the drive by itself. key_enc is the key sealed with the drive's
+-- music key, so it can be shown again while the drive is open; name_enc
+-- and use_enc (the first and last address, and the app's name) likewise.
+-- The times are plain.
+CREATE TABLE IF NOT EXISTS music_access (
+    id            TEXT PRIMARY KEY,
+    drive_id      TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL CHECK (kind IN ('key', 'password')),
+    name_enc      BLOB,
+    kdf_salt      BLOB,
+    kdf_params    TEXT,
+    wrapped_key   BLOB NOT NULL,
+    key_enc       BLOB,
+    created_at    INTEGER NOT NULL,
+    first_used_at INTEGER,
+    last_used_at  INTEGER,
+    use_enc       BLOB
+);
+CREATE INDEX IF NOT EXISTS music_access_by_drive ON music_access(drive_id);
+CREATE UNIQUE INDEX IF NOT EXISTS music_access_one_password ON music_access(drive_id) WHERE kind = 'password';
 """
 
 #: Files whose only chunk is still on local disk, waiting for its pack.

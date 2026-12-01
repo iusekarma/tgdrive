@@ -11,8 +11,10 @@ have a password of its own.
 
 - End-to-end encrypted: Telegram only ever sees encrypted chunks
 - Web UI with folders (upload whole folders), uploads that resume after a dropped connection, search, thumbnails for images, videos, comics, PDFs and audio (cover art), a full-window viewer (images, video including MPEG-TS, with a choice of audio and subtitle tracks, audio, PDF, text, zip contents, CBZ comics read a page at a time), range downloads (video seeking), and folders or several files downloaded as one zip
+- A music library per drive: songs from the folders you choose, sorted into albums, artists and genres from their own tags (read on the server, covers included), with a player that keeps playing while you browse, a queue that carries on across devices, shuffle and repeat, favourites, ratings, playlists (with M3U import and export), past queues, and a listening history with a year's calendar and stats (most played songs, albums, artists and genres, time listened per day)
 - Several drives, each optionally protected by its own password
 - Mount any drive as a network drive over WebDAV (Windows, macOS, Linux, rclone)
+- Play a drive's music in phone and desktop music apps (Namida, Symfonium, Feishin…) through a Subsonic-compatible API, with one listening history, one set of favourites and the same playlists everywhere
 - Recovery keys for every password
 - The database is backed up to the channel automatically, so a lost server is not a lost drive
 - One Docker container; a CLI and an HTTP API are included
@@ -52,6 +54,7 @@ There is a light theme as well (Settings → Appearance), though the app is main
 - [Changing the host and port](#changing-the-host-and-port)
 - [Accessing it from other devices](#accessing-it-from-other-devices)
 - [Mounting a drive (WebDAV)](#mounting-a-drive-webdav)
+- [Music apps (Subsonic)](#music-apps-subsonic)
 - [Starting and stopping](#starting-and-stopping)
 - [What you must not lose](#what-you-must-not-lose)
 - [Updating](#updating)
@@ -243,6 +246,40 @@ Things to know:
   or buffer request bodies (for nginx: `client_max_body_size 0;` and
   `proxy_request_buffering off;`).
 
+## Music apps (Subsonic)
+
+A drive with a music library can be played in music apps that speak
+Subsonic or OpenSubsonic: Namida, Symfonium, Feishin, DSub, Tempo and
+others. Their plays go into the drive's listening history, and stars,
+ratings, playlists and the play queue are the same ones the web player
+uses.
+
+1. Set up the drive's music library in the web UI first (its **Music** page).
+2. On the drives page, with the drive open, choose **Music apps** in its
+   menu, then **New key**. Name it after the app and device, and confirm
+   with the drive's password (the master password for a drive without one).
+3. In the app, add a Subsonic server: the address is tgdrive's own (for
+   example `https://drive.example.com`). Apps that take an API key need only
+   the key. Apps that ask for a user name and password: the drive's name,
+   and the key as the password.
+
+Things to know:
+
+- **Token sign-in isn't supported.** Apps that offer it (Namida does, by
+  default) must use legacy sign-in instead; in Namida, turn on legacy
+  sign-in and its option to encode the password.
+- **A key opens that drive's music by itself**, while tgdrive is locked or
+  after a restart, like the WebDAV password. Make one per device, and revoke
+  it from the same dialog if a device is lost; the others keep working. The
+  dialog shows when each key was last used, by which app and from where.
+- A key can be shown again (to set an app up after reinstalling it), after
+  entering your password again.
+- Instead of a key, you can set a password for music apps (user name: the
+  drive's name), for apps where typing a key is awkward. Don't reuse your
+  master or drive password.
+- **Use HTTPS.** Apps send the key with every request.
+- Files are sent as they are, never transcoded.
+
 ## Starting and stopping
 
 ```bash
@@ -360,8 +397,10 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_COOKIE_SECURE` | `false` | Set to `true` when serving over HTTPS |
 | `TGDRIVE_SESSION_IDLE_MINUTES` | `30` | Idle time before a session's drives lock |
 | `TGDRIVE_THUMB_CACHE_MB` | `512` | Size limit of the local thumbnail cache; `0` for no limit. Thumbnails are also kept in the channel, so evicted ones come back |
+| `TGDRIVE_MUSIC_CACHE_MB` | `2048` | Songs played are kept on disk in `TGDRIVE_CACHE_DIR/music`, still encrypted as they are in Telegram, so replaying or seeking needs no download. A hard limit: the least recently played go first. `0` turns it off |
 | `TGDRIVE_CHUNK_CACHE_MB` | `128` | Chunks read whole kept in memory, still encrypted, so many small range reads of one chunk fetch it from Telegram once; `0` turns it off. Less than 128 can make **Make thumbnails** fetch some chunks twice |
 | `TGDRIVE_BACKUP_DEBOUNCE_SECONDS` | `30` | Delay between a change and its backup |
+| `TGDRIVE_MUSIC_BACKUP_DEBOUNCE_SECONDS` | `900` | The same for listening history, favourites, playlists and queues, which needn't be saved after every song (any other change, and shutdown, still save it sooner) |
 | `TGDRIVE_CHUNK_SIZE` | `16777216` | Chunk size in bytes (16 MB) |
 | `TGDRIVE_PACK_SMALL_FILES` | `true` | Small files share Telegram messages, so many of them upload far faster under Telegram's limit of about 20 messages a minute. `false` sends one message per file |
 | `TGDRIVE_PACK_MAX_FILE_MB` | `4` | Files up to this size are packed (at most the chunk size) |
@@ -476,6 +515,9 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · DELETE | `/api/drives/{name}/uploads/{id}` | How much is stored and what the server is doing / cancel |
 | POST | `/api/uploads/sync` | The upload line every device shares: report this tab's uploads, get everyone's |
 | POST | `/api/uploads/leave` | A closing tab leaves the upload line |
+| POST | `/api/drives/{name}/files/{id}/cache` | Start bringing the whole file into the server's cache (onto disk with a music cache); returns `{size, cached}`, the byte ranges there already |
+| GET | `/api/drives/{name}/files/{id}/cache` | `{size, cached}`: how much of the file is in the server's cache |
+| POST | `/api/drives/{name}/files/{id}/ahead` | Start fetching the file's start (`?length=` bytes of its first chunk, or the whole chunk) into the server's cache; returns at once |
 | GET | `/api/drives/{name}/files/{id}` | Download; supports `Range` and `?inline=true`, `offset`, `length`, `filename` to serve part of the file as a file of its own, and `ahead` to start fetching the chunk holding that byte as well |
 | POST | `/api/drives/{name}/zips` | Start a zip of `ids` (folders included); answers with the `url` to fetch it from |
 | GET | `/api/drives/{name}/zips/{id}` | The zip, streamed as it is built (stored, not compressed; length known up front) |
@@ -486,12 +528,45 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/drives/{name}/chunks` | The same, summed over `ids` (files, and everything under folders) |
 | GET · POST · DELETE | `/api/drives/{name}/reformat` | Old-format chunks left and the rewrite in progress / rewrite those of `ids` (files and folders) or the whole drive, saying how many it `added` / stop |
 | POST | `/api/drives/{name}/reformat/pause` · `/resume` | Pause or resume the rewrite |
+| GET · PUT · DELETE | `/api/drives/{name}/music` | The music library's settings, counts and tag reading / create it or change its settings (`{"folders", ...}`) / turn it off |
+| GET | `/api/drives/{name}/music/songs` · `/albums` · `/artists` | Songs, albums or artists, filtered (`q`, `artist`, `album`, `genre`), sorted (`sort`, `desc`) and paged (`offset`, `limit`) |
+| GET | `/api/drives/{name}/music/albums/{id}` · `/artists/{id}` | An album with its tracks / an artist with their albums and songs |
+| GET | `/api/drives/{name}/music/genres` · `/search?q=X` | Every genre / songs, albums and artists matching every word |
+| POST · DELETE | `/api/drives/{name}/music/scan` | Read songs' tags on the server (`ids`, or every song without them; `again` to re-read) / stop |
+| POST | `/api/drives/{name}/music/scan/pause` · `/resume` | Pause or resume reading tags |
+| POST · DELETE | `/api/drives/{name}/music/plays` · `/plays/{id}` | Report a play as it goes (`{"id", "song", "started_at", "listened", "duration", "source", "tz"}`; sent again with the same `id`) / take one out of the history |
+| GET | `/api/drives/{name}/music/history` | Listens newest or oldest first (`order`), in a range (`since`, `until`), paged by cursor (`after` = the last page's `next`) |
+| GET | `/api/drives/{name}/music/days` · `/stats` | Listens and time per day (`tz`) / most played songs, albums, artists and genres in a range, with the days |
+| GET | `/api/drives/{name}/music/starred` | Starred songs, albums and artists, the newest star first |
+| POST | `/api/drives/{name}/music/star` · `/unstar` | Star or unstar `{"songs", "albums", "artists"}` (lists of ids) |
+| PUT | `/api/drives/{name}/music/ratings/{id}` | Rate a song, album or artist `{"rating": 1-5}`, or `0` to clear it |
+| GET · POST | `/api/drives/{name}/music/playlists` | Every playlist / make one (`{"name", "comment", "songs"}`) |
+| GET · PATCH · DELETE | `/api/drives/{name}/music/playlists/{id}` | A playlist with its songs / rename it or change its comment / delete it |
+| PUT · POST | `/api/drives/{name}/music/playlists/{id}/songs` | Replace its songs, in order (to move or remove) / add songs (`position` optional) |
+| GET | `/api/drives/{name}/music/playlists/{id}/m3u` | The playlist as M3U8, paths relative to the folder its songs share |
+| POST | `/api/drives/{name}/music/playlists/import` | Make a playlist from an M3U's text (`{"name", "text"}`); says which entries matched nothing or several songs |
+| GET | `/api/drives/{name}/music/queue` | The current queue (the one used last) with its songs, to carry on with |
+| GET · POST | `/api/drives/{name}/music/queues` | Queues, the current first / playback started from a source (`{"songs", "original", "index", "position", "source", "label"}`): a new queue, or the current one if the source is the same |
+| GET · PATCH · DELETE | `/api/drives/{name}/music/queues/{id}` | A queue with its songs / save its songs, place, position or star / delete it |
+| POST | `/api/drives/{name}/music/queues/{id}/resume` | Make a past queue the current one |
 
 Drive routes answer 401 with `"locked": "vault"` or `"locked": "drive"` to
 say which password is needed.
 
 WebDAV itself is served at `/dav/{name}/`, outside `/api`, with HTTP Basic
 auth (see [Mounting a drive](#mounting-a-drive-webdav)).
+
+The Subsonic API is served at `/rest/{method}` (and `/rest/{method}.view`),
+outside `/api`; see [Music apps](#music-apps-subsonic) and
+[docs/music.md](docs/music.md). Its sign-ins are managed with:
+
+| Method | Path | Does |
+|---|---|---|
+| GET | `/api/drives/{name}/music/access` | The drive's API keys for music apps and its password for them, with their last use |
+| POST | `/api/drives/{name}/music/access/keys` | Make a key (`{"name", "password"}`, the password confirming); returns it as `secret` |
+| POST | `/api/drives/{name}/music/access/keys/{id}/show` | The key again (`{"password"}`) |
+| PATCH · DELETE | `/api/drives/{name}/music/access/keys/{id}` | Rename a key (`{"name"}`) / revoke it |
+| PUT · DELETE | `/api/drives/{name}/music/access/password` | Set the password for music apps (`{"password", "new_password"}`) / remove it |
 
 </details>
 

@@ -54,9 +54,14 @@ invalidation refreshes everything affected:
 | `["nodes", drive, "search", q, scope]` | Search results | Same prefix, so results refresh with the folder |
 | `["info", drive, id]` | A file's details | Never refetched (`staleTime: Infinity`); updated in place by whatever learns more |
 | `["webdav", drive]` | `GET /drives/{name}/webdav` | Set in place when WebDAV is turned on or off |
+| `["music-access", drive]` | `GET /drives/{name}/music/access`: API keys and the password for music apps | Set in place when a key is made or revoked, or the password set or removed |
 | `["zip", drive, id]` | A zip's entry list | Never refetched; dropped with everything else when the vault locks |
 | `["zipPage", drive, id, path]` | One decompressed image from a comic or zip | Garbage-collected 30 s after it leaves the screen |
 | `["zipStart", drive, id, path]` | Where a stored video's data starts in its zip | Never refetched |
+| `["music", drive, "overview"]` | `GET /music`: settings, counts, tag reading | Polled every 1.5 s while tags are read; with the rest of `["music", drive]` when settings change |
+| `["music", drive, ...]` | Songs, albums, artists, genres, an album, an artist, search | Every 8 s while tags are read, and when reading ends |
+| `["music", drive, "history" \| "days" \| "stats", ...]` | Listening history, listens per day, stats | When a play first counts as a listen, or one is removed (with `["music", drive, "songs"]`, for the play counts) |
+| `["music", drive, "starred" \| "playlists" \| "playlist" \| "queues" \| "queue", ...]` | Favourites, playlists, queues | After any star, rating, playlist or queue change, with everything under `["music", drive]` but the overview (`useRefreshMarks`); a playlist's new order is shown before the server answers |
 
 Uploads and **Make thumbnails** change one file after another, so they refresh
 the listings through `refreshSoon()` (`refresh.ts`): at once, then at most
@@ -76,6 +81,9 @@ Locking or leaving one drive removes `["nodes", drive]` and its thumbnails.
 `main.tsx` creates the `QueryClient`, registers the vault-locked handler
 (`setVaultLockedHandler` → invalidate `["vault"]`), and renders. `App.tsx`
 declares the routes, all inside `Shell`; unknown paths redirect to `/`.
+`/d/:drive/music/*` is the drive's music, matched before
+`/d/:drive/:folderId`. `PlayerProvider` sits inside `VaultGate`, around the
+routes: the music plays on from page to page, and locking stops it.
 
 ## Look and layout
 
@@ -106,7 +114,12 @@ From the `lg` breakpoint up the panel scrolls inside the window; below it the
 window scrolls and the sidebar is a drawer (a modal `<dialog>`). `Page` is the
 scrolling part, `Topbar` sticks to its top, and `Dock` floats over its foot,
 sharing its height as `--dock` so the uploads panel sits above it. `Toast` is one
-message in the dock. The master password dialog lives here too.
+message in the dock. The master password dialog lives here too. Below the
+panel is the music `PlayerBar`, while something is queued: in the layout
+from `lg` up, fixed over the foot of the window below it. It sets
+`data-player` on `<html>`, which sets `--player` (its height, for what is
+fixed over the window's foot: the uploads panel, the queue) and, below
+`lg`, `--player-over` (the room the page and the dock leave for it).
 
 ## components/menu.tsx
 
@@ -350,7 +363,8 @@ server), and `driveUrl(drive, folderId)`.
 The home page: every drive as cards or a list, with a lock dial showing
 whether it is unlocked. Opening a locked drive shows `UnlockDialog`.
 A drive's menu offers lock, rename, add/change/remove password, WebDAV
-access, and delete; drives with WebDAV on carry a tag.
+access, **Music apps** (while the drive is open: `MusicAppsDialog`), and
+delete; drives with WebDAV on carry a tag.
 
 If `BrowserPage` finds its drive locked (session idle, locked elsewhere), it
 navigates here with `state: { unlock, from }`. The page opens the unlock
@@ -436,6 +450,98 @@ The file browser for one drive and folder.
   included, and says how many in a toast; **Storage format** in the
   drive's menu follows the work.
 
+## music/ and pages/MusicPage.tsx
+
+A drive's music library (see [music.md](music.md) for the plan).
+
+- **`player.tsx`**: `PlayerProvider` owns one `Audio` element for the whole
+  app, and the queue: `Queued` entries (drive and `Song`, with a key of
+  their own so a song can be queued twice), where in it, the order before
+  shuffling (`original`, so shuffle can be turned off), repeat. `usePlayer`
+  gives the actions (play a list from a song, play next, add to queue,
+  jump, remove, move, clear upcoming, shuffle, repeat, volume); `useClock`
+  the time, length, buffer and playing state, from a small store so only
+  what shows them re-renders. The queue and position are saved in
+  `localStorage` (`tgdrive.music.player`) and come back paused. A song that
+  won't play is skipped, up to five in a row (a locked drive fails them
+  all). Once a song plays, and whenever the queue around it changes,
+  the start of the next two songs is fetched into the server's cache
+  (`api.fetchAhead`): about 30 s of the next and 10 s of the one after
+  (from each song's size and length, at least 256 KB), so two skips in a
+  row both start at once. Once a song plays, the server is also asked to
+  bring all of it into its cache (`api.cacheFile`), and how much is there
+  is polled every 1.5 s until it all is (or nothing changes for 10 polls).
+  The seek bar shows that (as a share of the file's bytes, standing in for
+  time) under what the browser itself holds; hovering says how much is
+  ready. The clock follows `seeking` as well as `seeked`, and `seek` sets
+  the time at once, so the bar doesn't jump back to where it was while the
+  browser fetches the new place.
+  Media Session gives the lock screen and media keys the song, its cover
+  and the controls. Another media element starting on the page (the
+  viewer) pauses the music. `usePlayReports` measures the time actually
+  heard (steps between time updates; seeks don't count) and reports each
+  play to the server for the history: every 30 s while playing, on pause,
+  when the song ends or changes, and by `sendBeacon` as the page closes. A
+  play starts when the song first plays, and plays under 5 s aren't sent.
+  Only the kind of source goes ("album"), not its name.
+  `useQueueSync` keeps the server's copy of the queue: `play` starts a new
+  one (sent 2 s later as `POST /queues`; the server decides whether it is
+  new or the same source again), and changes after that are sent as
+  `PATCH` once they have stopped for 2 s, only what changed. Where playback
+  is goes on pause, every 30 s while playing, and with `keepalive` as the
+  page closes. `origin` goes up whenever the queue is replaced, so a reply
+  about the one before is ignored. On load, and from the music page
+  (`syncFrom`), the server's copy replaces this browser's when its
+  `revision` is newer and nothing is playing, unless this browser has a
+  queue it never sent. `resume` loads a past queue. A queue whose songs
+  come from more than one drive stays in this browser.
+- **`HistoryViews.tsx`**: the History tab (a year's calendar shaded by
+  listens, where a day can be chosen; listens by day, newest or oldest
+  first; remove one from the history) and the Stats tab (7 days, 30 days,
+  a year, all time or chosen dates: listens, time, days with music, a bar
+  chart of time per day, or per month over long ranges, with a table
+  view, and the top songs, albums, artists and genres).
+- **`pieces.tsx`**: tiles, grids, headings, the hero at the top of an
+  album, artist, playlist or queue, a mosaic of four covers, sort and
+  paging controls the music pages share.
+- **`PlayerBar.tsx`**: the bar and the queue panel (drag to reorder, save
+  as a playlist). On narrow screens the bar shows a thin progress line,
+  and the queue panel opens with the cover, seek bar and full controls on
+  top.
+- **`marks.tsx`**: the favourite heart (`StarButton`, `useStar`: shown at
+  once, put back if the server refuses), five-star `Rating` (choosing the
+  one set clears it), and `AddToPlaylistDialog` (an existing playlist, or a
+  new one made with the songs).
+- **`CollectionViews.tsx`**: the Playlists tab (Favourites first, then
+  playlists, the one changed last first; new playlist; import an M3U, with
+  a report of entries not found), a playlist (play, edit name and
+  description, export M3U, delete; drag songs to reorder, remove from the
+  menu), Favourites (starred artists, albums and songs), the Queues tab
+  (newest first, the current one marked; star to keep, resume where it
+  was) and a queue (resume, save as playlist, delete).
+- **`SongList.tsx`**: rows of songs; choosing one plays the whole list from
+  it. `SongMenu`: play next, add to queue, add to playlist, favourite,
+  extra items a list adds (remove from playlist), go to the album or an
+  artist, show in folder, and the rating. A heart marks favourites; with
+  `onMove` rows can be dragged to a new place. Rows, the player bar, the queue and history name a song's
+  artists as the library split them (`artistNames` in `links.ts`), not the
+  tag as written, so a change to the separators shows everywhere.
+- **`LibraryDialog.tsx`**: setting the library up or changing it: folders
+  (picked by walking the drive; at the top, the whole drive), how artists and genres are split, the
+  shortest song and smallest file, what counts as a listen, and whether to read the tags of songs
+  that have none, which the server does (it costs a couple of ranged reads
+  from Telegram per song).
+- **`Cover.tsx`**: a song's thumbnail as a cover, through `thumbs.ts`.
+- **`pages/MusicPage.tsx`**: `/d/:drive/music` with tabs for albums,
+  artists, songs, genres, playlists, queues, history and stats (songs also
+  sort by most played, last played and first played); `/albums/:id`,
+  `/artists/:id`, `/genres/:name`, `/playlists/:id`, `/queues/:id`,
+  `/favourites`; `?q=` searches. Albums and artists have a heart, albums a
+  rating. Long lists page in 300 at a time as they
+  scroll. Without a library it offers to set one up; a locked drive asks to
+  be unlocked. A banner shows songs still without tags, or the reading in
+  progress, with pause and resume.
+
 ## components/Sidebar.tsx
 
 On every page, as part of `Shell`: every drive, with the folder tree of
@@ -445,6 +551,7 @@ lazily (`["nodes", drive, id]`, only when expanded), sharing the cache with
 the main listing. Nothing opens on its own: only the arrows expand folders,
 and the locate button beside "Drives" (shown inside a folder) opens the tree down
 to the folder being viewed and scrolls it into view.
+An open drive's first row is **Music**, its music library.
 Clicking a locked drive goes to the drives page to unlock it. An unlocked
 drive with its own password has a lock button on its row (on hover with a
 mouse), which leaves the drive first if it is being viewed.
@@ -463,7 +570,19 @@ mouse), which leaves the drive first if it is being viewed.
 | `DeleteDriveDialog` | Type the drive's password (or the master password) to delete it |
 | `WebDavDialog` | WebDAV on or off for a drive. Turning it on (or making a new password) asks for the drive's password, or the master password, and a read-only choice, then shows the address, user name and generated password once. Warns when the page is on plain HTTP away from localhost. Reads `["webdav", drive]` |
 | `ReformatDialog` | **Storage format** in the drive's menu: how many chunks are still in the old format, and rewriting them all, with progress, pause, resume and stop. The work runs on the server, so the dialog can be closed. Polls `["reformat", drive]` every second while it runs |
-| `CopyButton` | Copies text and says "Copied" for two seconds; used by the recovery key and WebDAV dialogs |
+| `CopyButton`, `CopyRow` | Copies text and says "Copied" for two seconds; `CopyRow` is a label, the value and its button. Used by the recovery key, WebDAV and music apps dialogs |
+
+## components/MusicAppsDialog.tsx
+
+`MusicAppsDialog`, **Music apps** in a drive's menu: the sign-ins of music
+apps that use the drive through the Subsonic API. It shows the server's
+address, the API keys (each with when it was made and last used, by which
+app and from where, and first used), and the optional password for apps.
+Making a key and showing one again ask for the drive's password (or the
+master password); the key is then shown with the address and how to sign
+in (as `apiKey`, or the drive's name and the key as the password, with
+Namida's legacy sign-in). Revoking asks for a second click. Warns when the
+page is on plain HTTP away from localhost. Reads `["music-access", drive]`.
 
 ## components/fileDialogs.tsx
 
