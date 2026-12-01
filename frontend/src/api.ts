@@ -101,6 +101,9 @@ export type MusicSettings = {
   /** A play counts as a listen after this many seconds, or this percent of the song, whichever is less. */
   listen_seconds: number;
   listen_percent: number;
+  /** Mixes: the days Top Recents looks back over, and how many songs Supremacy holds. */
+  top_recents_days: number;
+  mix_length: number;
 };
 /** Reading songs' tags on the server, in the background. Same shape as ReformatJob. */
 export type ScanJob = ReformatJob;
@@ -193,7 +196,8 @@ export type Play = {
   counted: boolean;
   source: string | null;
   client: string | null;
-  song: Song | { id: string; name: string; title: string; missing: true } | null;
+  /** `id` is null, with `path`, for a play imported from Namida that matched no song. */
+  song: Song | { id: string | null; name: string; title: string; artist?: string | null; path?: string; missing: true } | null;
 };
 export type ListenDay = { day: string; plays: number; seconds: number };
 export type MusicStats = {
@@ -250,6 +254,36 @@ export type QueueSummary = {
 export type QueueDetail = QueueSummary & { songs: Song[]; original: string[] | null };
 export type QueueStart = { songs: string[]; original: string[] | null; index: number; position: number; source: string | null; label: string | null };
 export type QueueEdit = { songs?: string[]; original?: string[] | null; index?: number; position?: number; starred?: boolean };
+/** A mix made from the history (see backend/app/music/mixes.py). `built_at`: when it was made (unix seconds). */
+export type Mix = { id: string; name: string; description: string; songs: number; duration: number; covers: string[]; built_at: number };
+export type MixDetail = Mix & { tracks: Song[] };
+/** The Home page. `listened`: there is any history; `unmatched`: imported plays that matched no song yet. */
+export type MusicHome = {
+  mixes: Mix[];
+  recent: Song[];
+  queues: QueueSummary[];
+  top_albums: { album: Album; plays: number }[];
+  top_artists: { artist: Artist; plays: number }[];
+  new_albums: Album[];
+  listened: boolean;
+  unmatched: number;
+};
+/** What importing a Namida backup would do, or did (`imported`). See backend/app/music/namida.py. */
+export type NamidaReport = {
+  plays: { total: number; matched: number; missing: number; ambiguous: number; new: number; first: number | null; last: number | null };
+  songs: { total: number; matched: number; missing: number; ambiguous: number; by: { path: number; name: number; details: number } };
+  /** Paths that matched no song, or several equally well, most played first. */
+  missing: { path: string; plays: number }[];
+  ambiguous: { path: string; plays: number }[];
+  queues: { total: number; kept: number; new: number; latest: boolean };
+  favourites: { total: number; matched: number; new: number };
+  playlists: { name: string; songs: number; matched: number; exists: boolean }[];
+  /** Namida's daily listening time: days, their seconds, and its lifetime total (which may cover more days). */
+  listen_time: { days: number; seconds: number; total: number | null };
+  settings: Partial<MusicSettings>;
+  settings_changes: Partial<MusicSettings>;
+  imported?: { plays: number; queues: number; favourites: number; playlists: number; days: number };
+};
 export type AlbumSort = "name" | "artist" | "year" | "added";
 export type ArtistSort = "name" | "songs" | "albums";
 export type MusicSearch = {
@@ -357,8 +391,8 @@ async function request<T>(method: string, path: string, body?: unknown, keepaliv
   try {
     res = await fetch(`/api${path}`, {
       method,
-      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: body === undefined ? undefined : { "Content-Type": body instanceof Blob ? "application/octet-stream" : "application/json" },
+      body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
       keepalive,
     });
   } catch {
@@ -606,6 +640,17 @@ export const api = {
   resumeQueue: (drive: string, id: string) =>
     request<QueueDetail>("POST", `${drivePath(drive)}/music/queues/${id}/resume`),
   deleteQueue: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/music/queues/${id}`),
+
+  /** `playing`: the song this player plays, for Supremacy. `refresh` makes the mixes again. */
+  musicHome: (drive: string, params: { tz: number; playing?: string | null; refresh?: boolean }) =>
+    request<MusicHome>("GET", `${drivePath(drive)}/music/home${query(params)}`),
+  mix: (drive: string, id: string, params: { tz: number; playing?: string | null }) =>
+    request<MixDetail>("GET", `${drivePath(drive)}/music/mixes/${encodeURIComponent(id)}${query(params)}`),
+  similar: (drive: string, id: string, count = 50) =>
+    request<{ song: Song; songs: Song[] }>("GET", `${drivePath(drive)}/music/similar/${encodeURIComponent(id)}${query({ count })}`),
+  /** Without `commit`, only reports what importing would do. `prefix`: folders the drive has above Namida's paths. */
+  importNamida: (drive: string, backup: File, params: { commit: boolean; prefix: string; settings: boolean }) =>
+    request<NamidaReport>("POST", `${drivePath(drive)}/music/import/namida${query(params)}`, backup),
 };
 
 /** Sends `body`, the file from `offset` on, to an upload made with api.startUpload.

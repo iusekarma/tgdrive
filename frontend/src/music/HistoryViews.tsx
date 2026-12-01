@@ -238,7 +238,11 @@ export function HistoryView({ drive }: { drive: string }) {
                   <span className="min-w-0 flex-1">
                     <span className={`block truncate text-sm ${song ? "" : "italic text-muted"}`}>{song ? song.title : "A deleted song"}</span>
                     <span className="block truncate text-xs text-muted">
-                      {playable ? [artistNames(song) ?? "Unknown artist", song.album].join(" · ") : song ? "No longer in the library" : " "}
+                      {playable
+                        ? [artistNames(song) ?? "Unknown artist", song.album].join(" · ")
+                        : song?.path
+                          ? `From Namida, not matched to a song here${song.artist ? ` · ${song.artist}` : ""}`
+                          : song ? "No longer in the library" :" "}
                     </span>
                   </span>
                 </>

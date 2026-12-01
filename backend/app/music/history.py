@@ -27,7 +27,7 @@ from ..storage import Conflict, NotFound, StorageError
 #: Kinds of thing playback can start from. Only the kind is kept: a search's
 #: words or an album's name would give away what was played.
 SOURCES = {"album", "artist", "genre", "songs", "search", "folder", "queue", "history", "stats",
-           "playlist", "favourites", "file", "app", "other"}
+           "playlist", "favourites", "mix", "file", "app", "import", "other"}
 
 #: How far a report's times may be from the server's clock.
 CLOCK_SLACK = 120
@@ -60,6 +60,7 @@ class History:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
         self._stats: dict[str, tuple[int, dict[str, Played]]] = {}   # drive id -> (version, stats)
+        self._listens: dict[str, tuple[int, list[tuple[int, str]]]] = {}
         self.version = 0
 
     # --- recording ---------------------------------------------------------------
@@ -196,6 +197,20 @@ class History:
         self._stats[drive_id] = (version, stats)
         return stats
 
+    def listens(self, drive_id: str) -> list[tuple[int, str]]:
+        """Every listen of a file still in the drive, as (started_at, node
+        id), oldest first: what the mixes are made from. Kept until the
+        history changes."""
+        cached = self._listens.get(drive_id)
+        if cached and cached[0] == self.version:
+            return cached[1]
+        version = self.version
+        listens = [(r[0], r[1]) for r in self.conn.execute(
+            "SELECT started_at, node_id FROM plays WHERE drive_id = ? AND counted = 1 AND node_id IS NOT NULL "
+            "ORDER BY started_at, id", (drive_id,))]
+        self._listens[drive_id] = (version, listens)
+        return listens
+
     def totals(self, drive_id: str, since: int | None, until: int | None) -> dict[str | None, tuple[int, int]]:
         """Listens and milliseconds heard per song in the range. Deleted
         files are under None."""
@@ -215,7 +230,8 @@ class History:
 
     def days(self, drive_id: str, tz_minutes: int, since: int | None, until: int | None) -> list[dict]:
         """Per calendar day: listens, and seconds heard (all plays, counted or
-        not), oldest first. Days with neither are left out."""
+        not, plus a Namida backup's total for the day), oldest first. Days
+        with neither are left out."""
         where, args = ["drive_id = ?", "counted = 1"], [drive_id]
         if since is not None:
             where.append("started_at >= ?")
@@ -239,7 +255,7 @@ class History:
         seconds = {
             r["day"]: r["seconds"]
             for r in self.conn.execute(
-                f"SELECT day, seconds FROM listen_days WHERE {' AND '.join(day_where)}", day_args)
+                f"SELECT day, seconds + imported AS seconds FROM listen_days WHERE {' AND '.join(day_where)}", day_args)
         }
         return [
             {"day": day, "plays": plays.get(day, 0), "seconds": round(seconds.get(day, 0))}

@@ -11,7 +11,8 @@ have a password of its own.
 
 - End-to-end encrypted: Telegram only ever sees encrypted chunks
 - Web UI with folders (upload whole folders), uploads that resume after a dropped connection, search, thumbnails for images, videos, comics, PDFs and audio (cover art), a full-window viewer (images, video including MPEG-TS, with a choice of audio and subtitle tracks, audio, PDF, text, zip contents, CBZ comics read a page at a time), range downloads (video seeking), and folders or several files downloaded as one zip
-- A music library per drive: songs from the folders you choose, sorted into albums, artists and genres from their own tags (read on the server, covers included), with a player that keeps playing while you browse, a queue that carries on across devices, shuffle and repeat, favourites, ratings, playlists (with M3U import and export), past queues, and a listening history with a year's calendar and stats (most played songs, albums, artists and genres, time listened per day)
+- A music library per drive: songs from the folders you choose, sorted into albums, artists and genres from their own tags (read on the server, covers included), with a player that keeps playing while you browse, a queue that carries on across devices, shuffle and repeat, favourites, ratings, playlists (with M3U import and export), past queues, a listening history with a year's calendar and stats (most played songs, albums, artists and genres, time listened per day), and mixes made from what you listen to (Recommended, Top Recents, Lost Partners, Discover and more, in the style of Namida)
+- Bring your listening history, queues, favourites and playlists over from a Namida backup
 - Several drives, each optionally protected by its own password
 - Mount any drive as a network drive over WebDAV (Windows, macOS, Linux, rclone)
 - Play a drive's music in phone and desktop music apps (Namida, Symfonium, Feishin…) through a Subsonic-compatible API, with one listening history, one set of favourites and the same playlists everywhere
@@ -279,6 +280,21 @@ Things to know:
   master or drive password.
 - **Use HTTPS.** Apps send the key with every request.
 - Files are sent as they are, never transcoded.
+- Mixes from the web UI's Home page show up as read-only playlists ("Mix ·
+  Recommended" and so on).
+
+### Coming from Namida
+
+A Namida backup brings its listening history, queues, favourites,
+playlists, daily listening time and, if you like, its settings into a
+drive's music library. Make a backup in Namida, then on the **Music** page
+choose **Import a Namida backup** (on Home, or in the library settings).
+Namida knows songs by where they were on the phone, so each is matched to
+a song in the drive by its path, else its file name, else its size and
+length; you see how many matched, and which didn't, before anything is
+imported. Listens of songs not found are kept, and join their songs once
+those are in the library. Importing the same backup again adds nothing
+twice.
 
 ## Starting and stopping
 
@@ -529,6 +545,9 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · POST · DELETE | `/api/drives/{name}/reformat` | Old-format chunks left and the rewrite in progress / rewrite those of `ids` (files and folders) or the whole drive, saying how many it `added` / stop |
 | POST | `/api/drives/{name}/reformat/pause` · `/resume` | Pause or resume the rewrite |
 | GET · PUT · DELETE | `/api/drives/{name}/music` | The music library's settings, counts and tag reading / create it or change its settings (`{"folders", ...}`) / turn it off |
+| GET | `/api/drives/{name}/music/home` | The Home page: the mixes (`refresh` to make them again; `playing`, the song playing, for Supremacy; `tz`), recent listens and queues, top albums and artists of the last 30 days, albums added last |
+| GET | `/api/drives/{name}/music/mixes/{id}` · `/similar/{id}` | A mix with its songs / songs like a song (`count`) |
+| POST | `/api/drives/{name}/music/import/namida` | Import a Namida backup (the zip as the body): without `commit=true`, only a report of what would come in; `prefix` for folders the drive has above Namida's paths; `settings=false` to keep the library's settings |
 | GET | `/api/drives/{name}/music/songs` · `/albums` · `/artists` | Songs, albums or artists, filtered (`q`, `artist`, `album`, `genre`), sorted (`sort`, `desc`) and paged (`offset`, `limit`) |
 | GET | `/api/drives/{name}/music/albums/{id}` · `/artists/{id}` | An album with its tracks / an artist with their albums and songs |
 | GET | `/api/drives/{name}/music/genres` · `/search?q=X` | Every genre / songs, albums and artists matching every word |

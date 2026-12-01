@@ -22,6 +22,7 @@ import { driveUrl, formatDuration } from "../format";
 import { Cover } from "../music/Cover";
 import { FavouritesView, PlaylistsView, PlaylistView, QueuesView, QueueView } from "../music/CollectionViews";
 import { HistoryView, StatsView } from "../music/HistoryViews";
+import { HomeView, MixView } from "../music/HomeViews";
 import { LibraryDialog } from "../music/LibraryDialog";
 import { artistUrl, genreUrl, musicUrl } from "../music/links";
 import { AlbumTile, ArtistTile, Back, Empty, Grid, Heading, Hero, HERO_ART, More, PlayButtons, plural, Sort } from "../music/pieces";
@@ -31,6 +32,7 @@ import { SongList } from "../music/SongList";
 
 const PAGE = 300;
 const VIEWS = [
+  { view: "home", label: "Home" },
   { view: "albums", label: "Albums" },
   { view: "artists", label: "Artists" },
   { view: "songs", label: "Songs" },
@@ -382,7 +384,7 @@ function Locked({ drive }: { drive: string }) {
   );
 }
 
-/** /d/:drive/music[/albums|artists|songs|genres|playlists|queues[/:id]|favourites|history|stats] */
+/** /d/:drive/music[/home|albums|artists|songs|genres|playlists|queues[/:id]|mixes/:id|favourites|history|stats] */
 export default function MusicPage() {
   const { drive = "", "*": rest = "" } = useParams();
   const [params, setParams] = useSearchParams();
@@ -424,7 +426,7 @@ export default function MusicPage() {
   const locked = overview.error instanceof ApiError && overview.error.locked === "drive";
   const data = overview.data;
   const counts = data?.counts;
-  const tab: View = view === "favourites" ? "playlists" : ((VIEWS.find((v) => v.view === view)?.view ?? "albums") as View);
+  const tab: View = view === "favourites" ? "playlists" : ((VIEWS.find((v) => v.view === view)?.view ?? "home") as View);
   const detail = id !== undefined;
 
   let body: ReactNode;
@@ -438,6 +440,7 @@ export default function MusicPage() {
   else if (detail && view === "genres") body = <GenreView drive={drive} name={id} />;
   else if (detail && view === "playlists") body = <PlaylistView drive={drive} id={id} />;
   else if (detail && view === "queues") body = <QueueView drive={drive} id={id} />;
+  else if (detail && view === "mixes") body = <MixView drive={drive} id={id} />;
   else if (view === "favourites") body = <FavouritesView drive={drive} />;
   else {
     body = (
@@ -462,7 +465,8 @@ export default function MusicPage() {
               {VIEWS.map((v) => (
                 <NavLink
                   key={v.view}
-                  to={musicUrl(drive, v.view)}
+                  to={musicUrl(drive, v.view === "home" ? undefined : v.view)}
+                  end
                   className={() =>
                     `-mb-px shrink-0 border-b-2 px-3 pb-2.5 pt-1 text-sm transition-colors ${tab === v.view ? "border-ink font-medium text-ink" : "border-transparent text-muted hover:text-ink"}`
                   }
@@ -471,6 +475,7 @@ export default function MusicPage() {
                 </NavLink>
               ))}
             </nav>
+            {tab === "home" && <HomeView drive={drive} />}
             {tab === "albums" && <AlbumsView drive={drive} />}
             {tab === "artists" && <ArtistsView drive={drive} />}
             {tab === "songs" && <Songs drive={drive} filter={{}} source="all songs" />}

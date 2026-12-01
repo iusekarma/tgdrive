@@ -1,9 +1,10 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRight, Folder, FolderPlus, Plus, X } from "lucide-react";
+import { ChevronRight, Folder, FolderPlus, Plus, Upload, X } from "lucide-react";
 import { useState, type KeyboardEvent } from "react";
 
 import { api, type MusicSettings } from "../api";
 import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, useSubmit } from "../components/ui";
+import { NamidaImportDialog } from "./NamidaImport";
 
 const DEFAULTS: MusicSettings = {
   folders: [],
@@ -14,6 +15,8 @@ const DEFAULTS: MusicSettings = {
   min_size: 100 * 1024,
   listen_seconds: 40,
   listen_percent: 40,
+  top_recents_days: 3,
+  mix_length: 50,
 };
 
 /** How the library's folders name the top of the drive, which has no id. */
@@ -140,6 +143,7 @@ export function LibraryDialog({ drive, settings, onClose }: { drive: string; set
   const [picking, setPicking] = useState(creating);
   const [read, setRead] = useState(true);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [importing, setImporting] = useState(false);
   const { busy, error, run } = useSubmit();
   const set = (patch: Partial<MusicSettings>) => setForm((f) => ({ ...f, ...patch }));
 
@@ -285,6 +289,50 @@ export function LibraryDialog({ drive, settings, onClose }: { drive: string; set
           </div>
         </details>
 
+        <details className="group rounded-xl border border-line px-3 py-2">
+          <summary className="text-sm font-medium">Mixes</summary>
+          <div className="grid grid-cols-2 gap-3 pb-2 pt-3">
+            <label className="space-y-1.5 text-sm">
+              <span className="block font-medium">Top Recents covers</span>
+              <span className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={form.top_recents_days}
+                  onChange={(e) => set({ top_recents_days: Math.min(60, Math.max(1, Number(e.target.value) || 1)) })}
+                  className="h-9 w-20 rounded-lg border border-line bg-paper px-2 focus:border-accent"
+                />
+                <span className="text-muted">days</span>
+              </span>
+            </label>
+            <label className="space-y-1.5 text-sm">
+              <span className="block font-medium">Supremacy holds</span>
+              <span className="flex items-center gap-2">
+                <input
+                  type="number"
+                  min={10}
+                  max={500}
+                  value={form.mix_length}
+                  onChange={(e) => set({ mix_length: Math.min(500, Math.max(10, Number(e.target.value) || 10)) })}
+                  className="h-9 w-20 rounded-lg border border-line bg-paper px-2 focus:border-accent"
+                />
+                <span className="text-muted">songs</span>
+              </span>
+            </label>
+          </div>
+        </details>
+
+        {!creating && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span className="text-muted">Coming from Namida? Bring its history, queues and playlists.</span>
+            <Button size="sm" onClick={() => setImporting(true)}>
+              <Upload size={14} aria-hidden="true" />
+              Import a Namida backup
+            </Button>
+          </div>
+        )}
+
         <label className="flex items-start gap-2.5 text-sm">
           <input type="checkbox" checked={read} onChange={(e) => setRead(e.target.checked)} className="mt-0.5" />
           <span>
@@ -320,6 +368,7 @@ export function LibraryDialog({ drive, settings, onClose }: { drive: string; set
           </Button>
         </DialogActions>
       </form>
+      {importing && <NamidaImportDialog drive={drive} onClose={() => setImporting(false)} />}
     </Dialog>
   );
 }

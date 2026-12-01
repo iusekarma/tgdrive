@@ -11,6 +11,7 @@ import math
 import mimetypes
 import os
 from contextlib import asynccontextmanager
+from collections import Counter
 from dataclasses import asdict
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
@@ -26,7 +27,7 @@ from .backup import BackupScheduler
 from .chunkcache import DiskCache
 from .config import Config
 from .music import library as music
-from .music import playlists, queues
+from .music import mixes, namida, playlists, queues
 from .music.access import MusicAccess
 from .music.history import SOURCES, History
 from .music.library import Library
@@ -241,7 +242,8 @@ class MusicSettings(BaseModel):
     ("AC/DC"). Files shorter than `min_duration` seconds (when known) or
     smaller than `min_size` bytes aren't songs. A play counts as a listen
     after `listen_seconds`, or `listen_percent` of the song, whichever is
-    less."""
+    less. Top Recents looks back `top_recents_days`; Supremacy holds
+    `mix_length` songs."""
     model_config = {"extra": "forbid"}
     folders: list[str] = Field(max_length=200)
     artist_separators: list[Separator] = Field(default=music.DEFAULTS["artist_separators"], max_length=30)
@@ -251,6 +253,8 @@ class MusicSettings(BaseModel):
     min_size: int = Field(default=music.DEFAULTS["min_size"], ge=0, le=100 * 1024 * 1024)
     listen_seconds: int = Field(default=music.DEFAULTS["listen_seconds"], ge=1, le=3600)
     listen_percent: int = Field(default=music.DEFAULTS["listen_percent"], ge=1, le=100)
+    top_recents_days: int = Field(default=music.DEFAULTS["top_recents_days"], ge=1, le=60)
+    mix_length: int = Field(default=music.DEFAULTS["mix_length"], ge=10, le=500)
 
 
 class ScanStart(BaseModel):
@@ -1336,6 +1340,14 @@ def _played_song(request: Request, drive: Drive, index: music.Index, node_id: st
     return name and {"id": node_id, "name": name, "title": os.path.splitext(name)[0], "missing": True}
 
 
+def _orphan_song(drive: Drive, row) -> dict:
+    """A play imported from Namida that matched no song: what Namida knew of it."""
+    o = namida.open_orphan(drive, row["id"], row["orphan_enc"])
+    name = os.path.basename(o.get("path") or "") or "?"
+    return {"id": None, "name": name, "title": o.get("title") or os.path.splitext(name)[0],
+            "artist": o.get("artist"), "missing": True, "path": o.get("path")}
+
+
 @router.post("/drives/{name}/music/plays")
 async def report_play(body: PlayReport, request: Request, drive: Drive = Depends(unlocked_drive)):
     """Records a play, or updates it with a later report: the player sends
@@ -1389,7 +1401,8 @@ async def music_history(request: Request, since: Since = None, until: Since = No
         "id": r["id"], "started_at": r["started_at"], "listened": r["listened_ms"] and r["listened_ms"] / 1000,
         "duration": r["duration_ms"] and r["duration_ms"] / 1000, "counted": bool(r["counted"]),
         "source": r["source"], "client": r["client"],
-        "song": _played_song(request, drive, index, r["node_id"], stats, names),
+        "song": (_orphan_song(drive, r) if r["node_id"] is None and r["orphan_enc"]
+                 else _played_song(request, drive, index, r["node_id"], stats, names)),
     } for r in rows]
     last = rows[-1] if len(rows) == limit else None
     return {"plays": plays, "next": last and f"{last['started_at']}:{last['id']}"}
@@ -1778,6 +1791,172 @@ async def delete_queue(queue_id: str, request: Request, drive: Drive = Depends(u
     return Response(status_code=204)
 
 
+# --- home, mixes, similar songs ----------------------------------------------------------
+
+def _mix_facts(request: Request, drive: Drive, index: music.Index, tz: int) -> mixes.Facts:
+    state = request.app.state
+    _rematch(request, drive, index)
+    return mixes.facts(index, state.history.song_stats(drive.id), state.history.listens(drive.id),
+                       state.favourites.marks(drive.id), _music_settings(request, drive), tz)
+
+
+def _seed(request: Request, drive: Drive, index: music.Index, playing: str | None) -> str | None:
+    """The song Supremacy starts from: the one the asking player plays, else
+    the one any player of the drive played last."""
+    if playing in index.songs:
+        return playing
+    for _, song_id, _ in request.app.state.now_playing.list(drive.id):
+        if song_id in index.songs:
+            return song_id
+    return None
+
+
+def _mix_json(request: Request, drive: Drive, index: music.Index, m: mixes.Mix, tracks: bool = False) -> dict:
+    out = {"id": m.id, "name": m.name, "description": m.description, "songs": len(m.songs),
+           "duration": round(sum(index.songs[s].duration or 0 for s in m.songs)),
+           "covers": _covers(index, m.songs), "built_at": int(m.built_at)}
+    if tracks:
+        out["tracks"] = _songs_json(request, drive, index, (index.songs[s] for s in m.songs))
+    return out
+
+
+Playing = Annotated[str | None, Query(max_length=64)]
+
+
+@router.get("/drives/{name}/music/home")
+async def music_home(request: Request, tz: Tz = 0, playing: Playing = None, refresh: bool = False,
+                     drive: Drive = Depends(unlocked_drive)):
+    """The Home page: the mixes (see music/mixes.py; made again with
+    `refresh`, and Supremacy from `playing`), the songs listened to last,
+    the queues used last, the albums and artists listened to most in the
+    last 30 days, and the albums added last."""
+    index = _library(request, drive)
+    state = request.app.state
+    f = _mix_facts(request, drive, index, tz)
+    made = state.mixes.all(drive.id, f, seed=_seed(request, drive, index, playing), refresh=refresh)
+    recent: list[str] = []
+    for r in state.history.plays(drive.id, limit=200):
+        if r["node_id"] in index.songs and r["node_id"] not in recent:
+            recent.append(r["node_id"])
+            if len(recent) == 12:
+                break
+    albums, artists = Counter(), Counter()
+    for node_id, (plays, _) in state.history.totals(drive.id, int(f.now) - 30 * 86400, None).items():
+        song = index.songs.get(node_id) if node_id else None
+        if song is None:
+            continue
+        albums[song.album_id] += plays
+        for artist_name in song.artists:
+            if (artist_id := index.artist_ids.get(music._norm(artist_name))):
+                artists[artist_id] += plays
+    total, page = state.queues.list(drive, 0, 6)
+    current = state.queues.current(drive)
+    newest = sorted(index.albums.values(), key=lambda a: -a.created_at)[:12]
+    return {
+        "mixes": [_mix_json(request, drive, index, m) for m in made],
+        "recent": _songs_json(request, drive, index, (index.songs[s] for s in recent)),
+        "queues": [_queue_json(request, drive, index, q, current and current.id) for q in page],
+        "top_albums": [{"album": music.album_json(index.albums[a]), "plays": n} for a, n in albums.most_common(12)],
+        "top_artists": [{"artist": music.artist_json(index, index.artists[a]), "plays": n}
+                        for a, n in artists.most_common(12)],
+        "new_albums": [music.album_json(a) for a in newest],
+        "listened": bool(f.listens),
+        "unmatched": namida.orphans(state.store.conn, drive.id),
+    }
+
+
+@router.get("/drives/{name}/music/mixes/{mix_id}")
+async def music_mix(mix_id: str, request: Request, tz: Tz = 0, playing: Playing = None,
+                    drive: Drive = Depends(unlocked_drive)):
+    """A mix and its songs."""
+    index = _library(request, drive)
+    f = _mix_facts(request, drive, index, tz)
+    mix = request.app.state.mixes.get(drive.id, mix_id, f, _seed(request, drive, index, playing))
+    if mix is None:
+        raise HTTPException(404, "no such mix" if mix_id not in {mixes.PREFIX + k for k, _, _ in mixes.KINDS}
+                            else "nothing is playing, so there is no Supremacy mix")
+    return _mix_json(request, drive, index, mix, tracks=True)
+
+
+@router.get("/drives/{name}/music/similar/{song_id}")
+async def music_similar(song_id: str, request: Request, count: Annotated[int, Query(ge=1, le=500)] = 50,
+                        drive: Drive = Depends(unlocked_drive)):
+    """Songs like this one (see mixes.similar), drawn afresh each time."""
+    index = _library(request, drive)
+    song = index.songs.get(song_id)
+    if song is None:
+        raise HTTPException(404, "no such song")
+    f = _mix_facts(request, drive, index, 0)
+    found = mixes.similar(f, [song], count)
+    return {"song": _songs_json(request, drive, index, [song])[0],
+            "songs": _songs_json(request, drive, index, (index.songs[s] for s in found))}
+
+
+# --- importing a Namida backup ---------------------------------------------------------------
+
+#: The largest Namida backup taken.
+NAMIDA_MAX = 512 * 1024 * 1024
+
+
+def _rematch(request: Request, drive: Drive, index: music.Index) -> None:
+    """Imported plays that matched no song are tried again whenever the
+    library's index is new."""
+    seen = request.app.state.rematched
+    if seen.get(drive.id) == index.built_at:
+        return
+    seen[drive.id] = index.built_at
+    conn = request.app.state.store.conn
+    if not namida.orphans(conn, drive.id):
+        return
+    if namida.rematch(conn, drive, index, _drive_paths(request, drive, list(index.songs.values()))):
+        request.app.state.history.version += 1
+        request.app.state.mixes.forget(drive.id)
+        _music_saved(request)
+
+
+@router.post("/drives/{name}/music/import/namida")
+async def import_namida(request: Request, commit: bool = False,
+                        prefix: Annotated[str, Query(max_length=1000)] = "", settings: bool = True,
+                        drive: Drive = Depends(unlocked_drive)):
+    """Imports a Namida backup (the zip, as the body): its listening history,
+    queues, favourites, playlists, daily listening time and, with
+    `settings`, its separators, listen rule and minimum song length and
+    size (see music/namida.py). Without `commit`, only says what it would
+    do: how many plays matched a song (by path, file name or details),
+    which paths matched none or several, and so on. `prefix` is folders the
+    drive has above the paths Namida knew ("Music" for /storage/X/Songs/a.mp3
+    in Music/Songs/a.mp3). Importing again adds nothing twice."""
+    lib: Library = request.app.state.library
+    current = _music_settings(request, drive)
+    data = bytearray()
+    async for piece in request.stream():
+        data += piece
+        if len(data) > NAMIDA_MAX:
+            raise HTTPException(413, "that backup is too large")
+    backup = await asyncio.to_thread(namida.read, bytes(data))
+    del data
+    store: Storage = request.app.state.store
+    merged = {**current, **backup.settings} if settings else current
+    index = lib.index(drive) if merged == current else await asyncio.to_thread(music.build, store, drive, merged)
+    matcher = namida.Matcher(index, _drive_paths(request, drive, list(index.songs.values())), prefix)
+    report = namida.plan(store.conn, drive, backup, matcher, current)
+    if not settings:
+        report["settings_changes"] = {}
+    if not commit:
+        return report
+    if merged != current:
+        lib.save(drive, merged)
+        _changed(request)
+    report["imported"] = namida.commit(store.conn, drive, backup, matcher)
+    state = request.app.state
+    state.history.version += 1
+    state.favourites.version += 1
+    state.mixes.forget(drive.id)
+    state.rematched.pop(drive.id, None)
+    _music_saved(request)
+    return report
+
+
 # --- sign-ins for music apps (the Subsonic API) -----------------------------------
 
 def _music_access(request: Request, drive: Drive) -> dict:
@@ -2009,6 +2188,8 @@ async def lifespan(app: FastAPI):
     app.state.scanner = TagScanner(store)
     app.state.music_access = MusicAccess(store, idle_seconds=cfg.session_idle)
     app.state.now_playing = NowPlaying()
+    app.state.mixes = mixes.Mixes()
+    app.state.rematched = {}   # drive id -> the index build its imported plays were last matched against
     app.state.covers = Covers(store)
     try:
         yield

@@ -356,8 +356,17 @@ class SubsonicTest(unittest.TestCase):
         made = self.ok("createPlaylist", key, name="Mine", songId=[self.s1, self.s3])["playlist"]
         self.assertEqual([e["title"] for e in made["entry"]], ["One", "Three"])
         listed = self.ok("getPlaylists", key)["playlists"]["playlist"]
-        self.assertEqual([(p["name"], p["songCount"]) for p in listed], [("Mine", 2)])
+        self.assertEqual([(p["name"], p["songCount"]) for p in listed if not p["readonly"]], [("Mine", 2)])
         changed = listed[0]["changed"]
+        # Mixes follow, as playlists apps can read but not change.
+        mixes = [p for p in listed if p["readonly"]]
+        self.assertEqual([p["name"] for p in mixes], ["Mix · Discover", "Mix · Random Picks"])
+        mix = self.ok("getPlaylist", key, id=mixes[0]["id"])["playlist"]
+        self.assertEqual({e["title"] for e in mix["entry"]}, {"One", "Two", "Three"})
+        self.assertEqual(self.error("deletePlaylist", key, id=mixes[0]["id"]), 50)
+        self.assertEqual(self.error("updatePlaylist", key, playlistId=mixes[0]["id"], name="x"), 50)
+        self.assertEqual(self.c.get("/rest/getCoverArt", params={"apiKey": key, "id": mix["coverArt"]}).status_code,
+                         200)
         self.ok("updatePlaylist", key, playlistId=made["id"], name="Ours", songIndexToRemove=0, songIdToAdd=self.s2)
         got = self.ok("getPlaylist", key, id=made["id"])["playlist"]
         self.assertEqual((got["name"], [e["title"] for e in got["entry"]]), ("Ours", ["Three", "Two"]))
@@ -395,6 +404,8 @@ class SubsonicTest(unittest.TestCase):
         similar = self.ok("getSimilarSongs2", key, id=artist, count=10)["similarSongs2"]["song"]
         self.assertEqual(len(similar), 0)   # every song of the library is by the seed artist
         similar = self.ok("getSimilarSongs", key, id=self.s1)["similarSongs"]["song"]
+        # Two shares the genre, artist, album artist and year (7.5); Three the
+        # artist, album artist and a year 4 apart (3.75): over a quarter of 7.5.
         self.assertEqual({s["title"] for s in similar}, {"Two", "Three"})
 
     def test_no_library(self):
