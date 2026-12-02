@@ -11,6 +11,10 @@ items are node ids in order; one song may be in it more than once.
 `updated_at` moves on every edit, so a Subsonic client knows to fetch it
 again (it compares `changed`).
 
+A smart playlist (`kind` "smart") has rules instead of items, sealed like
+its name; its songs are worked out from them (see smart.py), so they can't
+be added, moved or taken out one by one.
+
 M3U export writes each song's path relative to the folder all of them are
 in. Import matches each entry to a song in the library by its path, as
 much of it as matches from the file name up: a phone's absolute path
@@ -21,6 +25,7 @@ well is ambiguous and left out.
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
@@ -29,6 +34,7 @@ from dataclasses import dataclass
 from urllib.parse import unquote, urlparse
 
 from ..storage import Drive, NotFound, StorageError
+from . import smart
 
 KINDS = ("song", "album", "artist")
 
@@ -116,7 +122,12 @@ class Playlist:
     kind: str
     created_at: int
     updated_at: int
-    items: list[tuple[str, int]]   # (node id, added_at), in order
+    items: list[tuple[str, int]]   # (node id, added_at), in order; none for a smart one
+    rules: dict | None = None      # a smart playlist's rules (smart.py)
+
+    @property
+    def smart(self) -> bool:
+        return self.kind == "smart"
 
 
 def _check_name(name: str) -> str:
@@ -146,9 +157,11 @@ class Playlists:
         return row
 
     def _playlist(self, drive: Drive, row: sqlite3.Row, items: list[tuple[str, int]]) -> Playlist:
+        rules = self._open(drive, "rules", row["id"], row["rules_enc"])
         return Playlist(row["id"], self._open(drive, "name", row["id"], row["name_enc"]),
                         self._open(drive, "comment", row["id"], row["comment_enc"]),
-                        row["kind"], row["created_at"], row["updated_at"], items)
+                        row["kind"], row["created_at"], row["updated_at"], items,
+                        json.loads(rules) if rules else None)
 
     def all(self, drive: Drive) -> list[Playlist]:
         """Every playlist of the drive, newest edit first."""
@@ -168,19 +181,27 @@ class Playlists:
             "SELECT node_id, added_at FROM playlist_items WHERE playlist_id = ? ORDER BY position", (playlist_id,))]
         return self._playlist(drive, row, items)
 
+    def _seal_rules(self, drive: Drive, playlist_id: str, rules: dict) -> bytes:
+        return self._seal(drive, "rules", playlist_id, json.dumps(smart.check(rules), separators=(",", ":")))
+
     def create(self, drive: Drive, name: str, comment: str | None = None, songs: list[str] = (),
-               now: int | None = None) -> Playlist:
+               now: int | None = None, rules: dict | None = None) -> Playlist:
+        """A playlist of these songs, or, given `rules`, a smart one."""
         now = int(time.time()) if now is None else now
         name = _check_name(name)
         if len(songs) > MAX_ITEMS:
             raise StorageError(f"a playlist holds at most {MAX_ITEMS} songs")
+        if rules is not None and songs:
+            raise StorageError("a smart playlist's songs come from its rules")
         playlist_id = uuid.uuid4().hex
         with self.conn:
             self.conn.execute(
-                "INSERT INTO playlists (id, drive_id, kind, name_enc, comment_enc, created_at, updated_at) "
-                "VALUES (?, ?, 'manual', ?, ?, ?, ?)",
-                (playlist_id, drive.id, self._seal(drive, "name", playlist_id, name),
-                 self._seal(drive, "comment", playlist_id, comment or None), now, now))
+                "INSERT INTO playlists (id, drive_id, kind, name_enc, comment_enc, rules_enc, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (playlist_id, drive.id, "manual" if rules is None else "smart",
+                 self._seal(drive, "name", playlist_id, name),
+                 self._seal(drive, "comment", playlist_id, comment or None),
+                 None if rules is None else self._seal_rules(drive, playlist_id, rules), now, now))
             self._write_items(playlist_id, [(s, now) for s in songs])
         return self.get(drive, playlist_id)
 
@@ -195,10 +216,15 @@ class Playlists:
         self.conn.execute("UPDATE playlists SET updated_at = MAX(?, updated_at + 1) WHERE id = ?", (now, playlist_id))
 
     def update(self, drive: Drive, playlist_id: str, *, name: str | None = None, comment: str | None = None,
-               clear_comment: bool = False, now: int | None = None) -> Playlist:
-        self._row(drive, playlist_id)
+               clear_comment: bool = False, rules: dict | None = None, now: int | None = None) -> Playlist:
+        row = self._row(drive, playlist_id)
         now = int(time.time()) if now is None else now
+        if rules is not None and row["kind"] != "smart":
+            raise StorageError("only a smart playlist has rules")
         with self.conn:
+            if rules is not None:
+                self.conn.execute("UPDATE playlists SET rules_enc = ? WHERE id = ?",
+                                  (self._seal_rules(drive, playlist_id, rules), playlist_id))
             if name is not None:
                 self.conn.execute("UPDATE playlists SET name_enc = ? WHERE id = ?",
                                   (self._seal(drive, "name", playlist_id, _check_name(name)), playlist_id))
@@ -211,7 +237,7 @@ class Playlists:
     def set_songs(self, drive: Drive, playlist_id: str, songs: list[str], now: int | None = None) -> Playlist:
         """Replaces the songs, in this order: for moving and removing. A song
         kept keeps when it was added (the first time, for its first place)."""
-        playlist = self.get(drive, playlist_id)
+        playlist = self._manual(drive, playlist_id)
         if len(songs) > MAX_ITEMS:
             raise StorageError(f"a playlist holds at most {MAX_ITEMS} songs")
         now = int(time.time()) if now is None else now
@@ -230,7 +256,7 @@ class Playlists:
     def add(self, drive: Drive, playlist_id: str, songs: list[str], position: int | None = None,
             now: int | None = None) -> Playlist:
         """Adds the songs at `position` (the end when None)."""
-        playlist = self.get(drive, playlist_id)
+        playlist = self._manual(drive, playlist_id)
         if len(playlist.items) + len(songs) > MAX_ITEMS:
             raise StorageError(f"a playlist holds at most {MAX_ITEMS} songs")
         now = int(time.time()) if now is None else now
@@ -240,6 +266,12 @@ class Playlists:
             self._write_items(playlist_id, items)
             self._touch(playlist_id, now)
         return self.get(drive, playlist_id)
+
+    def _manual(self, drive: Drive, playlist_id: str) -> Playlist:
+        playlist = self.get(drive, playlist_id)
+        if playlist.smart:
+            raise StorageError("a smart playlist's songs come from its rules: change its rules instead")
+        return playlist
 
     def delete(self, drive: Drive, playlist_id: str) -> None:
         self._row(drive, playlist_id)

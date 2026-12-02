@@ -653,6 +653,58 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   );
 }
 
+// The OS's media notification (MPRIS on Linux, the lock screen) is drawn
+// outside the page, and it can't always read this tab's blob: URLs: when it
+// can't, it keeps the last artwork it had. A data: URL travels with the
+// metadata itself.
+
+/** A thumbnail's object URL as a data: URL, kept per object URL. */
+const artworks = new Map<string, Promise<MediaImage>>();
+function artworkFrom(objectUrl: string): Promise<MediaImage> {
+  let job = artworks.get(objectUrl);
+  if (!job) {
+    job = fetch(objectUrl)
+      .then((res) => res.blob())
+      .then((blob) => new Promise<MediaImage>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve({ src: String(reader.result), sizes: "320x320", type: blob.type || "image/webp" });
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      }));
+    job.catch(() => artworks.delete(objectUrl));
+    artworks.set(objectUrl, job);
+    // Thumbnails are a few dozen KB each; a long session needn't keep them all.
+    if (artworks.size > 50) artworks.delete(artworks.keys().next().value as string);
+  }
+  return job;
+}
+
+let placeholder: MediaImage | null | undefined;
+/** For a song without a cover: a note on a plain square, drawn once. */
+function placeholderArtwork(): MediaImage | null {
+  if (placeholder !== undefined) return placeholder;
+  placeholder = null;
+  try {
+    const size = 256;
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.fillStyle = "#2b2a28";
+      ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = "#e8e4dc";
+      ctx.font = `${Math.round(size * 0.5)}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("♪", size / 2, size / 2 + size * 0.03);
+      placeholder = { src: canvas.toDataURL("image/png"), sizes: `${size}x${size}`, type: "image/png" };
+    }
+  } catch {
+    /* no canvas: no artwork */
+  }
+  return placeholder;
+}
+
 /** The lock screen, the notification shade and the keyboard's media keys. */
 function useMediaSession(player: Player, clock: ClockStore, audio: { current: HTMLAudioElement | null }) {
   const { current } = player;
@@ -668,14 +720,17 @@ function useMediaSession(player: Player, clock: ClockStore, audio: { current: HT
     }
     const { song, drive } = current;
     const fields = { title: song.title, artist: artistNames(song) ?? "", album: song.album };
-    session.metadata = new MediaMetadata(fields);
+    // Always with artwork: metadata without any leaves the OS showing the
+    // last picture it had, which may be another tab's video.
+    const placeholder = placeholderArtwork();
+    session.metadata = new MediaMetadata({ ...fields, artwork: placeholder ? [placeholder] : [] });
     let live = true;
     if (song.thumb) {
-      void loadThumbnail(drive, song.id).then((url) => {
-        if (live && url) {
-          session.metadata = new MediaMetadata({ ...fields, artwork: [{ src: url, sizes: "320x320", type: "image/webp" }] });
-        }
-      });
+      void loadThumbnail(drive, song.id)
+        .then((url) => (url ? artworkFrom(url) : null))
+        .then((art) => {
+          if (live && art) session.metadata = new MediaMetadata({ ...fields, artwork: [art] });
+        }, () => undefined);
     }
     return () => {
       live = false;

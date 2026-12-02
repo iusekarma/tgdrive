@@ -14,4 +14,5 @@ export const artistUrl = (drive: string, id: string) => `${driveUrl(drive)}/musi
 export const genreUrl = (drive: string, name: string) => `${driveUrl(drive)}/music/genres/${encodeURIComponent(name)}`;
 export const playlistUrl = (drive: string, id: string) => `${driveUrl(drive)}/music/playlists/${encodeURIComponent(id)}`;
 export const queueUrl = (drive: string, id: string) => `${driveUrl(drive)}/music/queues/${encodeURIComponent(id)}`;
+export const yearUrl = (drive: string, year: number) => `${driveUrl(drive)}/music/year/${year}`;
 export const mixUrl = (drive: string, id: string) => `${driveUrl(drive)}/music/mixes/${encodeURIComponent(id)}`;

@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Heart, ListPlus, Plus, Star } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { api, type StarTargets } from "../api";
 import { Button, Dialog, DialogActions, ErrorNote, Field, ICON_BUTTON, useSubmit } from "../components/ui";
@@ -20,15 +20,47 @@ export function useRefreshMarks(drive: string) {
   return () => void queryClient.invalidateQueries({ queryKey: ["music", drive], predicate: (q) => q.queryKey[2] !== "overview" });
 }
 
+// Stars changed in this tab, by drive, kind and id. Songs in the queue are
+// copies taken when they were queued, so without this the player bar, the
+// queue and a song list would each show their own idea of a favourite.
+const changedStars = new Map<string, boolean>();
+const starListeners = new Set<() => void>();
+const starKey = (drive: string, { kind, id }: Target) => `${drive}\n${kind}\n${id}`;
+
+function setChangedStar(k: string, on: boolean) {
+  changedStars.set(k, on);
+  for (const l of starListeners) l();
+}
+
+/** Whether it's a favourite: `starred` as the server last said, unless changed in this tab since. */
+export function useStarred(drive: string, target: Target, starred: boolean): boolean {
+  const k = starKey(drive, target);
+  const changed = useSyncExternalStore(
+    (l) => {
+      starListeners.add(l);
+      return () => starListeners.delete(l);
+    },
+    () => changedStars.get(k),
+  );
+  return changed ?? starred;
+}
+
+/** A small filled heart beside a favourite song; nothing otherwise. */
+export function FavouriteMark({ drive, id, starred }: { drive: string; id: string; starred: boolean }) {
+  return useStarred(drive, { kind: "song", id }, starred) ? (
+    <Heart size={13} className="shrink-0 fill-current text-accent" aria-label="Favourite" />
+  ) : null;
+}
+
 /** Stars or unstars at once, and puts it right if the server says no. */
 export function useStar(drive: string, target: Target, starred: boolean) {
-  const [on, setOn] = useState(starred);
-  useEffect(() => setOn(starred), [starred]);
+  const k = starKey(drive, target);
+  const on = useStarred(drive, target, starred);
   const refresh = useRefreshMarks(drive);
   const toggle = () => {
     const next = !on;
-    setOn(next);
-    void (next ? api.star(drive, targets(target)) : api.unstar(drive, targets(target))).then(refresh, () => setOn(!next));
+    setChangedStar(k, next);
+    void (next ? api.star(drive, targets(target)) : api.unstar(drive, targets(target))).then(refresh, () => setChangedStar(k, !next));
   };
   return [on, toggle] as const;
 }
@@ -93,6 +125,8 @@ export function AddToPlaylistDialog({ drive, songs, onClose }: { drive: string; 
   const { busy, error, run } = useSubmit();
   const refresh = useRefreshMarks(drive);
   const what = songs.length === 1 ? "the song" : plural(songs.length, "song");
+  // A smart playlist's songs come from its rules.
+  const manual = lists.data?.playlists.filter((p) => p.kind !== "smart") ?? [];
 
   const add = (id: string, title: string) =>
     void run(async () => {
@@ -130,9 +164,9 @@ export function AddToPlaylistDialog({ drive, songs, onClose }: { drive: string; 
               Make
             </Button>
           </form>
-          {lists.data && lists.data.playlists.length > 0 && (
+          {manual.length > 0 && (
             <ul className="-mx-2 mt-5 max-h-80 overflow-y-auto">
-              {lists.data.playlists.map((p) => (
+              {manual.map((p) => (
                 <li key={p.id}>
                   <button
                     type="button"

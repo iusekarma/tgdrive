@@ -12,6 +12,7 @@ import httpx
 
 from app import crypto, db
 from app.chunkcache import DiskCache
+from app import reformat
 from app.reformat import Reformatter
 from app.storage import Storage, StorageError
 from app.transport import BlobRef
@@ -53,6 +54,9 @@ class RangedTransport(LocalTransport):
             if i and self.gate is not None:
                 await self.gate.wait()
             yield data[i:i + self.piece]
+
+
+reformat.SEND_GAP = 0   # the real pause between sends would only slow the tests
 
 
 class DiskCacheTest(unittest.TestCase):

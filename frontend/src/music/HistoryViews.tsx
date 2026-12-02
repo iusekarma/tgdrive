@@ -8,7 +8,7 @@ import { Menu, MenuDivider, MenuItem } from "../components/menu";
 import { Segmented } from "../components/ui";
 import { formatDuration } from "../format";
 import { Cover } from "./Cover";
-import { artistNames, genreUrl } from "./links";
+import { artistNames, genreUrl, yearUrl } from "./links";
 import { AlbumTile, ArtistTile, Empty, Grid, Heading, More, plural } from "./pieces";
 import { usePlayer } from "./player";
 import { SongList } from "./SongList";
@@ -48,7 +48,7 @@ const hours = (seconds: number) => (seconds >= 60 ? formatDuration(seconds) : se
 
 /** A small label that follows the hovered mark inside a `relative` box. */
 type Tip = { x: number; y: number; text: ReactNode } | null;
-function useTip() {
+export function useTip() {
   const box = useRef<HTMLDivElement>(null);
   const [tip, setTip] = useState<Tip>(null);
   const show = (el: Element, text: ReactNode) => {
@@ -390,7 +390,7 @@ function TimeChart({ days, from, to }: { days: ListenDay[]; from: Date; to: Date
   );
 }
 
-function Figure({ value, label }: { value: string; label: string }) {
+export function Figure({ value, label }: { value: string; label: string }) {
   return (
     <div className="min-w-0 rounded-xl border border-line bg-surface px-4 py-3">
       <p className="truncate text-2xl font-semibold tracking-tight tabular-nums">{value}</p>
@@ -431,6 +431,9 @@ export function StatsView({ drive }: { drive: string }) {
     <>
       <div className="mb-6 flex flex-wrap items-center gap-3">
         <Segmented label="Range" value={range} onChange={setRange} options={RANGES} />
+        <Link to={yearUrl(drive, today.getFullYear())} className="ml-auto text-sm font-medium text-accent hover:underline">
+          Your {today.getFullYear()} →
+        </Link>
         {range === "custom" && (
           <span className="flex items-center gap-2 text-sm">
             <input type="date" aria-label="From" value={custom.from} max={custom.to} onChange={(e) => e.target.value && setCustom((c) => ({ ...c, from: e.target.value }))} className="h-8 rounded-lg border border-line bg-surface px-2" />

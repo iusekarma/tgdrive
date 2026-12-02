@@ -562,7 +562,33 @@ routes keep songs that left the library in a playlist through reorders.
 `parse_m3u` reads entries (file:// URLs as paths, other URLs left out);
 `resolve_m3u` matches each to the song whose drive path matches the most
 names from the file name up, then to one of the same name with another
-extension, and leaves out ties (`ambiguous`) and misses (`missing`).
+extension, and leaves out ties (`ambiguous`) and misses (`missing`). A
+smart playlist (`kind` `smart`) has no items: its rules are sealed in
+`rules_enc` (`playlist-rules|<id>`), and `set_songs` and `add` refuse it.
+
+**`smart.py`**: smart playlists' rules ([music.md](music.md#smart-playlists)).
+`check` validates rules and keeps only the keys each uses; `evaluate`
+picks and orders the library's songs from a mixes `Facts` (the index,
+history, stars). `Smart` keeps each playlist's songs until the index, the
+history, the stars, the rules or the UTC day change, and when they last
+changed, which Subsonic sends as `changed`. A random order is seeded by
+the playlist and the day.
+
+**`lyrics.py`**: a song's lyrics. `Lyrics.find` looks for an `.lrc` file
+of the song's name in its folder, then the lyrics in its tags
+(`tags.read_all`, which `_lyrics` fills from SYLT, USLT, Vorbis LYRICS,
+MP4 ©lyr, APEv2 and WM/Lyrics). `parse` turns LRC (several times a line,
+`[offset:]`, `[ar:]`/`[ti:]`/`[la:]`, word times dropped) or plain text
+into OpenSubsonic's structured lyrics. Nothing is stored; the last 8 MB of
+results (none included) are kept in memory, the tags' by song and size,
+the file's by its id and size. A transport failure is raised, not kept.
+
+**`year.py`**: Your year. `bounds` gives a year's unix range in the
+listener's time zone; `summary` sums it up from `History.listens`,
+`History.days` and the year's listen count: totals, per month (with each
+month's top song), per hour and weekday, the busiest day, the longest run
+of days (`_streak`), the first listen, the top songs (100), albums,
+artists and genres, and songs and artists first heard that year.
 
 **`queues.py`**: `Queues`, play queues. The current queue is the one with
 the newest `used_at`. `start` applies Namida's rule: the same `source` and
@@ -623,7 +649,10 @@ element's text. `stream`/`download` go through `sendfile.file_response`,
 the same as downloads in the web UI. `NowPlaying` keeps what each player
 plays (from `scrobble(submission=false)` and the web player's reports);
 `Covers` reads and keeps the covers inside songs for `getCoverArt` with a
-`size` above 320. Mixes are read-only playlists (`mix_json`, ids `mix-...`).
+`size` above 320. Mixes are read-only playlists (`mix_json`, ids `mix-...`),
+and so are smart playlists (their songs from `Smart`, `changed` the later
+of their edit and their songs' last change). `getLyricsBySongId` and
+`getLyrics` go through `Lyrics`; a transport failure answers as no lyrics.
 Folder browsing (`getIndexes`, `getMusicDirectory`) uses
 the folders with songs in or below them, worked out once per index build
 from the `nodes` table's plain parent ids. The method list and what each

@@ -1616,9 +1616,37 @@ class Storage:
     def file_key(self, drive: Drive, node_id: str) -> bytes:
         return self._file_key(drive, node_id)
 
-    async def reformat_chunk(self, file_key: bytes, node_id: str, idx: int) -> bool:
+    async def fetch_legacy(self, kind: str, ref: tuple) -> tuple[tuple[str, int], bytes] | None:
+        """Downloads what reformat_chunk (kind 'chunk', ref (node id, idx)) or
+        reformat_pack (kind 'pack', ref (chat id, message id)) will need, so
+        that can happen while the one before is being sent. Returns the message
+        it came from, which they check, and its bytes; None when there is
+        nothing to fetch or it failed (they then fetch it themselves)."""
+        try:
+            if kind == "chunk":
+                row = self._chunk_row(*ref)
+                if row is None or row["format"] != 1 or row["pack_offset"] is not None:
+                    return None
+            else:
+                row = self.conn.execute(
+                    "SELECT chat_id, message_id, file_id FROM chunks WHERE chat_id = ? AND message_id = ? LIMIT 1",
+                    ref).fetchone()
+                if row is None:
+                    return None
+            blob_ref = BlobRef(row["chat_id"], row["message_id"], row["file_id"])
+            blob = self._cached_blob((blob_ref.chat_id, blob_ref.message_id, 0)) if kind == "chunk" else None
+            if blob is None:
+                blob = await self.transport.get(blob_ref)
+            return (row["chat_id"], row["message_id"]), blob
+        except Exception:
+            log.debug("could not fetch %s %s ahead", kind, ref, exc_info=True)
+            return None
+
+    async def reformat_chunk(self, file_key: bytes, node_id: str, idx: int,
+                             fetched: tuple[tuple[str, int], bytes] | None = None) -> bool:
         """Rewrites one format 1 chunk as format 2. False when there was
-        nothing to do: the chunk is gone, already rewritten, or in a pack."""
+        nothing to do: the chunk is gone, already rewritten, or in a pack.
+        `fetched` is what fetch_legacy returned, used if it's still the right message."""
         row = self._chunk_row(node_id, idx)
         if row is None or row["format"] != 1 or row["pack_offset"] is not None:
             return False
@@ -1628,9 +1656,12 @@ class Storage:
         final = idx == max(1, -(-node["size"] // node["chunk_size"])) - 1
         ref = BlobRef(row["chat_id"], row["message_id"], row["file_id"])
         # Not through the chunk cache: a drive's worth would push out what people are reading.
-        blob = self._cached_blob((ref.chat_id, ref.message_id, 0))
-        if blob is None:
-            blob = await self.transport.get(ref)
+        if fetched is not None and fetched[0] == (ref.chat_id, ref.message_id):
+            blob = fetched[1]
+        else:
+            blob = self._cached_blob((ref.chat_id, ref.message_id, 0))
+            if blob is None:
+                blob = await self.transport.get(ref)
         data = await asyncio.to_thread(crypto.decrypt_chunk, file_key, node_id, idx, final, blob)
         return await self._replace_chunk(file_key, node_id, row, final, data)
 
@@ -1704,14 +1735,16 @@ class Storage:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
-    async def reformat_pack(self, pack: tuple[str, int], keys: dict[str, bytes]) -> tuple[int, int]:
+    async def reformat_pack(self, pack: tuple[str, int], keys: dict[str, bytes],
+                            fetched: tuple[tuple[str, int], bytes] | None = None) -> tuple[int, int]:
         """Rewrites a pack of small files as a new message, sealing as format 2
         each format 1 file whose key is in `keys`, and copying every other one
         across exactly as it is: each is sealed on its own, bound to its file
         and not to where it sits, so it reads the same from the new message.
         All the files move to the new message in one transaction, and the old
         one is retired. Returns (rewritten, failed): failed ones didn't pass
-        their integrity check, so they too were copied as they are."""
+        their integrity check, so they too were copied as they are.
+        `fetched` is what fetch_legacy returned, used if it's still the right message."""
         async with self._reformat_gate:
             rows = self.conn.execute(
                 "SELECT c.*, n.size AS node_size, n.chunk_size FROM chunks c JOIN nodes n ON n.id = c.node_id "
@@ -1720,7 +1753,10 @@ class Storage:
                     r["format"] == 1 and r["node_id"] in keys for r in rows):
                 return 0, 0
             old = BlobRef(rows[0]["chat_id"], rows[0]["message_id"], rows[0]["file_id"])
-            blob = await self.transport.get(old)
+            if fetched is not None and fetched[0] == pack:
+                blob = fetched[1]
+            else:
+                blob = await self.transport.get(old)
             parts: list[bytes] = []
             plan: list[tuple[sqlite3.Row, int, int, int]] = []   # row, new offset, length, format
             offset = rewritten = failed = 0

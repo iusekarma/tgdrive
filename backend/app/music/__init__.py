@@ -7,4 +7,8 @@ albums, artists and genres, and the tags that describe them.
     history.py   plays as the player reports them, listens, counts and totals
     playlists.py favourites, ratings, playlists, M3U in and out
     queues.py    the current play queue and past ones
+    mixes.py     playlists made from the history, and similar songs
+    smart.py     smart playlists: songs picked by rules
+    lyrics.py    lyrics from .lrc files and songs' tags
+    year.py      Your year: a year of listening summed up
 """

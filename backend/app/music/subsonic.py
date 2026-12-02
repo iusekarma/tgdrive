@@ -26,9 +26,17 @@ Mixes (see mixes.py) are read-only playlists, "Mix · Recommended", whose
 `changed` moves whenever they are made again, so apps fetch them anew; ids
 `mix-...`. Supremacy is there while a player of the drive plays a song.
 
+Smart playlists (see smart.py) are read-only too: their songs come from
+their rules, so only their name and comment can change. Their `changed` is
+when they were last edited or their songs last changed, whichever is later.
+
+Lyrics (OpenSubsonic's `songLyrics`): `getLyricsBySongId` gives them as
+structured lyrics, synced when they have times; the older `getLyrics`
+finds the song by artist and title and gives the words alone.
+
 Not included: users (one fixed user, the drive's name), podcasts, shares,
-jukebox, radio, transcoding (`maxBitRate` and `format` are ignored and the
-file is sent as it is), and lyrics.
+jukebox, radio, and transcoding (`maxBitRate` and `format` are ignored and
+the file is sent as it is).
 """
 from __future__ import annotations
 
@@ -50,7 +58,7 @@ from .. import crypto
 from ..sendfile import disposition, file_response
 from ..storage import Drive, NotFound, Storage, StorageError, TransportUnavailable
 from . import library as music
-from . import mixes, tags
+from . import lyrics, mixes, tags
 from .access import MusicAccess, SignedIn, parse_key
 from .history import History
 from .playlists import Favourites, Playlist, Playlists
@@ -292,6 +300,7 @@ class Ctx:
     _index: music.Index | None = None
     _settings: dict | None = None
     _album_plays: dict | None = field(default=None)
+    _facts: mixes.Facts | None = None
 
     @property
     def state(self):
@@ -447,15 +456,35 @@ def artist_json(ctx: Ctx, a: music.Artist) -> dict:
             "userRating": marks.ratings.get(a.id), "sortName": _sort_name(a.name)}
 
 
+def _smart_songs(ctx: Ctx, p: Playlist) -> tuple[list[str], float]:
+    """A smart playlist's songs, and since when they have been these."""
+    index, state = ctx.index(), ctx.state
+    return state.smart.songs(p.id, p.rules, _mix_facts(ctx),
+                             (index.built_at, state.history.version, state.favourites.version))
+
+
+def playlist_songs(ctx: Ctx, p: Playlist) -> list[str]:
+    """The songs of the playlist in the library, in order."""
+    if p.smart:
+        return _smart_songs(ctx, p)[0]
+    index = ctx.index()
+    return [s for s, _ in p.items if s in index.songs]
+
+
 def playlist_json(ctx: Ctx, p: Playlist, entries: bool = False) -> dict:
     index = ctx.index()
-    here = [s for s, _ in p.items if s in index.songs]
+    changed = p.updated_at
+    if p.smart:
+        here, since = _smart_songs(ctx, p)
+        changed = max(changed, since)
+    else:
+        here = playlist_songs(ctx, p)
     out = {
         "id": p.id, "name": p.name, "comment": p.comment, "owner": ctx.user, "public": False,
         "songCount": len(here), "duration": round(sum(index.songs[s].duration or 0 for s in here)),
-        "created": _iso(p.created_at), "changed": _iso(p.updated_at),
+        "created": _iso(p.created_at), "changed": _iso(changed),
         "coverArt": "pl-" + p.id if any(_song_cover(index, index.songs[s]) for s in here) else None,
-        "readonly": False,
+        "readonly": p.smart,
     }
     if entries:
         out["entry"] = [song_json(ctx, index.songs[s]) for s in here]
@@ -478,9 +507,12 @@ def mix_json(ctx: Ctx, m: mixes.Mix, entries: bool = False) -> dict:
 
 
 def _mix_facts(ctx: Ctx) -> mixes.Facts:
-    now = time.time()
-    return mixes.facts(ctx.index(), ctx.stats(), ctx.state.history.listens(ctx.drive.id), ctx.marks(),
-                       ctx.settings(), _server_tz(now), now)
+    """What mixes and smart playlists are made from, once per request."""
+    if ctx._facts is None:
+        now = time.time()
+        ctx._facts = mixes.facts(ctx.index(), ctx.stats(), ctx.state.history.listens(ctx.drive.id), ctx.marks(),
+                                 ctx.settings(), _server_tz(now), now)
+    return ctx._facts
 
 
 def _mixes(ctx: Ctx) -> list[mixes.Mix]:
@@ -500,6 +532,11 @@ def _mix(ctx: Ctx, mix_id: str) -> mixes.Mix:
 def _not_a_mix(playlist_id: str | None) -> None:
     if playlist_id and playlist_id.startswith(mixes.PREFIX):
         raise Fail(50, "a mix can't be changed")
+
+
+def _not_smart(p: Playlist) -> None:
+    if p.smart:
+        raise Fail(50, "a smart playlist's songs come from its rules: change them in tgdrive")
 
 
 def _sort_name(name: str) -> str:
@@ -597,7 +634,8 @@ async def get_license(ctx: Ctx) -> dict:
 @method("getOpenSubsonicExtensions")
 async def get_extensions(ctx: Ctx) -> dict:
     return {"openSubsonicExtensions": [{"name": "apiKeyAuthentication", "versions": [1]},
-                                       {"name": "formPost", "versions": [1]}]}
+                                       {"name": "formPost", "versions": [1]},
+                                       {"name": "songLyrics", "versions": [1]}]}
 
 
 @method("getUser")
@@ -902,7 +940,7 @@ async def get_cover_art(ctx: Ctx) -> Response:
             items = mix.songs if mix else []
         else:
             try:
-                items = [s for s, _ in ctx.state.playlists.get(ctx.drive, cover_id[3:]).items]
+                items = playlist_songs(ctx, ctx.state.playlists.get(ctx.drive, cover_id[3:]))
             except NotFound:
                 items = []
         song_id = next((s if index.songs[s].thumb else index.albums[index.songs[s].album_id].cover
@@ -1098,6 +1136,7 @@ async def create_playlist(ctx: Ctx) -> dict:
     _not_a_mix(playlist_id)
     if playlist_id:
         old = store.get(ctx.drive, playlist_id)
+        _not_smart(old)
         for at, (node_id, _) in enumerate(old.items):
             if node_id not in index.songs:
                 songs.insert(min(at, len(songs)), node_id)
@@ -1118,6 +1157,8 @@ async def update_playlist(ctx: Ctx) -> dict:
     playlist_id = ctx.p.need("playlistId")
     _not_a_mix(playlist_id)
     playlist = store.get(ctx.drive, playlist_id)
+    if ctx.p.list("songIndexToRemove") or ctx.p.list("songIdToAdd"):
+        _not_smart(playlist)
     name, comment = ctx.p.get("name"), ctx.p.get("comment")
     if name is not None or comment is not None:
         store.update(ctx.drive, playlist_id, name=name or None, comment=comment or None,
@@ -1145,6 +1186,50 @@ async def delete_playlist(ctx: Ctx) -> dict:
     ctx.state.playlists.delete(ctx.drive, ctx.p.need("id"))
     _saved(ctx)
     return {}
+
+
+# --- lyrics ------------------------------------------------------------------------------------
+
+async def _lyrics(ctx: Ctx, song: music.Song) -> list[dict]:
+    try:
+        return await ctx.state.lyrics.find(ctx.drive, song)
+    except TransportUnavailable:
+        return []   # as if it had none: an app would only show an error
+
+
+@method("getLyricsBySongId")
+async def get_lyrics_by_song_id(ctx: Ctx) -> dict:
+    """OpenSubsonic's songLyrics: every set of lyrics found, synced first."""
+    song = ctx.song(ctx.p.need("id"))
+    found = await _lyrics(ctx, song)
+    return {"lyricsList": {"structuredLyrics": [
+        {"displayArtist": song.artist or ", ".join(song.artists) or None, "displayTitle": song.title, **x}
+        for x in found]}}
+
+
+@method("getLyrics")
+async def get_lyrics(ctx: Ctx) -> dict:
+    """The words of the song with this title by this artist (either may be
+    left out), as plain text; an empty `lyrics` when none are found. Only
+    the first few songs that match are looked in: each may be a read from
+    Telegram."""
+    artist, title = music._norm(ctx.p.get("artist") or ""), music._norm(ctx.p.get("title") or "")
+    if not artist and not title:
+        return {"lyrics": {}}
+    tries = 3
+    for song in sorted(ctx.index().songs.values(), key=lambda s: s.id):
+        if title and music._norm(song.title) != title:
+            continue
+        if artist and artist not in {music._norm(a) for a in song.artists} | {music._norm(song.artist or "")}:
+            continue
+        found = await _lyrics(ctx, song)
+        if found:
+            return {"lyrics": {"artist": song.artist or ", ".join(song.artists) or None, "title": song.title,
+                               "value": lyrics.plain_text(found[0])}}
+        tries -= 1
+        if not tries:
+            break
+    return {"lyrics": {}}
 
 
 # --- the play queue -----------------------------------------------------------------------------

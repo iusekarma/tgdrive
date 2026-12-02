@@ -11,7 +11,7 @@ have a password of its own.
 
 - End-to-end encrypted: Telegram only ever sees encrypted chunks
 - Web UI with folders (upload whole folders), uploads that resume after a dropped connection, search, thumbnails for images, videos, comics, PDFs and audio (cover art), a full-window viewer (images, video including MPEG-TS, with a choice of audio and subtitle tracks, audio, PDF, text, zip contents, CBZ comics read a page at a time), range downloads (video seeking), and folders or several files downloaded as one zip
-- A music library per drive: songs from the folders you choose, sorted into albums, artists and genres from their own tags (read on the server, covers included), with a player that keeps playing while you browse, a queue that carries on across devices, shuffle and repeat, favourites, ratings, playlists (with M3U import and export), past queues, a listening history with a year's calendar and stats (most played songs, albums, artists and genres, time listened per day), and mixes made from what you listen to (Recommended, Top Recents, Lost Partners, Discover and more, in the style of Namida)
+- A music library per drive: songs from the folders you choose, sorted into albums, artists and genres from their own tags (read on the server, covers included), with a player that keeps playing while you browse, a queue that carries on across devices, shuffle and repeat, favourites, ratings, playlists (with M3U import and export) and smart playlists made from rules (a genre, years, how often and how lately you listened…), lyrics (synced from an .lrc file or the song's tags), past queues, a listening history with a year's calendar and stats (most played songs, albums, artists and genres, time listened per day), Your year, and mixes made from what you listen to (Recommended, Top Recents, Lost Partners, Discover and more, in the style of Namida)
 - Bring your listening history, queues, favourites and playlists over from a Namida backup
 - Several drives, each optionally protected by its own password
 - Mount any drive as a network drive over WebDAV (Windows, macOS, Linux, rclone)
@@ -281,7 +281,11 @@ Things to know:
 - **Use HTTPS.** Apps send the key with every request.
 - Files are sent as they are, never transcoded.
 - Mixes from the web UI's Home page show up as read-only playlists ("Mix ·
-  Recommended" and so on).
+  Recommended" and so on), and so do smart playlists: their songs come from
+  their rules, which are changed in the web UI.
+- Lyrics are there for apps that ask for them (OpenSubsonic's song lyrics):
+  from an `.lrc` file with the song's name in its folder, or from the
+  song's tags.
 
 ### Coming from Namida
 
@@ -547,6 +551,8 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · PUT · DELETE | `/api/drives/{name}/music` | The music library's settings, counts and tag reading / create it or change its settings (`{"folders", ...}`) / turn it off |
 | GET | `/api/drives/{name}/music/home` | The Home page: the mixes (`refresh` to make them again; `playing`, the song playing, for Supremacy; `tz`), recent listens and queues, top albums and artists of the last 30 days, albums added last |
 | GET | `/api/drives/{name}/music/mixes/{id}` · `/similar/{id}` | A mix with its songs / songs like a song (`count`) |
+| GET | `/api/drives/{name}/music/lyrics/{id}` | A song's lyrics, from an .lrc file beside it or its tags, synced ones first |
+| GET | `/api/drives/{name}/music/year/{year}` | Your year: listens, time, months, hours, streak, busiest day, top songs, albums, artists and genres, songs new to you (`tz`) |
 | POST | `/api/drives/{name}/music/import/namida` | Import a Namida backup (the zip as the body): without `commit=true`, only a report of what would come in; `prefix` for folders the drive has above Namida's paths; `settings=false` to keep the library's settings |
 | GET | `/api/drives/{name}/music/songs` · `/albums` · `/artists` | Songs, albums or artists, filtered (`q`, `artist`, `album`, `genre`), sorted (`sort`, `desc`) and paged (`offset`, `limit`) |
 | GET | `/api/drives/{name}/music/albums/{id}` · `/artists/{id}` | An album with its tracks / an artist with their albums and songs |
@@ -559,9 +565,10 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET | `/api/drives/{name}/music/starred` | Starred songs, albums and artists, the newest star first |
 | POST | `/api/drives/{name}/music/star` · `/unstar` | Star or unstar `{"songs", "albums", "artists"}` (lists of ids) |
 | PUT | `/api/drives/{name}/music/ratings/{id}` | Rate a song, album or artist `{"rating": 1-5}`, or `0` to clear it |
-| GET · POST | `/api/drives/{name}/music/playlists` | Every playlist / make one (`{"name", "comment", "songs"}`) |
-| GET · PATCH · DELETE | `/api/drives/{name}/music/playlists/{id}` | A playlist with its songs / rename it or change its comment / delete it |
-| PUT · POST | `/api/drives/{name}/music/playlists/{id}/songs` | Replace its songs, in order (to move or remove) / add songs (`position` optional) |
+| GET · POST | `/api/drives/{name}/music/playlists` | Every playlist / make one (`{"name", "comment", "songs"}`), or a smart one (`{"name", "rules"}`) |
+| POST | `/api/drives/{name}/music/playlists/preview` | The songs smart playlist rules would pick (how many, and the first 100) |
+| GET · PATCH · DELETE | `/api/drives/{name}/music/playlists/{id}` | A playlist with its songs / rename it, change its comment or a smart one's `rules` / delete it |
+| PUT · POST | `/api/drives/{name}/music/playlists/{id}/songs` | Replace its songs, in order (to move or remove) / add songs (`position` optional); not for a smart playlist |
 | GET | `/api/drives/{name}/music/playlists/{id}/m3u` | The playlist as M3U8, paths relative to the folder its songs share |
 | POST | `/api/drives/{name}/music/playlists/import` | Make a playlist from an M3U's text (`{"name", "text"}`); says which entries matched nothing or several songs |
 | GET | `/api/drives/{name}/music/queue` | The current queue (the one used last) with its songs, to carry on with |

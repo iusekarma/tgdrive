@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import time
 from collections import defaultdict
@@ -67,8 +68,16 @@ class TelegramTransport(Transport):
                 body = {}
             if body.get("ok"):
                 return body["result"]
-            if r.status_code == 429 and not last:
-                wait = body.get("parameters", {}).get("retry_after", delay) + 0.5
+            desc = str(body.get("description", ""))
+            # Some upload paths answer a flood limit with a 400 whose text
+            # says "Too Many Requests: retry after N", so go by the text too.
+            limited = r.status_code == 429 or "too many requests" in desc.lower()
+            if limited and not last:
+                retry = body.get("parameters", {}).get("retry_after")
+                if retry is None:
+                    m = re.search(r"retry after (\d+)", desc, re.I)
+                    retry = int(m.group(1)) if m else delay
+                wait = retry + 0.5
                 report_wait(Wait("rate_limited", wait, attempt + 1, MAX_ATTEMPTS))
                 await asyncio.sleep(wait)
                 continue

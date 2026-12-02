@@ -63,6 +63,8 @@ invalidation refreshes everything affected:
 | `["music", drive, "history" \| "days" \| "stats", ...]` | Listening history, listens per day, stats | When a play first counts as a listen, or one is removed (with `["music", drive, "songs"]`, for the play counts) |
 | `["music", drive, "home" \| "mix", ...]` | The Home page and a mix, keyed by the song playing (for Supremacy) | With the rest of `["music", drive]`; the refresh button sets the Home page from a `refresh` request and refetches the mixes |
 | `["music", drive, "starred" \| "playlists" \| "playlist" \| "queues" \| "queue", ...]` | Favourites, playlists, queues | After any star, rating, playlist or queue change, with everything under `["music", drive]` but the overview (`useRefreshMarks`); a playlist's new order is shown before the server answers |
+| `["music", drive, "year", year]` | Your year | With the rest of `["music", drive]` |
+| `["lyrics", drive, song]` | A song's lyrics | Kept 30 minutes; not refetched when marks change |
 
 Uploads and **Make thumbnails** change one file after another, so they refresh
 the listings through `refreshSoon()` (`refresh.ts`): at once, then at most
@@ -533,21 +535,38 @@ A drive's music library (see [music.md](music.md) for the plan).
 - **`pieces.tsx`**: tiles, grids, headings, the hero at the top of an
   album, artist, playlist or queue, a mosaic of four covers, sort and
   paging controls the music pages share.
-- **`PlayerBar.tsx`**: the bar and the queue panel (drag to reorder, save
-  as a playlist). On narrow screens the bar shows a thin progress line,
-  and the queue panel opens with the cover, seek bar and full controls on
-  top.
+- **`PlayerBar.tsx`**: the bar and the Now playing panel, showing the
+  queue (drag to reorder, save as a playlist) or the lyrics (opened from
+  the bar's lyrics button): synced lyrics light the line being sung and
+  keep it in view, and choosing a line seeks to it; plain ones are text.
+  Lyrics are cached under `["lyrics", drive, song]`, outside `["music",
+  drive]`, so a star doesn't fetch them again. On narrow screens the bar
+  shows a thin progress line, and the queue panel opens with the cover,
+  seek bar and full controls on top.
 - **`marks.tsx`**: the favourite heart (`StarButton`, `useStar`: shown at
   once, put back if the server refuses), five-star `Rating` (choosing the
   one set clears it), and `AddToPlaylistDialog` (an existing playlist, or a
   new one made with the songs).
 - **`CollectionViews.tsx`**: the Playlists tab (Favourites first, then
-  playlists, the one changed last first; new playlist; import an M3U, with
-  a report of entries not found), a playlist (play, edit name and
-  description, export M3U, delete; drag songs to reorder, remove from the
-  menu), Favourites (starred artists, albums and songs), the Queues tab
+  playlists, the one changed last first, smart ones marked; new playlist,
+  new smart playlist; import an M3U, with a report of entries not found),
+  a playlist (play, edit name and description, export M3U, delete; drag
+  songs to reorder, remove from the menu; a smart one shows its rules in
+  words, is edited in `SmartDialog`, and can be saved as a playlist that
+  no longer changes), Favourites (starred artists, albums and songs), the Queues tab
   (newest first, the current one marked; star to keep, resume where it
   was) and a queue (resume, save as playlist, delete).
+- **`SmartDialog.tsx`**: making or editing a smart playlist: its name,
+  match all or any, rule rows (a field, then what that field asks for),
+  the order and an optional limit, with what the rules pick shown a moment
+  after they change (`POST /playlists/preview`). `describeRules` puts rules
+  into words. `AddToPlaylistDialog` leaves smart playlists out.
+- **`YearView.tsx`**: Your year (`/music/year/:year`, linked from the
+  Stats tab; earlier and later years with listens either side): totals,
+  highlights (first song, longest run of days, busiest day and month, when
+  you listen most), bar charts of time per month and listens per hour with
+  tables, the top songs (play, save as a playlist), artists and albums,
+  each month's song, songs new to you and the top genres.
 - **`SongList.tsx`**: rows of songs; choosing one plays the whole list from
   it. `SongMenu`: play next, add to queue, add to playlist, play similar
   songs (the song and up to 50 like it, as a queue of its own), favourite,
@@ -567,7 +586,7 @@ A drive's music library (see [music.md](music.md) for the plan).
   default), albums, artists, songs, genres, playlists, queues, history and
   stats (songs also sort by most played, last played and first played);
   `/albums/:id`, `/artists/:id`, `/genres/:name`, `/playlists/:id`,
-  `/queues/:id`, `/mixes/:id`, `/favourites`; `?q=` searches. Albums and artists have a heart, albums a
+  `/queues/:id`, `/mixes/:id`, `/year/:year`, `/favourites`; `?q=` searches. Albums and artists have a heart, albums a
   rating. Long lists page in 300 at a time as they
   scroll. Without a library it offers to set one up; a locked drive asks to
   be unlocked. A banner shows songs still without tags, or the reading in

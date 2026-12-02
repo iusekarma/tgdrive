@@ -7,7 +7,7 @@ import { Menu, MenuDivider, MenuHeading, MenuItem } from "../components/menu";
 import { driveUrl, formatLength } from "../format";
 import { Cover } from "./Cover";
 import { albumUrl, artistNames, artistUrl } from "./links";
-import { AddToPlaylistDialog, Rating, useStar } from "./marks";
+import { AddToPlaylistDialog, FavouriteMark, Rating, useStar } from "./marks";
 import { usePlayer } from "./player";
 
 /** What a list of songs shows besides the title. */
@@ -189,9 +189,7 @@ export function SongList({
                 <span className="hidden w-[30%] min-w-0 truncate text-sm text-muted @3xl:block">{song.album}</span>
               )}
               {aside && <span className="shrink-0 text-right text-sm tabular-nums text-muted">{aside(song, i)}</span>}
-              {!!song.starred && (
-                <Heart size={13} className="shrink-0 fill-current text-accent" aria-label="Favourite" />
-              )}
+              <FavouriteMark drive={drive} id={song.id} starred={!!song.starred} />
               <span className="w-12 shrink-0 text-right text-sm tabular-nums text-muted">
                 {song.duration ? formatLength(song.duration) : ""}
               </span>
