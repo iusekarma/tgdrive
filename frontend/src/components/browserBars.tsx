@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import {
   ChevronRight,
   Download,
@@ -294,6 +295,26 @@ function BarLabel({ children }: { children: ReactNode }) {
 }
 
 /** What can be done with the selection. Its labels go when there's no room for them, and it never wraps. */
+/** "Rewrite in new format", shown only once the server says these items (folders'
+ * contents included) still have pieces in the old format. Asks when the menu
+ * opens, so a file rewritten since (by a rewrite, or by being read) drops it. */
+export function RewriteMenuItem({ drive, entries, onSelect }: { drive: string; entries: Entry[]; onSelect: () => void }) {
+  const ids = entries.map((e) => e.id);
+  const totals = useQuery({
+    queryKey: ["chunks", drive, "totals", ids.join(",")],
+    queryFn: () => api.chunkTotals(drive, ids),
+    enabled: ids.length > 0,
+    staleTime: 0,
+  });
+  if (!totals.data || totals.data.legacy === 0) return null;
+  return (
+    <MenuItem onSelect={onSelect}>
+      <Layers size={16} />
+      Rewrite in new format
+    </MenuItem>
+  );
+}
+
 export function SelectionBar({
   drive,
   chosen,
@@ -397,12 +418,7 @@ export function SelectionBar({
                   Advanced rename
                 </MenuItem>
               )}
-              {onRewrite && (
-                <MenuItem onSelect={pick(onRewrite)}>
-                  <Layers size={16} />
-                  Rewrite in new format
-                </MenuItem>
-              )}
+              {onRewrite && <RewriteMenuItem drive={drive} entries={chosen} onSelect={pick(onRewrite)} />}
             </>
           );
         }}

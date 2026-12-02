@@ -396,7 +396,8 @@ The file browser for one drive and folder.
   when the folder changes.
 - **Sorting** (`sorting.ts`, `components/SortMenu.tsx`): by name (natural
   order, so `2` before `10`), type (extension), size or date added, either
-  way, folders first or mixed in; ties fall back to the name. Done in the
+  way, always with folders first (search results by relevance too, so the
+  grid's small folder tiles always lead); ties fall back to the name. Done in the
   browser, so the viewer, keyboard moves and bulk-rename numbering follow the
   order shown. Chosen from the menu beside the view toggle or by clicking a
   list column (again to flip it); remembered for every folder in
@@ -455,10 +456,13 @@ The file browser for one drive and folder.
 - **Rewrite in new format**: in each item's menu and the selection's **⋯**
   menu. Queues the old-format pieces of the items, folders' contents
   included, onto the drive's one rewrite (resuming it if paused), and says
-  how many in a toast. It and **Storage format** in the drive's menu show
-  only while the drive has old-format pieces or an unfinished rewrite
-  (`["reformat", drive]`): new uploads are all in the current format, so
-  once the old ones are rewritten they go away.
+  how many in a toast. It shows only when the items themselves still have
+  old-format pieces (`RewriteMenuItem` asks `["chunks", drive, "totals",
+  ids]` as the menu opens, so a file rewritten since, by a rewrite or by
+  being read, drops it), and only while the drive has old-format pieces or
+  an unfinished rewrite (`["reformat", drive]`), as does **Storage format**
+  in the drive's menu: new uploads are all in the current format, so once
+  the old ones are rewritten they go away.
 - **Rewrite in progress**: `RewriteToast` sits in the browser's dock while
   the drive's rewrite runs or is paused, wherever it was started: pieces
   done of the total, a progress bar, **Details** (opens `ReformatDialog`),
@@ -681,7 +685,9 @@ of the listing (or search results) it was opened from.
   controls: `songTags()` in `player/cover.ts` reads them from the file (only
   the part that holds them) while it starts playing, and saves them with
   `useLearn` so the details panel shows them too. Text fetches
-  the first 512 KB with a `Range` request. Files the browser can't decode say so and offer the
+  the first 512 KB with a `Range` request; code is coloured by
+  highlight.js (`highlight.ts`, its common languages, loaded only when a
+  code file opens; up to 256 KB), with the colours in `index.css`. Files the browser can't decode say so and offer the
   download.
 - **Zips** (`zip`, `jar`, `apk`): `listZip()` in `zip.ts` reads the
   last 64 KiB (the end record and usually the whole central directory), and
@@ -689,8 +695,15 @@ of the listing (or search results) it was opened from.
   read. So listing costs the server one or two chunk fetches from Telegram,
   however large the archive. Entries are shown as folders you can step
   into, with sizes, dates and a lock on encrypted entries. If the zip holds
-  images or videos, "View N items" (or clicking one) opens them in the same
-  reader as comics. A zip always opens on its list.
+  images or videos, "View N items" (or clicking one) opens the ones in the
+  folder being shown, not those of the folders inside it, in the same
+  reader as comics. Any other file opens on its own (`ZipFile`): unpacked
+  whole with `readZipEntry()`, then shown as text or coloured code, a PDF,
+  audio or an image, or offered to save. The list takes the keyboard:
+  Up/Down (and Home, End, Page Up/Down) move a highlight, Enter opens it,
+  Backspace or Alt+Up goes up a folder (keeping the one left highlighted),
+  and Backspace from a file or the reader comes back to the list. Left and
+  Right still move between the drive's files. A zip always opens on its list.
 - **Comics** (`cbz`): the same index gives the page images (sorted by name,
   skipping `__MACOSX` and dot files). `readZipEntry()` fetches one page with
   one range request and inflates it with the browser's

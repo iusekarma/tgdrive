@@ -59,7 +59,7 @@ export function SortMenu({
               role="menuitemradio"
               aria-checked={sort?.key === key}
               className={MENU_ROW}
-              onClick={() => onChange({ ...(sort ?? { desc: false, foldersFirst: true }), key })}
+              onClick={() => onChange({ ...(sort ?? { desc: false }), key })}
             >
               {tick(sort?.key === key)}
               {SORT_LABELS[key]}
@@ -81,17 +81,6 @@ export function SortMenu({
                   {directionLabel(sort.key, desc)}
                 </button>
               ))}
-              <MenuDivider />
-              <button
-                type="button"
-                role="menuitemcheckbox"
-                aria-checked={sort.foldersFirst}
-                className={MENU_ROW}
-                onClick={() => onChange({ ...sort, foldersFirst: !sort.foldersFirst })}
-              >
-                {tick(sort.foldersFirst)}
-                Folders first
-              </button>
             </>
           )}
         </>

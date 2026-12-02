@@ -196,7 +196,7 @@ function StorageRows({ drive, entry }: { drive: string; entry: Entry }) {
   const formats = useQuery({
     queryKey: ["chunks", drive, entry.id],
     queryFn: () => api.chunkFormats(drive, entry.id),
-    staleTime: 30_000,
+    staleTime: 0,
     refetchInterval: rewrite.running ? 2000 : false,
   });
   if (!formats.data || formats.data.legacy === 0) return null;
@@ -220,7 +220,7 @@ function ItemsStorageRows({ drive, entries }: { drive: string; entries: Entry[] 
     queryKey: ["chunks", drive, "totals", ids.join(",")],
     queryFn: () => api.chunkTotals(drive, ids),
     enabled: ids.length > 0,
-    staleTime: 30_000,
+    staleTime: 0,
     refetchInterval: rewrite.running ? 2000 : false,
   });
   if (!totals.data || totals.data.legacy === 0) return null;
