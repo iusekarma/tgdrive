@@ -1,4 +1,4 @@
-"""A song's tags, length and cover, read on the server.
+"""A song's tags, length, cover and lyrics, read on the server.
 
 Browsers read tags too (frontend/src/player/cover.ts), but only of files
 someone opens there. This reads them for the rest, for files that came in by
@@ -17,6 +17,7 @@ import bisect
 import io
 import logging
 import re
+from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 import mutagen
@@ -36,6 +37,8 @@ BUDGET = 24 * 1024 * 1024
 
 #: The longest text kept for any tag, as FileInfo allows.
 TEXT_MAX = 200
+#: The longest lyrics kept, in characters.
+LYRICS_MAX = 64 * 1024
 
 Fetch = Callable[[int, int], Awaitable[bytes]]
 """Returns bytes [start, end) of the file."""
@@ -234,7 +237,50 @@ def _picture(file) -> bytes | None:
     return bytes((front or pictures)[0].data) or None
 
 
-def _parse(sparse: _Sparse, name: str) -> tuple[dict, bytes | None] | None:
+#: Tags that hold lyrics outside ID3: Vorbis comments, MP4 (©lyr), APEv2, ASF.
+_LYRICS_KEYS = {"lyrics", "unsyncedlyrics", "unsynced lyrics", "syncedlyrics", "\xa9lyr", "wm/lyrics"}
+
+
+def _lyrics(file) -> list[dict]:
+    """The lyrics in a file opened without mutagen's easy tags, as found:
+    {"lang", "text"} for text (which may be LRC, with times), or {"lang",
+    "synced": [(ms, line)]} for ID3's synchronised lyrics (SYLT)."""
+    tags = getattr(file, "tags", None)
+    out: list[dict] = []
+    if isinstance(tags, ID3):
+        for frame in tags.getall("SYLT"):
+            if getattr(frame, "format", 2) == 2 and frame.text:   # 2: times in ms; 1 counts MPEG frames
+                out.append({"lang": frame.lang, "synced": [(int(t), str(text)) for text, t in frame.text]})
+        for frame in tags.getall("USLT"):
+            if str(frame.text).strip():
+                out.append({"lang": frame.lang, "text": str(frame.text)[:LYRICS_MAX]})
+        return out
+    if tags is None or not hasattr(tags, "keys"):
+        return out
+    try:
+        keys = list(tags.keys())
+    except (AttributeError, TypeError):
+        return out
+    for key in keys:
+        if str(key).lower() not in _LYRICS_KEYS:
+            continue
+        values = tags[key]
+        for value in values if isinstance(values, list) else [values]:
+            text = str(getattr(value, "value", value))
+            if text.strip():
+                out.append({"lang": None, "text": text[:LYRICS_MAX]})
+    return out
+
+
+@dataclass
+class Found:
+    """What reading a song found: its FileInfo fields, cover and lyrics."""
+    fields: dict = field(default_factory=dict)
+    picture: bytes | None = None
+    lyrics: list[dict] = field(default_factory=list)
+
+
+def _parse(sparse: _Sparse, name: str) -> Found | None:
     """One try at the file as fetched so far. None if mutagen doesn't know it."""
     sparse.seek(0)
     easy = mutagen.File(sparse, easy=True)
@@ -243,21 +289,28 @@ def _parse(sparse: _Sparse, name: str) -> tuple[dict, bytes | None] | None:
     fields = describe(easy.tags, easy.info)
     sparse.seek(0)
     full = mutagen.File(sparse)
-    picture = _picture(full) if full is not None else None
-    return fields, picture
+    if full is None:
+        return Found(fields)
+    return Found(fields, _picture(full), _lyrics(full))
 
 
 async def read(fetch: Fetch, size: int, name: str) -> tuple[dict, bytes | None]:
     """The song's FileInfo fields (tags, `duration` in seconds and `bitrate`
     in kbps) and its cover image, or ({}, None) if none can be read. Raises
     what `fetch` raises (Telegram unreachable, the file deleted meanwhile)."""
+    found = await read_all(fetch, size, name)
+    return found.fields, found.picture
+
+
+async def read_all(fetch: Fetch, size: int, name: str) -> Found:
+    """As `read`, with the lyrics in the song's tags too."""
     sparse = _Sparse(size)
     if size <= HEAD + TAIL:
         sparse.add(0, await fetch(0, size))
     else:
         sparse.add(0, await fetch(0, HEAD))
         sparse.add(size - TAIL, await fetch(size - TAIL, size))
-    best: tuple[dict, bytes | None] | None = None
+    best: Found | None = None
     for _ in range(ROUNDS):
         sparse.missing = None
         try:
@@ -265,10 +318,10 @@ async def read(fetch: Fetch, size: int, name: str) -> tuple[dict, bytes | None]:
         except Exception:
             if sparse.missing is None:
                 log.info("could not read the tags of %s", name, exc_info=True)
-                return best or ({}, None)
+                return best or Found()
         else:
             if sparse.missing is None:
-                return result or ({}, None)
+                return result or Found()
             # mutagen hit a gap but carried on (it swallows some errors):
             # fetch it and read again, in case that changes the answer.
             best = result or best
@@ -278,4 +331,4 @@ async def read(fetch: Fetch, size: int, name: str) -> tuple[dict, bytes | None]:
             break
         sparse.add(start, await fetch(start, end))
     log.info("stopped reading the tags of %s: its tags are spread too widely", name)
-    return best or ({}, None)
+    return best or Found()

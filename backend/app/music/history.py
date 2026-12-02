@@ -211,6 +211,13 @@ class History:
         self._listens[drive_id] = (version, listens)
         return listens
 
+    def span(self, drive_id: str) -> tuple[int, int] | None:
+        """When the first and the last listen were, or None before any."""
+        row = self.conn.execute(
+            "SELECT MIN(started_at), MAX(started_at) FROM plays WHERE drive_id = ? AND counted = 1",
+            (drive_id,)).fetchone()
+        return None if row[0] is None else (row[0], row[1])
+
     def totals(self, drive_id: str, since: int | None, until: int | None) -> dict[str | None, tuple[int, int]]:
         """Listens and milliseconds heard per song in the range. Deleted
         files are under None."""

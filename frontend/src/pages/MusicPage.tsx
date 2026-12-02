@@ -23,6 +23,7 @@ import { Cover } from "../music/Cover";
 import { FavouritesView, PlaylistsView, PlaylistView, QueuesView, QueueView } from "../music/CollectionViews";
 import { HistoryView, StatsView } from "../music/HistoryViews";
 import { HomeView, MixView } from "../music/HomeViews";
+import { YearView } from "../music/YearView";
 import { LibraryDialog } from "../music/LibraryDialog";
 import { artistUrl, genreUrl, musicUrl } from "../music/links";
 import { AlbumTile, ArtistTile, Back, Empty, Grid, Heading, Hero, HERO_ART, More, PlayButtons, plural, Sort } from "../music/pieces";
@@ -384,7 +385,7 @@ function Locked({ drive }: { drive: string }) {
   );
 }
 
-/** /d/:drive/music[/home|albums|artists|songs|genres|playlists|queues[/:id]|mixes/:id|favourites|history|stats] */
+/** /d/:drive/music[/home|albums|artists|songs|genres|playlists|queues[/:id]|mixes/:id|year[/:year]|favourites|history|stats] */
 export default function MusicPage() {
   const { drive = "", "*": rest = "" } = useParams();
   const [params, setParams] = useSearchParams();
@@ -441,6 +442,7 @@ export default function MusicPage() {
   else if (detail && view === "playlists") body = <PlaylistView drive={drive} id={id} />;
   else if (detail && view === "queues") body = <QueueView drive={drive} id={id} />;
   else if (detail && view === "mixes") body = <MixView drive={drive} id={id} />;
+  else if (view === "year") body = <YearView drive={drive} year={Number(id) || new Date().getFullYear()} />;
   else if (view === "favourites") body = <FavouritesView drive={drive} />;
   else {
     body = (

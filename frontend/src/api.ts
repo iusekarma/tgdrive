@@ -214,12 +214,30 @@ export type TimeRange = { since?: number; until?: number };
 /** Starred songs, albums and artists, the newest star first. */
 export type Starred = { songs: Song[]; albums: (Album & Marks)[]; artists: (Artist & Marks)[] };
 export type StarTargets = { songs?: string[]; albums?: string[]; artists?: string[] };
+/** One rule of a smart playlist. See backend/app/music/smart.py. */
+export type SmartRule =
+  | { field: "title" | "artist" | "album" | "album_artist" | "genre"; op: "is" | "is_not" | "contains" | "not_contains"; value: string }
+  | { field: "year"; min?: number; max?: number }
+  /** Listens in the last `days` (all time when left out). */
+  | { field: "plays"; min?: number; max?: number; days?: number }
+  /** No listen in the last `days`, never-played songs included. */
+  | { field: "not_played"; days: number }
+  /** In the library for at most `days`. */
+  | { field: "added"; days: number }
+  | { field: "rating"; min: number }
+  | { field: "starred"; value: boolean };
+export type SmartSort = "random" | "title" | "artist" | "album" | "year" | "added" | "plays" | "last_played" | "rating";
+export type SmartRules = { match: "all" | "any"; rules: SmartRule[]; sort: SmartSort; desc: boolean; limit: number | null };
+/** What a smart playlist's rules would pick: how many, and the first 100. */
+export type SmartPreview = { songs: number; duration: number; covers: string[]; tracks: Song[] };
 /** A playlist. `songs` counts those in the library now, `missing` those that aren't; `covers` are up to four songs with covers. */
 export type Playlist = {
   id: string;
   name: string;
   comment: string | null;
+  /** A smart playlist's songs are the ones its `rules` pick now. */
   kind: "manual" | "smart";
+  rules: SmartRules | null;
   created_at: number;
   updated_at: number;
   songs: number;
@@ -227,7 +245,8 @@ export type Playlist = {
   duration: number;
   covers: string[];
 };
-export type PlaylistDetail = Playlist & { tracks: (Song & { added_at: number })[] };
+/** `added_at` is null in a smart playlist. */
+export type PlaylistDetail = Playlist & { tracks: (Song & { added_at: number | null })[] };
 export type PlaylistImport = { playlist: Playlist; entries: number; missing: string[]; ambiguous: string[] };
 /**
  * A play queue kept on the server. `index` is the song playing and
@@ -283,6 +302,48 @@ export type NamidaReport = {
   settings: Partial<MusicSettings>;
   settings_changes: Partial<MusicSettings>;
   imported?: { plays: number; queues: number; favourites: number; playlists: number; days: number };
+};
+/**
+ * A song's lyrics, as OpenSubsonic's structured lyrics: synced ones have a
+ * `start` (ms) on every line, and `offset` (ms) shows each line that much sooner.
+ */
+export type Lyrics = {
+  lang: string;
+  synced: boolean;
+  offset?: number;
+  displayArtist?: string;
+  displayTitle?: string;
+  line: { start?: number; value: string }[];
+};
+/** A year of listening, in the listener's calendar. See backend/app/music/year.py. */
+export type YourYear = {
+  year: number;
+  /** Years with any listens. */
+  years: number[];
+  plays: number;
+  seconds: number;
+  /** Days with any music. */
+  days: number;
+  songs: number;
+  albums: number;
+  artists: number;
+  /** Songs and artists first heard this year. */
+  new_songs: number;
+  new_artists: number;
+  /** Twelve, January first, each with the song listened to most. */
+  months: { month: number; plays: number; seconds: number; song: Song | null; song_plays: number }[];
+  /** Listens per hour of the day (24) and per weekday (7, Monday first). */
+  hours: number[];
+  weekdays: number[];
+  busiest_day: ListenDay | null;
+  /** The longest run of days in a row with listens ("YYYY-MM-DD"). */
+  streak: { days: number; from: string; to: string } | null;
+  first: { song: Song; at: number } | null;
+  top_songs: { song: Song; plays: number }[];
+  discoveries: { song: Song; plays: number }[];
+  top_albums: { album: Album; plays: number }[];
+  top_artists: { artist: Artist; plays: number }[];
+  top_genres: { genre: Genre; plays: number }[];
 };
 export type AlbumSort = "name" | "artist" | "year" | "added";
 export type ArtistSort = "name" | "songs" | "albums";
@@ -616,7 +677,12 @@ export const api = {
   createPlaylist: (drive: string, name: string, songs: string[] = [], comment: string | null = null) =>
     request<PlaylistDetail>("POST", `${drivePath(drive)}/music/playlists`, { name, songs, comment }),
   /** An empty comment removes it. */
-  editPlaylist: (drive: string, id: string, edit: { name?: string; comment?: string | null }) =>
+  createSmartPlaylist: (drive: string, name: string, rules: SmartRules, comment: string | null = null) =>
+    request<PlaylistDetail>("POST", `${drivePath(drive)}/music/playlists`, { name, rules, comment }),
+  /** What these rules would pick, without making a playlist. */
+  previewSmart: (drive: string, rules: SmartRules) =>
+    request<SmartPreview>("POST", `${drivePath(drive)}/music/playlists/preview`, rules),
+  editPlaylist: (drive: string, id: string, edit: { name?: string; comment?: string | null; rules?: SmartRules }) =>
     request<PlaylistDetail>("PATCH", `${drivePath(drive)}/music/playlists/${id}`, edit),
   /** Replaces its songs: to move or remove them. */
   setPlaylistSongs: (drive: string, id: string, songs: string[]) =>
@@ -642,6 +708,10 @@ export const api = {
   deleteQueue: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/music/queues/${id}`),
 
   /** `playing`: the song this player plays, for Supremacy. `refresh` makes the mixes again. */
+  lyrics: (drive: string, song: string) =>
+    request<{ lyrics: Lyrics[] }>("GET", `${drivePath(drive)}/music/lyrics/${encodeURIComponent(song)}`),
+  yourYear: (drive: string, year: number, tz: number) =>
+    request<YourYear>("GET", `${drivePath(drive)}/music/year/${year}${query({ tz })}`),
   musicHome: (drive: string, params: { tz: number; playing?: string | null; refresh?: boolean }) =>
     request<MusicHome>("GET", `${drivePath(drive)}/music/home${query(params)}`),
   mix: (drive: string, id: string, params: { tz: number; playing?: string | null }) =>

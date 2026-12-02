@@ -1,10 +1,11 @@
 # Music: plan
 
-Status: phases 1 to 5 built (2026-12-01): the library, reading tags on
+Status: phases 1 to 6 built (2026-12-02): the library, reading tags on
 the server, the web player, listening history with its History and Stats
 pages, favourites, ratings, playlists (with M3U) and queues kept on the
-server, the Subsonic API with its API keys, importing a Namida backup, and
-the mixes with the Home page. The rest is still a plan.
+server, the Subsonic API with its API keys, importing a Namida backup, the
+mixes with the Home page, smart playlists, lyrics and Your year. Only
+transcoding (phase 7) is still a plan.
 
 A music library for tgdrive: a player in the web UI, listening history,
 past queues, playlists, generated mixes in the style of Namida, and a
@@ -19,6 +20,9 @@ use a drive as their music server.
 - [Listening history](#listening-history)
 - [Queues](#queues)
 - [Playlists, favourites, ratings](#playlists-favourites-ratings)
+- [Smart playlists](#smart-playlists)
+- [Lyrics](#lyrics)
+- [Your year](#your-year)
 - [Mixes](#mixes)
 - [Web UI](#web-ui)
 - [Subsonic API](#subsonic-api)
@@ -41,6 +45,9 @@ backend/app/music/
   history.py    plays, the listen rule, counts and stats
   queues.py     the current queue and past queues
   playlists.py  playlists, stars, ratings, M3U import/export
+  smart.py      smart playlists' rules, and the songs they pick
+  lyrics.py     lyrics from .lrc files and tags
+  year.py       Your year
   access.py     Subsonic sign-ins: API keys, the password, their last use
   mixes.py      generated playlists
   namida.py     imports a Namida backup
@@ -159,9 +166,61 @@ Notes:
   - Export writes paths relative to the playlist's common folder.
   - Import resolves each entry by drive path, then by the longest matching
     file name (Namida's approach).
-- **Smart playlists (later).** Rules: genre or artist is or contains, year
-  range, "played at least N times in the last D days", "not played for D
-  days", rating at least, starred. Plus a sort and a limit.
+- **Smart playlists:** see below.
+
+## Smart playlists
+
+A playlist whose songs are picked by rules, kept sealed in `rules_enc`
+like its name ([smart.py](../backend/app/music/smart.py) has the format).
+
+- **Rules:** title, artist, album, album artist or genre *is*, *is not*,
+  *contains* or *doesn't contain* some words (without case; an artist or
+  genre is each name the tag splits into); year from–to; listened to at
+  least N or at most M times, in the last D days or ever; not listened to
+  in D days (never-played songs included); added in the last D days;
+  rated at least N; a favourite or not. Songs match *all* or *any* of
+  them; no rules is the whole library.
+- **Order and limit:** random, most or least listened to, listened to
+  last or longest ago, added last, highest rated, by year, album, artist
+  or title; up to 1 to 5000 songs, or no limit.
+- **Worked out on the server** each time, from the index, the history and
+  the stars, and kept until one of those, the rules or the day changes. A
+  random order stays the same all day.
+- **In music apps:** read-only, like mixes. Their `changed` is the later of
+  their last edit and their songs' last change, so apps fetch them again
+  when what they hold changes. Their name and comment can be changed from
+  an app; their songs can't (error 50).
+- **In the web UI:** made and changed in a dialog that shows what the rules
+  pick as they change; a smart playlist can be saved as a plain one, as it
+  is now.
+
+## Lyrics
+
+- **Where from:** an `.lrc` file named after the song in its folder (case
+  aside), then the song's tags: ID3 SYLT (synced) and USLT, Vorbis
+  LYRICS, MP4 ©lyr, APEv2 Lyrics, WMA WM/Lyrics. Text with LRC times is
+  synced; other text is plain lines.
+- **Read when asked:** the tags' cost a couple of ranged reads, as a full
+  cover does. Nothing is stored (the snapshot has a size limit); the last
+  8 MB of results, "none" included, are kept in memory.
+- **Shape:** OpenSubsonic's structured lyrics (`lang`, `synced`, `offset`,
+  `line` with `start` in ms), for the web player and for apps alike.
+- **Subsonic:** the `songLyrics` extension, `getLyricsBySongId`, and the
+  older `getLyrics(artist, title)`, which looks in the first three songs
+  that match and gives the words alone.
+- **Web player:** a Lyrics tab beside the queue in Now playing; synced
+  lines follow the song and seek when chosen.
+
+## Your year
+
+A page per calendar year (`/music/year/<year>`, from the Stats tab), in
+the listener's time zone: listens, time, days with music, songs and
+artists (and how many were new to you), the first song of the year, the
+longest run of days in a row, the busiest day and month, the hour and
+weekday you listen most, time per month and listens per hour, the top 100
+songs (to play or save as a playlist), top artists, albums and genres,
+each month's song, and the songs first heard that year. Totals count every
+listen; the top lists only songs still in the library.
 
 ## Mixes
 
@@ -222,7 +281,13 @@ them.
     music keeps playing while you browse files.
   - Mini bar, expanding to Now Playing with the queue: play next, add to queue,
     drag to reorder.
-  - Media Session (lock screen, media keys).
+  - A heart on the bar, in Now playing and on each queue row adds the song
+    to favourites. Stars changed in the tab are shared by every view of the
+    song, since queued songs are copies taken when queued.
+  - Media Session (lock screen, media keys). Its artwork is always set, as
+    a `data:` URL (a placeholder when the song has no cover): the OS
+    notification can't always read a tab's `blob:` URLs, and without
+    artwork it keeps showing the last picture it had, even another tab's.
   - The next two songs' starts are fetched ahead into the server's cache
     (about 30 s and 10 s), so skipping twice doesn't wait on Telegram.
   - Once a song plays, the server caches all of it, onto disk when there is
@@ -336,6 +401,7 @@ them.
   - Send album artists: #1293.
   - Make playlists importable: #1125.
   - Report Now Playing: #973.
+- **Also:** `getLyricsBySongId` and `getLyrics` (phase 6).
 - **Not included:** users, podcasts, shares, jukebox, radio. No transcoding
   for now: `maxBitRate` is ignored and the original file is sent.
   Transcoding comes after the last phase (it needs ffmpeg in the image, about
@@ -577,7 +643,22 @@ of it.
      when they were made; changing or deleting one is error 50. Similar
      songs (`getSimilarSongs`, and "Play similar songs" in a song's menu
      in the web UI) use the scorer above.
-6. **Later:** smart playlists, lyrics (`songLyrics`), Your year.
+6. **Smart playlists, lyrics, Your year (built).** As described in
+   [Smart playlists](#smart-playlists), [Lyrics](#lyrics) and
+   [Your year](#your-year). As built:
+   - Rules are checked on the server (`smart.check`) and kept with only
+     the keys each uses. `POST .../playlists/preview` tries rules without
+     saving them. Adding, moving or removing songs of a smart playlist is
+     refused (400 in the web API, error 50 in Subsonic), and
+     "Add to playlist" leaves them out.
+   - A smart playlist's songs are kept per playlist in memory; "when they
+     last changed" starts again at a restart, so apps fetch them once more
+     then.
+   - Lyrics aren't saved anywhere: a restart reads them again from
+     Telegram when asked. A Telegram failure isn't kept as "no lyrics".
+   - Your year takes the listener's offset now for the whole year, so a
+     summer-time change can move a listen near midnight by a day.
+   - Not tried against real apps' lyrics views yet: only the API's tests.
 7. **After that:** optional ffmpeg transcoding.
 
 Each phase adds tests in `backend/tests/` and updates `docs/`.

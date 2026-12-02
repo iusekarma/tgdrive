@@ -23,6 +23,8 @@ from . import crypto
 from .storage import Drive, Storage
 from .transport import Wait, on_wait
 
+SEND_GAP = 3.0   # least seconds between rewritten pieces sent
+
 log = logging.getLogger("tgdrive.reformat")
 
 
@@ -159,12 +161,12 @@ class Reformatter:
         if job.todo and not job.running:
             job.task = asyncio.create_task(self._run(job))
 
-    async def _do(self, job: ReformatJob, item: _Item) -> None:
+    async def _do(self, job: ReformatJob, item: _Item, fetched=None) -> None:
         """Rewrites one item and counts what happened to its pieces."""
         if item.kind == "chunk":
             node_id, idx = item.ref
             try:
-                changed = await self.store.reformat_chunk(job.keys[node_id], node_id, idx)
+                changed = await self.store.reformat_chunk(job.keys[node_id], node_id, idx, fetched)
             except crypto.BadKey:
                 log.error("chunk %d of %s failed its integrity check; left as it is", idx, node_id)
                 job.failed += 1
@@ -174,33 +176,58 @@ class Reformatter:
             else:
                 job.skipped += 1
             return
-        rewritten, failed = await self.store.reformat_pack(item.ref, item.keys)
+        rewritten, failed = await self.store.reformat_pack(item.ref, item.keys, fetched)
         job.done += rewritten
         job.failed += failed
         job.skipped += max(0, item.pieces - rewritten - failed)
 
     async def _run(self, job: ReformatJob) -> None:
-        while job.todo and not job.paused:
-            item = job.todo[0]
-            token = on_wait.set(job.waiting)
-            try:
-                await self._do(job, item)
-            except Exception as e:
-                log.warning("could not rewrite %s %s", item.kind, item.ref, exc_info=True)
-                job.error = f"Telegram didn't take the rewritten piece: {e}"
-                job.paused = True
-                return   # this item stays first, for resume
-            finally:
-                on_wait.reset(token)
-                job.wait = None
-            if not job.todo or job.todo[0] is not item:
-                break   # cancelled meanwhile
-            job.todo.popleft()
-            if item.kind == "chunk":
-                node_id = item.ref[0]
-                job.left[node_id] -= 1
-                if job.left[node_id] <= 0:
-                    del job.left[node_id]
-                    job.keys.pop(node_id, None)
-        if not job.todo:
-            job.keys.clear()
+        """One message is sent while the next is downloaded, so the two don't
+        take turns. Only one is fetched ahead, as each is held whole."""
+        ahead: tuple[_Item, asyncio.Task] | None = None
+        last_send = 0.0
+        try:
+            while job.todo and not job.paused:
+                item = job.todo[0]
+                token = on_wait.set(job.waiting)
+                try:
+                    if ahead is not None and ahead[0] is not item:
+                        ahead[1].cancel()   # the queue changed under it
+                        ahead = None
+                    if ahead is None:
+                        ahead = (item, asyncio.create_task(self.store.fetch_legacy(item.kind, item.ref)))
+                    fetched = await ahead[1]
+                    ahead = None
+                    if len(job.todo) > 1:
+                        nxt = job.todo[1]
+                        ahead = (nxt, asyncio.create_task(self.store.fetch_legacy(nxt.kind, nxt.ref)))
+                    # Telegram allows about 20 messages a minute to one chat.
+                    pause = last_send + SEND_GAP - time.monotonic()
+                    if pause > 0:
+                        await asyncio.sleep(pause)
+                    try:
+                        await self._do(job, item, fetched)
+                    except Exception as e:
+                        log.warning("could not rewrite %s %s", item.kind, item.ref, exc_info=True)
+                        job.error = f"Telegram didn't take the rewritten piece: {e}"
+                        job.paused = True
+                        return   # this item stays first, for resume
+                    finally:
+                        last_send = time.monotonic()
+                finally:
+                    on_wait.reset(token)
+                    job.wait = None
+                if not job.todo or job.todo[0] is not item:
+                    break   # cancelled meanwhile
+                job.todo.popleft()
+                if item.kind == "chunk":
+                    node_id = item.ref[0]
+                    job.left[node_id] -= 1
+                    if job.left[node_id] <= 0:
+                        del job.left[node_id]
+                        job.keys.pop(node_id, None)
+            if not job.todo:
+                job.keys.clear()
+        finally:
+            if ahead is not None:
+                ahead[1].cancel()

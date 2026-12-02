@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Download, Heart, ListMinus, Pencil, Play, Plus, Trash2, Upload } from "lucide-react";
+import { CopyPlus, Download, Heart, ListMinus, Pencil, Play, Plus, Sparkles, Trash2, Upload } from "lucide-react";
 import { useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
@@ -11,6 +11,7 @@ import { musicUrl, playlistUrl, queueUrl } from "./links";
 import { useRefreshMarks } from "./marks";
 import { AlbumTile, ArtistTile, Back, Empty, Grid, Heading, Hero, HERO_ART, More, Mosaic, PlayButtons, plural } from "./pieces";
 import { usePlayer } from "./player";
+import { describeRules, SmartPlaylistDialog } from "./SmartDialog";
 import { SongList } from "./SongList";
 
 // Playlists, favourites and queues: the songs you gather yourself.
@@ -91,7 +92,7 @@ function ImportReport({ drive, report, onClose }: { drive: string; report: Playl
 export function PlaylistsView({ drive }: { drive: string }) {
   const lists = useQuery({ queryKey: ["music", drive, "playlists"], queryFn: () => api.playlists(drive) });
   const starred = useQuery({ queryKey: ["music", drive, "starred"], queryFn: () => api.starred(drive) });
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState<"manual" | "smart" | null>(null);
   const [report, setReport] = useState<PlaylistImport | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const file = useRef<HTMLInputElement>(null);
@@ -119,7 +120,11 @@ export function PlaylistsView({ drive }: { drive: string }) {
             <Upload size={14} aria-hidden="true" />
             Import M3U
           </Button>
-          <Button size="sm" variant="primary" onClick={() => setCreating(true)}>
+          <Button size="sm" onClick={() => setCreating("smart")} title="A playlist whose songs are picked by rules: a genre, years, how often you listen…">
+            <Sparkles size={14} aria-hidden="true" />
+            New smart playlist
+          </Button>
+          <Button size="sm" variant="primary" onClick={() => setCreating("manual")}>
             <Plus size={14} aria-hidden="true" />
             New playlist
           </Button>
@@ -146,14 +151,20 @@ export function PlaylistsView({ drive }: { drive: string }) {
           <p className="truncate text-xs text-muted">{starred.data ? plural(favourites.length, "song") : " "}</p>
         </Link>
         {list.map((p) => (
-          <Link key={p.id} to={playlistUrl(drive, p.id)} className="group min-w-0" title={p.name}>
+          <Link key={p.id} to={playlistUrl(drive, p.id)} className="group relative min-w-0" title={p.name}>
             <Mosaic drive={drive} covers={p.covers} className="aspect-square w-full shadow-sm transition-transform group-hover:-translate-y-0.5" />
+            {p.kind === "smart" && (
+              <span className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-surface/90 text-accent shadow-sm transition-transform group-hover:-translate-y-0.5" title="Smart playlist">
+                <Sparkles size={14} aria-label="Smart playlist" />
+              </span>
+            )}
             <p className="mt-2 truncate text-sm font-medium">{p.name}</p>
             <p className="truncate text-xs text-muted">{plural(p.songs, "song")}</p>
           </Link>
         ))}
       </Grid>
-      {creating && <PlaylistDialog drive={drive} onClose={() => setCreating(false)} />}
+      {creating === "manual" && <PlaylistDialog drive={drive} onClose={() => setCreating(null)} />}
+      {creating === "smart" && <SmartPlaylistDialog drive={drive} onClose={() => setCreating(null)} />}
       {report && <ImportReport drive={drive} report={report} onClose={() => setReport(null)} />}
     </>
   );
@@ -165,6 +176,7 @@ export function PlaylistView({ drive, id }: { drive: string; id: string }) {
   const playlist = useQuery({ queryKey: key, queryFn: () => api.playlist(drive, id) });
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const navigate = useNavigate();
   const refresh = useRefreshMarks(drive);
@@ -172,6 +184,7 @@ export function PlaylistView({ drive, id }: { drive: string; id: string }) {
   if (playlist.error) return <Empty>{playlist.error.message}</Empty>;
   if (!playlist.data) return <Empty>Loading…</Empty>;
   const p = playlist.data;
+  const isSmart = p.kind === "smart" && !!p.rules;
   const source = `playlist ${p.name}`;
 
   /** Saves a new order (or fewer songs), showing it straight away. */
@@ -195,11 +208,12 @@ export function PlaylistView({ drive, id }: { drive: string; id: string }) {
       <Back to={musicUrl(drive, "playlists")}>Playlists</Back>
       <Hero
         art={<Mosaic drive={drive} covers={p.covers} className={HERO_ART} rounded="rounded-2xl" />}
-        eyebrow="Playlist"
+        eyebrow={isSmart ? "Smart playlist" : "Playlist"}
         title={p.name}
         facts={
           <>
             {p.comment && <p className="mb-1 whitespace-pre-line text-ink">{p.comment}</p>}
+            {isSmart && <p className="mb-1 text-ink">{describeRules(p.rules!)}</p>}
             <p>
               {facts(plural(p.songs, "song"), p.duration ? formatDuration(p.duration) : null)}
               {p.missing > 0 && <span title="Their files have left the library's folders"> · {plural(p.missing, "song")} not in the library</span>}
@@ -209,9 +223,14 @@ export function PlaylistView({ drive, id }: { drive: string; id: string }) {
       >
         <div className="flex flex-wrap items-center gap-2">
           {p.tracks.length > 0 && <PlayButtons drive={drive} source={source} songs={async () => p.tracks} />}
-          <button type="button" onClick={() => setEditing(true)} title="Edit" aria-label="Edit playlist" className={ICON_BUTTON}>
+          <button type="button" onClick={() => setEditing(true)} title={isSmart ? "Edit name and rules" : "Edit"} aria-label="Edit playlist" className={ICON_BUTTON}>
             <Pencil size={16} aria-hidden="true" />
           </button>
+          {isSmart && p.tracks.length > 0 && (
+            <button type="button" onClick={() => setSaving(true)} title="Save these songs as a playlist that no longer changes" aria-label="Save as a playlist" className={ICON_BUTTON}>
+              <CopyPlus size={16} aria-hidden="true" />
+            </button>
+          )}
           <a href={api.playlistM3uUrl(drive, id)} download title="Export as M3U" aria-label="Export as M3U" className={ICON_BUTTON}>
             <Download size={16} aria-hidden="true" />
           </a>
@@ -222,7 +241,9 @@ export function PlaylistView({ drive, id }: { drive: string; id: string }) {
       </Hero>
       {error && <div className="mb-4"><ErrorNote>{error}</ErrorNote></div>}
       {p.tracks.length === 0 ? (
-        <Empty>No songs yet. Add some with “Add to playlist…” in a song's menu.</Empty>
+        <Empty>{isSmart ? "No songs match its rules yet." : "No songs yet. Add some with “Add to playlist…” in a song's menu."}</Empty>
+      ) : isSmart ? (
+        <SongList drive={drive} songs={p.tracks} source={source} />
       ) : (
         <SongList
           drive={drive}
@@ -247,7 +268,8 @@ export function PlaylistView({ drive, id }: { drive: string; id: string }) {
           )}
         />
       )}
-      {editing && <PlaylistDialog drive={drive} playlist={p} onClose={() => setEditing(false)} />}
+      {editing && (isSmart ? <SmartPlaylistDialog drive={drive} playlist={p} onClose={() => setEditing(false)} /> : <PlaylistDialog drive={drive} playlist={p} onClose={() => setEditing(false)} />)}
+      {saving && <SaveAsPlaylist drive={drive} name={p.name} songs={p.tracks.map((t) => t.id)} onClose={() => setSaving(false)} />}
       {deleting && (
         <Dialog title={`Delete ${p.name}?`} onClose={() => setDeleting(false)}>
           <p className="text-sm text-muted">The songs themselves stay in the drive.</p>
@@ -460,7 +482,7 @@ export function QueueView({ drive, id }: { drive: string; id: string }) {
   );
 }
 
-/** Makes a playlist of a queue's songs. */
+/** Makes a playlist of these songs: a queue's, or a smart playlist's as they are now. */
 export function SaveAsPlaylist({ drive, name: suggested, songs, onClose }: { drive: string; name: string; songs: string[]; onClose: () => void }) {
   const [name, setName] = useState(suggested);
   const { busy, error, run } = useSubmit();
@@ -482,7 +504,7 @@ export function SaveAsPlaylist({ drive, name: suggested, songs, onClose }: { dri
         }}
       >
         <Field label="Name" value={name} maxLength={200} onChange={(e) => setName(e.target.value)} autoFocus />
-        <p className="text-sm text-muted">{plural(songs.length, "song")}, in the queue's order.</p>
+        <p className="text-sm text-muted">{plural(songs.length, "song")}, in the order they are in now.</p>
         <ErrorNote>{error}</ErrorNote>
         <DialogActions>
           <Button onClick={onClose}>Cancel</Button>

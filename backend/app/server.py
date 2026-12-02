@@ -16,7 +16,7 @@ from dataclasses import asdict
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -27,10 +27,12 @@ from .backup import BackupScheduler
 from .chunkcache import DiskCache
 from .config import Config
 from .music import library as music
-from .music import mixes, namida, playlists, queues
+from .music import mixes, namida, playlists, queues, smart
+from .music import year as music_year
 from .music.access import MusicAccess
 from .music.history import SOURCES, History
 from .music.library import Library
+from .music.lyrics import Lyrics
 from .music.playlists import Favourites, Playlists
 from .music.queues import Queues
 from .music.scan import TagScanner
@@ -282,18 +284,48 @@ class Rating(BaseModel):
     rating: int = Field(ge=0, le=5)
 
 
+class SmartRule(BaseModel):
+    """One rule of a smart playlist; which keys it takes depends on its
+    `field` (see music/smart.py)."""
+    model_config = {"extra": "forbid"}
+    field: Literal[smart.FIELDS]
+    op: Literal[smart.TEXT_OPS] | None = None
+    value: Annotated[str, Field(max_length=smart.VALUE_MAX)] | bool | None = None
+    min: int | None = None
+    max: int | None = None
+    days: int | None = None
+
+
+class SmartRules(BaseModel):
+    """A smart playlist's rules: songs that match `all` of them (or `any`),
+    in `sort` order, at most `limit` (null for no limit)."""
+    model_config = {"extra": "forbid"}
+    match: Literal["all", "any"] = "all"
+    rules: list[SmartRule] = Field(default=[], max_length=smart.MAX_RULES)
+    sort: Literal[smart.SORTS] = "random"
+    desc: bool = False
+    limit: int | None = Field(default=None, ge=1, le=smart.MAX_SONGS)
+
+    def plain(self) -> dict:
+        return self.model_dump(exclude_none=True)
+
+
 class PlaylistCreate(BaseModel):
+    """A playlist of `songs`, or with `rules` a smart one."""
     model_config = {"extra": "forbid"}
     name: str = Field(min_length=1, max_length=playlists.NAME_MAX)
     comment: str | None = Field(default=None, max_length=playlists.COMMENT_MAX)
     songs: list[MusicId] = Field(default=[], max_length=playlists.MAX_ITEMS)
+    rules: SmartRules | None = None
 
 
 class PlaylistEdit(BaseModel):
-    """What is given changes; an empty or null comment removes it."""
+    """What is given changes; an empty or null comment removes it. `rules`
+    only for a smart playlist."""
     model_config = {"extra": "forbid"}
     name: str | None = Field(default=None, min_length=1, max_length=playlists.NAME_MAX)
     comment: str | None = Field(default=None, max_length=playlists.COMMENT_MAX)
+    rules: SmartRules | None = None
 
 
 class PlaylistSongs(BaseModel):
@@ -1549,14 +1581,33 @@ async def rate_music(target_id: str, body: Rating, request: Request, drive: Driv
     return Response(status_code=204)
 
 
+def _facts(request: Request, drive: Drive, index: music.Index) -> mixes.Facts:
+    """What mixes and smart playlists are made from, once per request."""
+    f = getattr(request.state, "music_facts", None)
+    if f is None:
+        f = request.state.music_facts = _mix_facts(request, drive, index, 0)
+    return f
+
+
+def _smart_songs(request: Request, drive: Drive, index: music.Index, p: playlists.Playlist) -> list[str]:
+    state = request.app.state
+    songs, _ = state.smart.songs(p.id, p.rules, _facts(request, drive, index),
+                                 (index.built_at, state.history.version, state.favourites.version))
+    return songs
+
+
 def _playlist_json(request: Request, drive: Drive, index: music.Index, p: playlists.Playlist,
                    tracks: bool = False) -> dict:
     """A playlist; `songs` counts the songs in it that are in the library now,
     `missing` the ones that aren't. With `tracks`, the songs, each with when
-    it was added (`added_at`)."""
-    here = [(s, at) for s, at in p.items if s in index.songs]
+    it was added (`added_at`). A smart playlist's songs are the ones its
+    `rules` pick now (and `added_at` is null)."""
+    if p.smart:
+        here = [(s, None) for s in _smart_songs(request, drive, index, p)]
+    else:
+        here = [(s, at) for s, at in p.items if s in index.songs]
     out = {
-        "id": p.id, "name": p.name, "comment": p.comment, "kind": p.kind,
+        "id": p.id, "name": p.name, "comment": p.comment, "kind": p.kind, "rules": p.rules,
         "created_at": p.created_at, "updated_at": p.updated_at,
         "songs": len(here), "missing": len(p.items) - len(here),
         "duration": round(sum(index.songs[s].duration or 0 for s, _ in here)),
@@ -1578,9 +1629,21 @@ async def music_playlists(request: Request, drive: Drive = Depends(unlocked_driv
 @router.post("/drives/{name}/music/playlists", status_code=201)
 async def create_playlist(body: PlaylistCreate, request: Request, drive: Drive = Depends(unlocked_drive)):
     index = _library(request, drive)
-    p = request.app.state.playlists.create(drive, body.name, body.comment, _check_songs(index, body.songs))
+    p = request.app.state.playlists.create(drive, body.name, body.comment, _check_songs(index, body.songs),
+                                           rules=body.rules and body.rules.plain())
     _music_saved(request)
     return _playlist_json(request, drive, index, p, tracks=True)
+
+
+@router.post("/drives/{name}/music/playlists/preview")
+async def preview_smart_playlist(body: SmartRules, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The songs these rules would pick, for a smart playlist being made:
+    how many, and the first 100."""
+    index = _library(request, drive)
+    found = smart.evaluate(smart.check(body.plain()), _facts(request, drive, index), seed="preview")
+    return {"songs": len(found), "duration": round(sum(index.songs[s].duration or 0 for s in found)),
+            "covers": _covers(index, found),
+            "tracks": _songs_json(request, drive, index, (index.songs[s] for s in found[:100]))}
 
 
 @router.get("/drives/{name}/music/playlists/{playlist_id}")
@@ -1593,10 +1656,11 @@ async def music_playlist(playlist_id: str, request: Request, drive: Drive = Depe
 @router.patch("/drives/{name}/music/playlists/{playlist_id}")
 async def edit_playlist(playlist_id: str, body: PlaylistEdit, request: Request,
                         drive: Drive = Depends(unlocked_drive)):
-    """Renames it, or changes its comment."""
+    """Renames it, changes its comment, or a smart playlist's rules."""
     index = _library(request, drive)
     p = request.app.state.playlists.update(drive, playlist_id, name=body.name, comment=body.comment,
-                                           clear_comment="comment" in body.model_fields_set and not body.comment)
+                                           clear_comment="comment" in body.model_fields_set and not body.comment,
+                                           rules=body.rules and body.rules.plain())
     _music_saved(request)
     return _playlist_json(request, drive, index, p, tracks=True)
 
@@ -1653,7 +1717,8 @@ async def export_playlist(playlist_id: str, request: Request, drive: Drive = Dep
     they are all in: put it in that folder and a music app finds them."""
     index = _library(request, drive)
     p = request.app.state.playlists.get(drive, playlist_id)
-    songs = [index.songs[s] for s, _ in p.items if s in index.songs]
+    ids = _smart_songs(request, drive, index, p) if p.smart else [s for s, _ in p.items]
+    songs = [index.songs[s] for s in ids if s in index.songs]
     paths = _drive_paths(request, drive, songs)
     text = playlists.export_m3u([(paths[s.id], s.duration, s.artist, s.title) for s in songs])
     filename = "".join(c if c not in '/\\\0' else "_" for c in p.name) + ".m3u8"
@@ -1890,6 +1955,52 @@ async def music_similar(song_id: str, request: Request, count: Annotated[int, Qu
     found = mixes.similar(f, [song], count)
     return {"song": _songs_json(request, drive, index, [song])[0],
             "songs": _songs_json(request, drive, index, (index.songs[s] for s in found))}
+
+
+# --- lyrics, your year -------------------------------------------------------------------------
+
+@router.get("/drives/{name}/music/lyrics/{song_id}")
+async def music_lyrics(song_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The song's lyrics, from an .lrc file next to it or its own tags (see
+    music/lyrics.py): a list, synced ones first, empty when it has none."""
+    index = _library(request, drive)
+    song = index.songs.get(song_id)
+    if song is None:
+        raise HTTPException(404, "no such song")
+    return {"lyrics": await request.app.state.lyrics.find(drive, song)}
+
+
+@router.get("/drives/{name}/music/year/{year}")
+async def music_your_year(request: Request, year: Annotated[int, Path(ge=1970, le=9999)], tz: Tz = 0,
+                          drive: Drive = Depends(unlocked_drive)):
+    """A year of listening in the listener's calendar (see music/year.py):
+    totals, each month, the hours and weekdays, the busiest day and the
+    longest run of days, what was listened to most, and the songs first
+    heard that year. `years` are the years with any listens."""
+    index = _library(request, drive)
+    _rematch(request, drive, index)
+    history: History = request.app.state.history
+    since, until = music_year.bounds(year, tz)
+    plays = sum(n for n, _ in history.totals(drive.id, since, until).values())
+    s = music_year.summary(index, history.listens(drive.id), history.days(drive.id, tz, since, until),
+                           plays, year, tz)
+    span = history.span(drive.id)
+    ids = ({sid for sid, _ in s["top_songs"]} | {sid for sid, _ in s["discoveries"]}
+           | {m["song"] for m in s["months"] if m["song"]} | ({s["first"]["song"]} if s["first"] else set()))
+    songs = {j["id"]: j for j in _songs_json(request, drive, index, (index.songs[i] for i in ids))}
+    return {
+        **s,
+        "years": list(range(music_year.local_year(span[0], tz), music_year.local_year(span[1], tz) + 1))
+        if span else [],
+        "months": [{**m, "song": songs.get(m["song"])} for m in s["months"]],
+        "first": s["first"] and {"song": songs[s["first"]["song"]], "at": s["first"]["at"]},
+        "top_songs": [{"song": songs[i], "plays": n} for i, n in s["top_songs"]],
+        "discoveries": [{"song": songs[i], "plays": n} for i, n in s["discoveries"]],
+        "top_albums": [{"album": music.album_json(index.albums[i]), "plays": n} for i, n in s["top_albums"]],
+        "top_artists": [{"artist": music.artist_json(index, index.artists[i]), "plays": n}
+                        for i, n in s["top_artists"]],
+        "top_genres": [{"genre": music.genre_json(index, index.genres[g]), "plays": n} for g, n in s["top_genres"]],
+    }
 
 
 # --- importing a Namida backup ---------------------------------------------------------------
@@ -2191,6 +2302,8 @@ async def lifespan(app: FastAPI):
     app.state.mixes = mixes.Mixes()
     app.state.rematched = {}   # drive id -> the index build its imported plays were last matched against
     app.state.covers = Covers(store)
+    app.state.smart = smart.Smart()
+    app.state.lyrics = Lyrics(store)
     try:
         yield
     finally:
