@@ -7,7 +7,7 @@ import type { Entry } from "./api";
 // viewer's stepping, keyboard moves, numbering in bulk rename) follows it too.
 
 export type SortKey = "name" | "type" | "size" | "created";
-export type Sort = { key: SortKey; desc: boolean; foldersFirst: boolean };
+export type Sort = { key: SortKey; desc: boolean };
 
 export const SORT_LABELS: Record<SortKey, string> = {
   name: "Name",
@@ -19,7 +19,7 @@ export const SORT_LABELS: Record<SortKey, string> = {
 /** Name A→Z, size and date newest/largest first: what people usually want on first click. */
 export const FIRST_DESC: Record<SortKey, boolean> = { name: false, type: false, size: true, created: true };
 
-export const DEFAULT_SORT: Sort = { key: "name", desc: false, foldersFirst: true };
+export const DEFAULT_SORT: Sort = { key: "name", desc: false };
 
 // Natural order: "2.jpg" before "10.jpg", case and accents ignored.
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -42,11 +42,11 @@ function compareBy(key: SortKey, a: Entry, b: Entry): number {
   }
 }
 
-/** A sorted copy. Ties fall back to the name, then to the exact name, so the order is stable. */
+/** A sorted copy, folders always before files. Ties fall back to the name, then to the exact name, so the order is stable. */
 export function sortEntries(entries: Entry[], sort: Sort): Entry[] {
   const dir = sort.desc ? -1 : 1;
   return [...entries].sort((a, b) => {
-    if (sort.foldersFirst && a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
+    if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
     const byKey = compareBy(sort.key, a, b) * dir;
     if (byKey) return byKey;
     const byName = collator.compare(a.name, b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
@@ -61,7 +61,7 @@ export function useSavedSort(): [Sort, (sort: Sort) => void] {
   const [sort, setSort] = useState<Sort>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(KEY) ?? "null") as Partial<Sort> | null;
-      if (saved && saved.key && saved.key in SORT_LABELS) return { ...DEFAULT_SORT, ...saved };
+      if (saved && saved.key && saved.key in SORT_LABELS) return { key: saved.key, desc: !!saved.desc };
     } catch {
       /* unreadable: the default */
     }

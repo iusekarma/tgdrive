@@ -16,6 +16,7 @@
     "@mediabunny/dts": "^1.66.4",
     "@mediabunny/truehd": "^1.66.4",
     "@tanstack/react-query": "^5.60.0",
+    "highlight.js": "^11.12.0",
     "lucide-react": "^0.469.0",
     "mediabunny": "^1.66.4",
     "mpegts.js": "^1.8.2",

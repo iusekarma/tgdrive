@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, GalleryThumbnails, Download, File as FileIcon, Film, Folder, Image as ImageIcon, Images, Info, List,
-  Lock, Music, Play, RectangleVertical, Rows2, Scaling, StretchHorizontal, X,
+  Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, GalleryThumbnails, Download, File as FileIcon, FileArchive, FileText, Film, Folder, Image as ImageIcon, Images, Info, List,
+  Lock, Music, Play, RectangleVertical, Rows2, Scaling, StretchHorizontal, X, type LucideIcon,
 } from "lucide-react";
 import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
@@ -11,6 +11,7 @@ import {
 import { api, type Entry, type FileInfo, type SongInfo } from "../api";
 import { seconds, useFileInfo, useLearn } from "../fileinfo";
 import { formatDate, formatSize, isConvertedImage, isTransportStream, previewKind } from "../format";
+import { highlightCode } from "../highlight";
 import { useSavedFlag } from "../saved";
 import { cachedThumbnail, frameTime, hasThumbnail, loadThumbnail, useThumbnailVersion, sendFrame, sendPdfPage, sendPicture, sendVideoFrame } from "../thumbs";
 import { byName, junk, listZip, pageType, readZipEntry, zipEntryStart, type ZipEntry } from "../zip";
@@ -143,7 +144,7 @@ function Unplayable({ what }: { what: string }) {
 
 const TEXT_PREVIEW_LIMIT = 512 * 1024;
 
-function TextPreview({ url, size }: { url: string; size: number }) {
+function TextPreview({ url, name, size }: { url: string; name: string; size: number }) {
   const [text, setText] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(0);
@@ -169,14 +170,40 @@ function TextPreview({ url, size }: { url: string; size: number }) {
 
   if (failed) return <p className="text-sm text-white/75">This file couldn't be loaded. Try downloading it instead.</p>;
   if (text === null) return <Loading loaded={loaded} total={Math.min(size, TEXT_PREVIEW_LIMIT)} />;
+  return <TextBody name={name} text={text} cut={size > TEXT_PREVIEW_LIMIT} />;
+}
+
+/** Text as read, its code coloured. `cut`: only the first TEXT_PREVIEW_LIMIT of it is here. */
+function TextBody({ name, text, cut }: { name: string; text: string; cut: boolean }) {
+  const [html, setHtml] = useState<string | null>(null);
+
+  // Code is coloured once it's in; until then (or if that fails) it shows plain.
+  useEffect(() => {
+    setHtml(null);
+    if (!text) return;
+    let live = true;
+    highlightCode(name, text)
+      .then((h) => live && setHtml(h))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [name, text]);
+
   if (text === "") return <p className="text-sm text-white/75">This file is empty.</p>;
   return (
     <div className="flex h-full w-full flex-col">
-      <pre className="min-h-0 flex-1 overflow-auto bg-paper p-4 text-sm leading-relaxed text-ink">
-        {text}
-      </pre>
-      {size > TEXT_PREVIEW_LIMIT && (
-        <p className="px-4 py-2 text-sm text-white/75">Showing the first 512 KB. Download the file to see the rest.</p>
+      {html !== null ? (
+        <pre
+          className="min-h-0 flex-1 overflow-auto bg-paper p-4 text-sm leading-relaxed text-ink"
+          // highlight.js escapes the file's text; only its own spans are markup.
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+      ) : (
+        <pre className="min-h-0 flex-1 overflow-auto bg-paper p-4 text-sm leading-relaxed text-ink">{text}</pre>
+      )}
+      {cut && (
+        <p className="bg-paper px-4 py-2 text-sm text-muted">Showing the first 512 KB. Download the file to see the rest.</p>
       )}
     </div>
   );
@@ -275,6 +302,9 @@ function readable(entries: ZipEntry[], videos: boolean): ZipEntry[] {
 /** Rows drawn at once; a folder with more says so rather than freezing the tab. */
 const ZIP_ROWS = 2000;
 
+/** A row of the zip's list: a folder (its path) or a file. */
+type ZipRow = { dir: string } | { file: ZipEntry };
+
 function ArchivePreview({
   drive,
   entry,
@@ -294,58 +324,118 @@ function ArchivePreview({
     retry: false,
   });
   const tree = useMemo(() => buildTree(listing.data ?? []), [listing.data]);
-  const media = useMemo(() => readable(listing.data ?? [], true), [listing.data]);
-  const mediaIndex = useMemo(() => new Map(media.map((e, i) => [e, i])), [media]);
   const [here, setHere] = useState("");
+  const folder = tree.get(here) ?? tree.get("")!;
+  // Only this folder's pictures and videos, not those of the folders in it.
+  const media = useMemo(() => readable(folder.files, true), [folder]);
+  const mediaIndex = useMemo(() => new Map(media.map((e, i) => [e, i])), [media]);
+  const dirs = useMemo(() => [...folder.dirs].sort(byName), [folder]);
+  const items = useMemo(() => [...folder.files].sort((a, b) => byName(a.path, b.path)), [folder]);
+  const rows: ZipRow[] = useMemo(
+    () => [...dirs.map((dir) => ({ dir })), ...items.map((file) => ({ file }))].slice(0, ZIP_ROWS),
+    [dirs, items],
+  );
   const [gallery, setGallery] = useState(false);
   const [startAt, setStartAt] = useState<number | undefined>();
+  /** A file of the zip opened on its own (text, a PDF, audio...). */
+  const [opened, setOpened] = useState<ZipEntry | null>(null);
+  /** The keyboard's highlighted row; none until an arrow is pressed. */
+  const [cursor, setCursor] = useState(-1);
+  const rowEls = useRef<(HTMLElement | null)[]>([]);
 
-  if (listing.isPending) return <Loading label="Reading the archive's index…" />;
-  if (listing.error) return <p className="text-sm text-white/75">{listing.error.message}</p>;
+  useEffect(() => {
+    if (cursor >= 0) rowEls.current[cursor]?.scrollIntoView({ block: "nearest" });
+  }, [cursor]);
 
-  const files = listing.data.filter((e) => !e.dir);
-  if (gallery && media.length > 0) {
-    return (
-      <ZipReader
-        drive={drive}
-        archive={entry}
-        items={media}
-        initial={startAt}
-        pager={pager}
-        idle={idle}
-        extra={
-          <button
-            type="button"
-            onClick={() => setGallery(false)}
-            aria-label="Show files"
-            title="Show files"
-            className={DARK_BUTTON}
-          >
-            <List size={18} />
-          </button>
-        }
-      />
-    );
+  /** Into a folder; `from`, the folder just left, stays highlighted on the way up. */
+  function go(path: string, from?: string) {
+    setHere(path);
+    const back = from === undefined ? -1 : [...(tree.get(path)?.dirs ?? [])].sort(byName).indexOf(from);
+    setCursor(back);
   }
-
-  const total = files.reduce((sum, e) => sum + e.size, 0);
-  const packed = files.reduce((sum, e) => sum + e.compressed, 0);
-  const folder = tree.get(here) ?? tree.get("")!;
-  const dirs = [...folder.dirs].sort(byName);
-  const items = [...folder.files].sort((a, b) => byName(a.path, b.path));
-  const crumbs = here ? here.split("/") : [];
-  const rows = dirs.length + items.length;
   const open = (at?: number) => {
     setStartAt(at);
     setGallery(true);
   };
+  function activate(row: ZipRow) {
+    if ("dir" in row) return go(row.dir);
+    const at = mediaIndex.get(row.file) ?? -1;
+    if (at >= 0) open(at);
+    else setOpened(row.file);
+  }
+
+  // Up and Down move the highlight, Enter opens it, Backspace goes back up
+  // (or back to the list). Left and Right stay the viewer's, between files.
+  const keys = useRef<(e: globalThis.KeyboardEvent) => void>(() => {});
+  keys.current = (e) => {
+    if (!listing.data || e.ctrlKey || e.metaKey || !e.target || typing(e.target)) return;
+    if (gallery || opened) {
+      if (e.key !== "Backspace") return;
+      setGallery(false);
+      setOpened(null);
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (e.altKey) {
+        if (e.key === "ArrowDown" || !here) return;
+        go(parentOf(here), here);
+      } else if (rows.length > 0) {
+        const by = e.key === "ArrowDown" ? 1 : -1;
+        setCursor(cursor < 0 ? (by > 0 ? 0 : rows.length - 1) : Math.min(Math.max(cursor + by, 0), rows.length - 1));
+      }
+    } else if ((e.key === "Home" || e.key === "End") && rows.length > 0) {
+      setCursor(e.key === "Home" ? 0 : rows.length - 1);
+    } else if (e.key === "PageDown" || e.key === "PageUp") {
+      if (rows.length === 0) return;
+      setCursor(Math.min(Math.max((cursor < 0 ? 0 : cursor) + (e.key === "PageDown" ? 10 : -10), 0), rows.length - 1));
+    } else if (e.key === "Enter" && cursor >= 0 && rows[cursor]) {
+      activate(rows[cursor]);
+    } else if (e.key === "Backspace" && here) {
+      go(parentOf(here), here);
+    } else return;
+    e.preventDefault();
+  };
+  useEffect(() => {
+    const listener = (e: globalThis.KeyboardEvent) => keys.current(e);
+    document.addEventListener("keydown", listener);
+    return () => document.removeEventListener("keydown", listener);
+  }, []);
+
+  if (listing.isPending) return <Loading label="Reading the archive's index…" />;
+  if (listing.error) return <p className="text-sm text-white/75">{listing.error.message}</p>;
+
+  const toList = (
+    <button
+      type="button"
+      onClick={() => {
+        setGallery(false);
+        setOpened(null);
+      }}
+      aria-label="Show files"
+      title="Show files (Backspace)"
+      className={DARK_BUTTON}
+    >
+      <List size={18} />
+    </button>
+  );
+  if (opened) return <ZipFile drive={drive} archive={entry} item={opened} back={toList} />;
+
+  const files = listing.data.filter((e) => !e.dir);
+  if (gallery && media.length > 0) {
+    return <ZipReader drive={drive} archive={entry} items={media} initial={startAt} pager={pager} idle={idle} extra={toList} />;
+  }
+
+  const total = files.reduce((sum, e) => sum + e.size, 0);
+  const packed = files.reduce((sum, e) => sum + e.compressed, 0);
+  const crumbs = here ? here.split("/") : [];
+  const count = dirs.length + items.length;
+  const rowClass = (i: number) =>
+    `flex w-full items-center gap-3 px-4 py-2 text-left text-sm hover:bg-ink/5 ${i === cursor ? "!bg-accent/15" : ""}`;
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-paper text-ink">
       <div className="flex items-start gap-3 border-b border-line px-4 py-3">
         <div className="min-w-0 flex-1">
           <nav aria-label="Folder in archive" className="flex flex-wrap items-center gap-1 text-sm">
-            <button type="button" className="rounded px-1 py-0.5 hover:bg-ink/5" onClick={() => setHere("")}>
+            <button type="button" className="rounded px-1 py-0.5 hover:bg-ink/5" onClick={() => go("")}>
               {entry.name}
             </button>
             {crumbs.map((name, i) => (
@@ -354,7 +444,7 @@ function ArchivePreview({
                 <button
                   type="button"
                   className="rounded px-1 py-0.5 hover:bg-ink/5"
-                  onClick={() => setHere(crumbs.slice(0, i + 1).join("/"))}
+                  onClick={() => go(crumbs.slice(0, i + 1).join("/"))}
                 >
                   {name}
                 </button>
@@ -378,55 +468,128 @@ function ArchivePreview({
         )}
       </div>
       <ul className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
-        {rows === 0 && <li className="px-4 py-3 text-sm text-muted">This archive is empty.</li>}
-        {dirs.slice(0, ZIP_ROWS).map((path) => (
-          <li key={path}>
-            <button
-              type="button"
-              onClick={() => setHere(path)}
-              className="flex w-full items-center gap-3 px-4 py-2 text-left text-sm hover:bg-ink/5"
-            >
-              <Folder size={18} className="shrink-0 fill-current text-muted" aria-hidden="true" />
-              <span className="min-w-0 flex-1 truncate font-medium">{baseName(path)}</span>
-            </button>
-          </li>
-        ))}
-        {items.slice(0, Math.max(0, ZIP_ROWS - dirs.length)).map((e) => {
+        {count === 0 && <li className="px-4 py-3 text-sm text-muted">This archive is empty.</li>}
+        {rows.map((row, i) => {
+          if ("dir" in row)
+            return (
+              <li key={row.dir}>
+                <button
+                  ref={(el) => {
+                    rowEls.current[i] = el;
+                  }}
+                  type="button"
+                  onClick={() => go(row.dir)}
+                  className={rowClass(i)}
+                >
+                  <Folder size={18} className="shrink-0 fill-current text-muted" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate font-medium">{baseName(row.dir)}</span>
+                </button>
+              </li>
+            );
+          const e = row.file;
           const at = mediaIndex.get(e) ?? -1;
-          const Icon = at < 0 ? FileIcon : isZipVideo(e) ? Film : ImageIcon;
-          const row = (
-            <>
-              <Icon size={18} className="shrink-0 text-muted" aria-hidden="true" />
-              <span className="min-w-0 flex-1 truncate">{baseName(e.path)}</span>
-              {e.encrypted && <Lock size={14} className="shrink-0 text-muted" aria-label="Password protected" />}
-              <span className="hidden w-28 shrink-0 text-right text-muted sm:block">
-                {e.modified !== null && formatDate(e.modified)}
-              </span>
-              <span className="w-20 shrink-0 text-right tabular-nums text-muted">{formatSize(e.size)}</span>
-            </>
-          );
+          const Icon = at >= 0 ? (isZipVideo(e) ? Film : ImageIcon) : KIND_ICONS[previewKind(baseName(e.path), e.size) ?? ""] ?? FileIcon;
           return (
             <li key={e.path}>
-              {at < 0 ? (
-                <div className="flex items-center gap-3 px-4 py-2 text-sm">{row}</div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => open(at)}
-                  className="flex w-full items-center gap-3 px-4 py-2 text-left text-sm hover:bg-ink/5"
-                >
-                  {row}
-                </button>
-              )}
+              <button
+                ref={(el) => {
+                  rowEls.current[i] = el;
+                }}
+                type="button"
+                onClick={() => {
+                  setCursor(i);
+                  activate(row);
+                }}
+                className={rowClass(i)}
+              >
+                <Icon size={18} className="shrink-0 text-muted" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">{baseName(e.path)}</span>
+                {e.encrypted && <Lock size={14} className="shrink-0 text-muted" aria-label="Password protected" />}
+                <span className="hidden w-28 shrink-0 text-right text-muted sm:block">
+                  {e.modified !== null && formatDate(e.modified)}
+                </span>
+                <span className="w-20 shrink-0 text-right tabular-nums text-muted">{formatSize(e.size)}</span>
+              </button>
             </li>
           );
         })}
-        {rows > ZIP_ROWS && (
+        {count > ZIP_ROWS && (
           <li className="px-4 py-3 text-sm text-muted">
-            And {(rows - ZIP_ROWS).toLocaleString()} more. Download the archive to see everything.
+            And {(count - ZIP_ROWS).toLocaleString()} more. Download the archive to see everything.
           </li>
         )}
       </ul>
+    </div>
+  );
+}
+
+const KIND_ICONS: Partial<Record<string, LucideIcon>> = {
+  image: ImageIcon,
+  video: Film,
+  audio: Music,
+  text: FileText,
+  pdf: FileText,
+  archive: FileArchive,
+  comic: FileArchive,
+};
+
+/** The type a file in a zip is given, so the browser shows it as that. */
+const ZIP_FILE_TYPES: Record<string, string> = {
+  pdf: "application/pdf",
+  svg: "image/svg+xml",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  opus: "audio/ogg",
+  wav: "audio/wav",
+};
+
+/** One file of a zip opened on its own: text and code, a PDF, audio, an image
+ * the reader doesn't take. Unpacked whole in the browser (one range request),
+ * so it can also be saved from here. */
+function ZipFile({ drive, archive, item, back }: { drive: string; archive: Entry; item: ZipEntry; back: ReactNode }) {
+  const name = baseName(item.path);
+  const kind = previewKind(name, item.size);
+  const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+  const [loaded, setLoaded] = useState(0);
+  const file = useQuery({
+    queryKey: ["zipFile", drive, archive.id, item.path],
+    queryFn: async ({ signal }) => {
+      const blob = await readZipEntry(api.fileUrl(drive, archive.id), archive.size, item, ZIP_FILE_TYPES[ext] ?? "", signal, setLoaded);
+      const text = kind === "text" ? await blob.slice(0, TEXT_PREVIEW_LIMIT).text() : null;
+      return { blob, text };
+    },
+    staleTime: Infinity,
+    gcTime: 0,   // unpacked files can be large: let them go once closed
+    retry: false,
+  });
+  const src = useObjectUrl(file.data?.blob);
+
+  let body: ReactNode;
+  if (file.error) body = <Note>{file.error.message}</Note>;
+  else if (!file.data || !src) body = <Loading loaded={loaded} total={item.compressed} />;
+  else if (file.data.text !== null) body = <TextBody name={name} text={file.data.text} cut={item.size > TEXT_PREVIEW_LIMIT} />;
+  else if (kind === "pdf") body = <iframe src={src} title={name} className="h-full w-full bg-white" />;
+  else if (kind === "audio") body = <audio src={src} controls autoPlay className="w-[min(32rem,90%)]" />;
+  else if (kind === "image") body = <img src={src} alt={name} className="block h-full w-full object-contain" draggable={false} />;
+  else body = <Unplayable what="file" />;
+
+  return (
+    <div className="flex h-full w-full flex-col">
+      <div className="flex items-center gap-2 border-b border-white/10 bg-black/40 px-2 py-1.5 text-sm text-white/90">
+        {back}
+        <span className="min-w-0 flex-1 truncate" title={item.path}>
+          {item.path}
+        </span>
+        {src && (
+          <a href={src} download={name} aria-label="Download" title={`Download ${name}`} className={DARK_BUTTON}>
+            <Download size={18} />
+          </a>
+        )}
+      </div>
+      <div className="flex min-h-0 flex-1 items-center justify-center">{body}</div>
     </div>
   );
 }
@@ -1349,7 +1512,7 @@ function Stage({
       </div>
     );
   }
-  if (kind === "text") return <TextPreview url={api.fileUrl(drive, entry.id)} size={entry.size} />;
+  if (kind === "text") return <TextPreview url={api.fileUrl(drive, entry.id)} name={entry.name} size={entry.size} />;
   if (kind === "archive") return <ArchivePreview drive={drive} entry={entry} pager={pager} idle={idle} />;
   if (kind === "comic") return <ComicPreview drive={drive} entry={entry} pager={pager} idle={idle} />;
   return <Unplayable what="file" />;

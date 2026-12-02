@@ -39,7 +39,7 @@ import {
   WebDavDialog,
   type PasswordAction,
 } from "../components/driveDialogs";
-import { AddCards, AddMenu, Breadcrumbs, FilterTabs, SearchBox, SelectionBar, ShortcutsDialog } from "../components/browserBars";
+import { AddCards, AddMenu, Breadcrumbs, FilterTabs, RewriteMenuItem, SearchBox, SelectionBar, ShortcutsDialog } from "../components/browserBars";
 import { DetailsDialog, DetailsPanel } from "../components/details";
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
 import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
@@ -251,7 +251,9 @@ export default function BrowserPage() {
   /** All of the folder, or of the results. `entries` is what the tabs leave of it. */
   const everything: Entry[] = useMemo(() => {
     const raw = searching ? results : (listing.data?.entries ?? []);
-    return sort ? sortEntries(raw, sort) : raw;
+    if (sort) return sortEntries(raw, sort);
+    // By relevance: kept in the server's order, but folders still come first.
+    return [...raw.filter((e) => e.kind === "dir"), ...raw.filter((e) => e.kind !== "dir")];
   }, [searching, results, listing.data, sort]);
   const counts = useMemo(() => countCategories(everything), [everything]);
   // The last of its kind may have been deleted, or moved.
@@ -771,15 +773,14 @@ export default function BrowserPage() {
                 </MenuItem>
               )}
               {hasLegacy && (
-                <MenuItem
+                <RewriteMenuItem
+                  drive={drive}
+                  entries={[entry]}
                   onSelect={() => {
                     closeMenu();
                     void rewrite([entry]);
                   }}
-                >
-                  <Layers size={16} />
-                  Rewrite in new format
-                </MenuItem>
+                />
               )}
               <MenuItem onSelect={pick({ type: "rename", entry })}>
                 <Pencil size={16} />

@@ -28,6 +28,9 @@ const KINDS: Record<PreviewKind, string[]> = {
   text: [
     "txt", "md", "json", "csv", "log", "yml", "yaml", "toml", "ini", "conf", "xml", "html", "css",
     "js", "tsx", "jsx", "py", "sh", "sql", "c", "h", "cpp", "java", "go", "rs",
+    "mjs", "cjs", "mts", "cts", "htm", "scss", "less", "vue", "svelte", "rb", "php", "cs", "kt", "kts",
+    "swift", "lua", "pl", "r", "bash", "zsh", "fish", "ps1", "bat", "hpp", "cc", "cxx", "m", "scala",
+    "dart", "diff", "patch", "graphql", "gql", "proto", "cfg", "env", "gradle",
   ],
   // Zip-based formats, whose contents can be listed from the end of the file.
   archive: ["zip", "jar", "apk"],

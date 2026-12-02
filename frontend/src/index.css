@@ -154,3 +154,64 @@
     transition-duration: 1ms !important;
   }
 }
+
+/* Code in the viewer (highlight.js classes). Light, then dark, like the theme. */
+.hljs-comment,
+.hljs-quote,
+.hljs-meta {
+  color: var(--muted);
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-doctag,
+.hljs-section {
+  color: light-dark(#a3268a, #e08bd4);
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-template-tag,
+.hljs-symbol {
+  color: light-dark(#2d7a2a, #9ad18b);
+}
+.hljs-number,
+.hljs-bullet,
+.hljs-link {
+  color: light-dark(#a1540c, #f2ad6c);
+}
+.hljs-title,
+.hljs-title.function_,
+.hljs-selector-id,
+.hljs-selector-class {
+  color: light-dark(#1769ad, #74bdf5);
+}
+.hljs-type,
+.hljs-built_in,
+.hljs-title.class_,
+.hljs-class .hljs-title {
+  color: light-dark(#8a6118, #dfb262);
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-property,
+.hljs-name,
+.hljs-tag {
+  color: light-dark(#b0342a, #f28b80);
+}
+.hljs-params,
+.hljs-subst {
+  color: var(--ink);
+}
+.hljs-deletion {
+  color: var(--danger);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
+}
