@@ -191,6 +191,24 @@ class SegmentedReadTest(StoreCase):
         self.assertEqual(self.transport.streams, [(msg, 0, 3 * STRIDE)])
         self.assertEqual(self.transport.gets, [])
 
+    async def test_reads_ask_a_window_at_a_time(self):
+        data = os.urandom(CHUNK)
+        nid = await self.upload("f", data)
+        msg = self.rows(nid)[0]["message_id"]
+        length = crypto.sealed_size(2, CHUNK)
+        with mock.patch("app.storage.RANGE_WINDOW", STRIDE):
+            # A player that reads a little after a seek and goes away: one window asked, not the rest of the chunk.
+            self.transport.streams.clear()
+            self.transport.piece = STRIDE
+            stream = self.store.download(self.drive, nid, 10)
+            self.assertEqual(await anext(stream), data[10:SEG])
+            await stream.aclose()
+            self.assertEqual(self.transport.streams, [(msg, 0, STRIDE)])
+            # Reading on: each window twice the last, to the chunk's end.
+            self.transport.streams.clear()
+            self.assertEqual(await self.read(nid, 10), data[10:])
+            self.assertEqual(self.transport.streams, [(msg, 0, STRIDE), (msg, STRIDE, 3 * STRIDE), (msg, 3 * STRIDE, length)])
+
     async def test_pieces_go_out_before_the_chunk_has_arrived(self):
         data = os.urandom(CHUNK)
         nid = await self.upload("f", data)

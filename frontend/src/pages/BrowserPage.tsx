@@ -60,6 +60,7 @@ import {
   canSheet, checkOldFormat, doneWaiting, FIRST_LEVELS, forgetSheets, isOldFormat, makeSheets, rewrittenVideos,
   sheetsAfterRewrite, useWaitingForRewrite, type Waiting,
 } from "../sheets";
+import { startMeasuring, useDebug } from "../debug";
 import { DEFAULT_SORT, sortByColumn, sortEntries, useSavedSort, type Sort } from "../sorting";
 import { driveUrl, formatSize, previewKind } from "../format";
 import {
@@ -136,6 +137,7 @@ export default function BrowserPage() {
 
   const [open, setOpen] = useState<Open>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const debug = useDebug();
   /** The last bulk rename, until something else happens, so it can be undone. */
   const [undoable, setUndoable] = useState<Renamed[] | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -232,7 +234,8 @@ export default function BrowserPage() {
   }, [drive, queryClient]);
 
   // Making a folder's thumbnails or video previews, or reading its songs' tags, a few files at a time. Leaving the folder stops it.
-  const [making, setMaking] = useState<{ what: string; Icon: LucideIcon; done: number; total: number } | null>(null);
+  // `progress` is files finished plus how far along those being worked on are, out of `total`.
+  const [making, setMaking] = useState<{ what: string; Icon: LucideIcon; done: number; total: number; progress: number } | null>(null);
   const makingRun = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -581,7 +584,8 @@ export default function BrowserPage() {
     what: string;
     Icon: LucideIcon;
     /** Works on one file; "bare" when it has nothing to give (no cover art, no tags). */
-    step: (entry: Entry, signal: AbortSignal) => Promise<Outcome>;
+    /** `progress` says how far along the file is, 0 to 1, for files that take a while. */
+    step: (entry: Entry, signal: AbortSignal, progress: (fraction: number) => void) => Promise<Outcome>;
     notes: (failed: number, bare: number, total: number) => string[];
   };
 
@@ -615,17 +619,23 @@ export default function BrowserPage() {
     ],
   };
 
-  /** A video's first levels of preview sheets, from the server's copy. One in
+  /** A video's first levels of preview sheets, from the server's copy: at the
+   * keyframes nearest each moment, or `exact`ly at them, which costs more. One in
    * the old format is left for when it is rewritten: each frame would cost a
    * whole piece of it from Telegram. */
-  const PREVIEWS: Job = {
-    what: "Making video previews",
+  const previewJob = (exact: boolean): Job => ({
+    what: exact ? "Making exact video previews" : "Making video previews",
     Icon: Film,
-    step: (entry, signal) =>
+    step: (entry, signal, progress) =>
       inMakeLane(async (): Promise<Outcome> => {
         if (signal.aborted) return "failed";
         if (await checkOldFormat(drive, entry)) return "bare";
-        const info = await makeSheets(drive, entry.id, api.fileUrl(drive, entry.id, true), { upTo: FIRST_LEVELS, signal });
+        const info = await makeSheets(drive, entry.id, api.fileUrl(drive, entry.id, true), {
+          upTo: FIRST_LEVELS,
+          exact,
+          signal,
+          onProgress: progress,
+        });
         if (!info) return "failed";
         queryClient.setQueryData(infoKey(drive, entry.id), info);
         refreshSoon(queryClient, drive);
@@ -636,7 +646,8 @@ export default function BrowserPage() {
       bare === 1 ? "1 video is stored in the old format: it gets its preview once it's rewritten." : "",
       bare > 1 ? `${bare} videos are stored in the old format: they get their previews once they're rewritten.` : "",
     ],
-  };
+  });
+  const PREVIEWS = previewJob(false);
 
   /** Starts a run, unless one is going. Leaving the folder or Stop aborts it. */
   function startRun(job: Job, what = job.what): AbortController | null {
@@ -644,7 +655,7 @@ export default function BrowserPage() {
     const run = new AbortController();
     makingRun.current = run;
     setNotice(null);
-    setMaking({ what, Icon: job.Icon, done: 0, total: 0 });
+    setMaking({ what, Icon: job.Icon, done: 0, total: 0, progress: 0 });
     return run;
   }
 
@@ -657,23 +668,39 @@ export default function BrowserPage() {
 
   /** A few files at a time, so Telegram and the browser's connections stay free for browsing. */
   async function work(job: Job, todo: Entry[], run: AbortController) {
+    // With TGDRIVE_DEBUG, what the run took and moved is said when it's over.
+    const measured = debug ? await startMeasuring(drive, todo.map((e) => e.id)) : null;
+    if (run.signal.aborted) return;
     const total = todo.length;
     const count = { done: 0, bare: 0, failed: 0 };
     let finished = 0;
-    setMaking({ what: job.what, Icon: job.Icon, done: 0, total });
+    // How far along each file being worked on is.
+    const partly = new Map<string, number>();
+    const show = () => {
+      if (run.signal.aborted) return;
+      const progress = finished + [...partly.values()].reduce((a, b) => a + b, 0);
+      setMaking({ what: job.what, Icon: job.Icon, done: finished, total, progress });
+    };
+    show();
     const rest = todo.values();   // shared: each worker takes the next file
     async function worker() {
       for (const entry of rest) {
         if (run.signal.aborted) return;
-        const outcome = await job.step(entry, run.signal);
+        const outcome = await job.step(entry, run.signal, (fraction) => {
+          partly.set(entry.id, Math.min(1, Math.max(0, fraction)));
+          show();
+        });
+        partly.delete(entry.id);
         if (run.signal.aborted) return;
         count[outcome] += 1;
         finished += 1;
-        setMaking({ what: job.what, Icon: job.Icon, done: finished, total });
+        show();
       }
     }
     await Promise.all(Array.from({ length: MAKE_PARALLEL }, worker));
-    endRun(run, job.notes(count.failed, count.bare, total).filter(Boolean).join(" ") || undefined);
+    const notes = job.notes(count.failed, count.bare, total).filter(Boolean);
+    if (measured && !run.signal.aborted) notes.push(await measured(total));
+    endRun(run, notes.join(" ") || undefined);
   }
 
   function runHere(job: Job, todo: Entry[]) {
@@ -739,7 +766,7 @@ export default function BrowserPage() {
   }
 
   /** Throws a video's preview sheets away and makes its first levels again. */
-  async function remakePreview(entry: Entry) {
+  async function remakePreview(entry: Entry, exact = false) {
     setNotice(null);
     try {
       await api.deleteSheets(drive, entry.id);
@@ -753,7 +780,7 @@ export default function BrowserPage() {
       const { sheets: _gone, ...rest } = old;
       return rest;
     });
-    runHere(PREVIEWS, [{ ...entry, sheet: false }]);
+    runHere(exact ? previewJob(true) : PREVIEWS, [{ ...entry, sheet: false }]);
   }
 
   // Videos asked to be rewritten get their previews once no rewrite is running:
@@ -878,6 +905,17 @@ export default function BrowserPage() {
                 >
                   <Film size={16} />
                   {entry.sheet ? "Regenerate video preview" : "Make video preview"}
+                </MenuItem>
+              )}
+              {canSheet(entry) && !making && (
+                <MenuItem
+                  onSelect={() => {
+                    closeMenu();
+                    void remakePreview(entry, true);
+                  }}
+                >
+                  <Film size={16} />
+                  {entry.sheet ? "Regenerate exact video preview" : "Make exact video preview"}
                 </MenuItem>
               )}
               {hasLegacy && (
@@ -1267,7 +1305,7 @@ export default function BrowserPage() {
                 >
                   <span
                     className="block h-full rounded-full bg-accent transition-[width]"
-                    style={{ width: `${(making.done / making.total) * 100}%` }}
+                    style={{ width: `${(making.progress / making.total) * 100}%` }}
                   />
                 </span>
               )}

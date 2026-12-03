@@ -167,6 +167,12 @@ async def _rechunk(source: AsyncIterator[bytes], size: int) -> AsyncIterator[tup
 #: than asking Telegram for its own range: a shorter wait than a new request.
 FETCH_NEAR = 2 * 1024 * 1024
 
+#: A ranged read asks the transport for this much at first, and twice as much
+#: each time the reader gets through it. Asking for the rest of the chunk at
+#: once cost whole chunks: a player reads a little after each seek and goes
+#: away, and by then Telegram has sent much of what was asked.
+RANGE_WINDOW = 512 * 1024
+
 
 class _Fetch:
     """One chunk's encrypted bytes on their way from the transport, shared:
@@ -1230,9 +1236,9 @@ class Storage:
             if a < len(head):
                 # Its start was fetched ahead: that goes out at once, the rest streams in behind.
                 source = (_just(head[a:b]) if b <= len(head)
-                          else _chain(_just(head[a:]), self.transport.stream(ref, offset + len(head), offset + b)))
+                          else _chain(_just(head[a:]), self._windowed(ref, offset + len(head), offset + b)))
             else:
-                source = self.transport.stream(ref, offset + a, offset + b)
+                source = self._windowed(ref, offset + a, offset + b)
             if a == 0 and b == length and length <= self.blob_cache_bytes:
                 keep = []   # the whole chunk is coming anyway: keep it for the next reader
 
@@ -1256,6 +1262,26 @@ class Storage:
             raise crypto.BadKey("chunk is shorter than recorded")
         if keep is not None:
             self._remember_blob(key, b"".join(keep))
+
+    async def _windowed(self, ref: BlobRef, start: int, end: int) -> AsyncIterator[bytes]:
+        """Bytes [start, end) of the blob, asked of the transport a window at a
+        time (see RANGE_WINDOW), the next only once the reader has taken the
+        last: a reader that stops early leaves at most one window unread."""
+        if not self.transport.ranges:   # it would fetch the whole blob for every window
+            async with contextlib.aclosing(self.transport.stream(ref, start, end)) as pieces:
+                async for piece in pieces:
+                    yield piece
+            return
+        pos, size = start, RANGE_WINDOW
+        while pos < end:
+            stop = min(pos + size, end)
+            async with contextlib.aclosing(self.transport.stream(ref, pos, stop)) as pieces:
+                async for piece in pieces:
+                    pos += len(piece)
+                    yield piece
+            if pos < stop:
+                return   # came back short: the reader finds the chunk shorter than recorded
+            size *= 2
 
     # --- the chunk cache ------------------------------------------------------
     #
@@ -1616,6 +1642,16 @@ class Storage:
             (node_id, node_id)).fetchone()[0]
         return {"chunks": total["chunks"], "legacy": total["legacy"], "messages": total["messages"],
                 "packed": total["packed"] == 1, "waiting": total["waiting"] == 1, "shared": shared}
+
+    def chunk_messages(self, drive: Drive, node_ids: list[str]) -> tuple[list[str], set[tuple[str, int]]]:
+        """The files among and under the given items, and the Telegram
+        messages their chunks are in (a pack once). Reads only the database."""
+        prefix, files, params = self._files_in(drive, node_ids)
+        ids = [r[0] for r in self.conn.execute(f"{prefix}SELECT n.id {files}", params)]
+        messages = {(str(r[0]), int(r[1])) for r in self.conn.execute(
+            f"{prefix}SELECT DISTINCT c.chat_id, c.message_id FROM chunks c "
+            f"WHERE c.node_id IN (SELECT n.id {files})", params)}
+        return ids, messages
 
     def debug_details(self, drive: Drive, node_id: str) -> dict:
         """Everything the server knows about a node, for TGDRIVE_DEBUG: its
