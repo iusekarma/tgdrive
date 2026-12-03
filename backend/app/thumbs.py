@@ -88,6 +88,28 @@ def make(data: bytes) -> bytes:
         raise BadImage("not a readable image") from None
 
 
+SHEET_SIDE = 1024                   # a preview sheet's longest side, in pixels
+SHEET_LEVELS = 8                    # levels 0 to 7
+SHEET_PARTS = 64                    # parts 0 to 63 of a level
+
+
+def make_sheet(data: bytes) -> bytes:
+    """A video's preview sheet (a grid of frames), re-encoded as it is: the
+    browser that made it laid the frames out, so it isn't scaled."""
+    try:
+        with _open(data) as im:
+            if im.width > SHEET_SIDE or im.height > SHEET_SIDE:
+                raise BadImage("preview sheet is too large")
+            out = im.convert("RGB") if im.mode != "RGB" else im
+            buf = BytesIO()
+            out.save(buf, "WEBP", quality=72, method=4)
+            return buf.getvalue()
+    except BadImage:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError):
+        raise BadImage("not a readable image") from None
+
+
 def _exif_text(value) -> str | None:
     if isinstance(value, bytes):
         value = value.decode("ascii", "ignore")

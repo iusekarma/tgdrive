@@ -4,6 +4,7 @@ import { api, type Entry, type FileInfo } from "./api";
 import { readExif, seconds } from "./fileinfo";
 import { previewKind } from "./format";
 import { firstPage } from "./pdf/page";
+import { forgetSheets } from "./sheets";
 import { comicPages, listZip, pageType, readZipEntry, type ZipSource } from "./zip";
 
 /** Matches the server: larger images are not fetched from Telegram just to thumbnail them. */
@@ -15,6 +16,9 @@ const PARALLEL = { show: 3, make: 3 };
 const PARALLEL_ALL = 5;
 /** How many files makeThumbnail() can usefully work on at once. */
 export const MAKE_PARALLEL = PARALLEL.make;
+
+/** Runs `work`, which reads files from the server to make something of them, alongside makeThumbnail()'s. */
+export const inMakeLane = <T,>(work: () => Promise<T>): Promise<T> => slot("make", work);
 
 /** Whether asking the server for a thumbnail can succeed. */
 export function hasThumbnail(entry: Entry): boolean {
@@ -125,11 +129,12 @@ function forget(k: string) {
   cache.delete(k);
 }
 
-/** Drop decrypted thumbnails from memory, for one drive or all of them. */
+/** Drop decrypted thumbnails (and video preview sheets) from memory, for one drive or all of them. */
 export function forgetThumbnails(drive?: string) {
   for (const k of [...cache.keys()]) {
     if (drive === undefined || k.startsWith(`${drive}\n`)) forget(k);
   }
+  forgetSheets(drive);
 }
 
 // --- making them in the browser ----------------------------------------------

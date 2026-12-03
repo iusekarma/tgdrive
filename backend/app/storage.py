@@ -82,6 +82,8 @@ class Entry:
     size: int
     created_at: int
     thumb: bool = False
+    #: A video with a preview sheet (level 0 of one, at least).
+    sheet: bool = False
 
 
 @dataclass
@@ -586,8 +588,9 @@ class Storage:
             raise StorageError("not a folder")
 
     def _entry(self, drive: Drive, r: sqlite3.Row) -> Entry:
+        file = r["kind"] == "file"
         return Entry(r["id"], r["kind"], drive.keys.decrypt_name(r["id"], r["name_enc"]), r["size"],
-                     r["created_at"], r["kind"] == "file" and self.has_thumbnail(r["id"]))
+                     r["created_at"], file and self.has_thumbnail(r["id"]), file and self.has_sheet(r["id"]))
 
     def stat(self, drive: Drive, node_id: str) -> Entry:
         row = self._node(drive, node_id)
@@ -672,8 +675,9 @@ class Storage:
             while parent is not None and parent in names:  # stops at parent_id, which isn't among them
                 crumbs.append((parent, names[parent]))
                 parent = parents[parent]
+            file = r["kind"] == "file"
             entry = Entry(r["id"], r["kind"], names[r["id"]], r["size"], r["created_at"],
-                          r["kind"] == "file" and self.has_thumbnail(r["id"]))
+                          file and self.has_thumbnail(r["id"]), file and self.has_sheet(r["id"]))
             results.append((entry, above + crumbs[::-1]))
         return results, len(hits)
 
@@ -1613,6 +1617,84 @@ class Storage:
         return {"chunks": total["chunks"], "legacy": total["legacy"], "messages": total["messages"],
                 "packed": total["packed"] == 1, "waiting": total["waiting"] == 1, "shared": shared}
 
+    def debug_details(self, drive: Drive, node_id: str) -> dict:
+        """Everything the server knows about a node, for TGDRIVE_DEBUG: its
+        row, details, every chunk and where it is in Telegram and the caches,
+        its thumbnail and preview sheets. Reads only the database and what is
+        in memory or on local disk; nothing is fetched from Telegram."""
+        row = self._node(drive, node_id)
+        entry = self._entry(drive, row)
+        node = {
+            "id": row["id"], "kind": row["kind"], "name": entry.name, "parent_id": row["parent_id"],
+            "size": row["size"], "chunk_size": row["chunk_size"], "state": row["state"],
+            "created_at": row["created_at"],
+            "wrapped_key_bytes": len(row["wrapped_key"]) if row["wrapped_key"] else None,
+            "name_enc_bytes": len(row["name_enc"]),
+            "info_enc_bytes": len(row["info_enc"]) if row["info_enc"] else None,
+        }
+        out: dict = {"node": node, "path": [{"id": e.id, "name": e.name} for e in self.path(drive, row["parent_id"])]}
+        if row["kind"] == "dir":
+            out["children"] = self.conn.execute(
+                "SELECT COUNT(*) FROM nodes WHERE parent_id = ?", (node_id,)).fetchone()[0]
+            return out
+        try:
+            out["info"] = self.info(drive, node_id)
+        except Exception as e:   # a debug page should still show the rest
+            out["info_error"] = repr(e)
+        chunks = []
+        for c in self.conn.execute("SELECT * FROM chunks WHERE node_id = ? ORDER BY idx", (node_id,)):
+            key = (c["chat_id"], c["message_id"], c["pack_offset"] or 0)
+            others = self.conn.execute(
+                "SELECT COUNT(DISTINCT node_id) FROM chunks WHERE chat_id = ? AND message_id = ? AND node_id != ?",
+                (c["chat_id"], c["message_id"], node_id)).fetchone()[0]
+            chunks.append({
+                "idx": c["idx"], "format": c["format"], "size": c["size"],
+                "sealed_size": crypto.sealed_size(c["format"], c["size"]),
+                "chat_id": c["chat_id"], "message_id": c["message_id"], "file_id": c["file_id"],
+                "pack_offset": c["pack_offset"], "pack_length": c["pack_length"], "message_shared_with": others,
+                "in_memory": key in self._blobs, "on_disk": self.disk is not None and key in self.disk,
+                "fetching": key in self._fetches, "head_bytes": len(self._heads.get(key, b"")),
+                "reformat_queued": (node_id, c["idx"]) in self._reformat_pending,
+            })
+        out["chunks"] = chunks
+        out["formats"] = self.chunk_formats(drive, node_id) if row["state"] == "ready" else None
+        waiting = self._waiting.get(node_id)
+        out["waiting"] = None if waiting is None else {
+            "format": waiting.format, "size": waiting.size, "sealed_size": len(waiting.blob),
+            "path": self._waiting_path(node_id, waiting.format), "in_current_pack": waiting in self._pack,
+        }
+        out["cached_ranges"] = self.cached(drive, node_id)
+        out["upload"] = node_id in self._uploads
+
+        def slot_state(slot: str, r: sqlite3.Row | None) -> dict:
+            path = self._slot_path(slot)
+            local = path is not None and os.path.exists(path)
+            return {
+                "telegram": None if r is None else {
+                    "chat_id": r["chat_id"], "message_id": r["message_id"], "file_id": r["file_id"],
+                    "pack_offset": r["pack_offset"], "pack_length": r["pack_length"],
+                },
+                "cached": local, "cached_bytes": os.path.getsize(path) if local else None,
+                "queued": slot in self._thumb_queue,
+            }
+
+        out["thumbnail"] = slot_state(node_id, self.conn.execute(
+            "SELECT * FROM thumbs WHERE node_id = ?", (node_id,)).fetchone())
+        out["thumbnail"]["failed"] = node_id in self._thumb_failed
+        sheets = {}
+        for r in self.conn.execute("SELECT * FROM sheets WHERE node_id = ? ORDER BY level, part", (node_id,)):
+            sheets[(r["level"], r["part"])] = r
+        prefix = f"{node_id}.s"
+        for slot in self._thumb_queue:
+            if slot.startswith(prefix):
+                level, part = slot[len(prefix):].split(".")
+                sheets.setdefault((int(level), int(part)), None)
+        out["sheets"] = [
+            {"level": level, "part": part, **slot_state(self._sheet_slot(node_id, level, part), r)}
+            for (level, part), r in sorted(sheets.items())
+        ]
+        return out
+
     def file_key(self, drive: Drive, node_id: str) -> bytes:
         return self._file_key(drive, node_id)
 
@@ -1863,6 +1945,7 @@ class Storage:
         never entries that point at nothing."""
         refs: dict[tuple[str, int], BlobRef] = {}
         gone: set[str] = set()
+        slots: set[str] = set()   # their preview sheets
         with self.conn:
             for node_id in node_ids:
                 rows = self.conn.execute(
@@ -1873,16 +1956,22 @@ class Storage:
                         SELECT n.id, n.drive_id FROM sub
                         CROSS JOIN nodes n ON n.drive_id = sub.drive_id AND n.parent_id = sub.id
                     )
-                    SELECT sub.id AS node_id, c.chat_id, c.message_id, c.file_id
+                    SELECT sub.id AS node_id, c.chat_id, c.message_id, c.file_id, NULL AS slot
                     FROM sub LEFT JOIN chunks c ON c.node_id = sub.id
                     UNION ALL
-                    SELECT t.node_id, t.chat_id, t.message_id, t.file_id
+                    SELECT t.node_id, t.chat_id, t.message_id, t.file_id, NULL
                     FROM sub JOIN thumbs t ON t.node_id = sub.id
+                    UNION ALL
+                    SELECT s.node_id, s.chat_id, s.message_id, s.file_id,
+                           s.node_id || '.s' || s.level || '.' || s.part
+                    FROM sub JOIN sheets s ON s.node_id = sub.id
                     """,
                     (node_id,),
                 ).fetchall()
                 for r in rows:
                     gone.add(r["node_id"])
+                    if r["slot"] is not None:
+                        slots.add(r["slot"])
                     if r["chat_id"] is not None:
                         refs.setdefault((r["chat_id"], r["message_id"]),
                                         BlobRef(r["chat_id"], r["message_id"], r["file_id"]))
@@ -1892,6 +1981,10 @@ class Storage:
         self.version += 1
         for key in kept:
             del refs[key]
+        # Sheets not sent yet have no row, only a place in the queue.
+        slots.update(s for s in self._thumb_queue if s.split(".", 1)[0] in gone)
+        for slot in slots:
+            self._remove_slot(slot)
         for node_id in gone:
             self._unwait(node_id)
             self._remove_thumbnail(node_id)
@@ -1901,11 +1994,12 @@ class Storage:
         return list(refs.values())
 
     def _message_unused(self, key: tuple[str, int]) -> bool:
-        """Whether no chunk or thumbnail is in this message any more."""
+        """Whether no chunk, thumbnail or preview sheet is in this message any more."""
         return not self.conn.execute(
             "SELECT 1 FROM chunks WHERE chat_id = ? AND message_id = ? "
-            "UNION ALL SELECT 1 FROM thumbs WHERE chat_id = ? AND message_id = ? LIMIT 1",
-            key + key).fetchone()
+            "UNION ALL SELECT 1 FROM thumbs WHERE chat_id = ? AND message_id = ? "
+            "UNION ALL SELECT 1 FROM sheets WHERE chat_id = ? AND message_id = ? LIMIT 1",
+            key + key + key).fetchone()
 
     async def discard(self, refs: list[BlobRef]) -> None:
         """Best effort: an orphaned blob is unreadable noise, so failures are
@@ -1920,8 +2014,32 @@ class Storage:
 
     # --- thumbnails ---------------------------------------------------------
 
+    # Each cached picture has a slot: a file's id for its thumbnail, and
+    # "<id>.s<level>.<part>" for a part of a video's preview sheet. Both are
+    # cached as "<slot>.thumb" and sent in the same packs.
+
+    @staticmethod
+    def _sheet_slot(node_id: str, level: int, part: int) -> str:
+        return f"{node_id}.s{level}.{part}"
+
+    @staticmethod
+    def _slot_where(slot: str) -> tuple[str, str, tuple]:
+        """The table that says where the slot is in Telegram, and its row there."""
+        node_id, _, sheet = slot.partition(".")
+        if not sheet:
+            return "thumbs", "node_id = ?", (node_id,)
+        level, part = sheet[1:].split(".")
+        return "sheets", "node_id = ? AND level = ? AND part = ?", (node_id, int(level), int(part))
+
+    def _slot_row(self, slot: str) -> sqlite3.Row | None:
+        table, where, args = self._slot_where(slot)
+        return self.conn.execute(f"SELECT * FROM {table} WHERE {where}", args).fetchone()
+
+    def _slot_path(self, slot: str) -> str | None:
+        return os.path.join(self.thumb_dir, f"{slot}.thumb") if self.thumb_dir else None
+
     def _thumb_path(self, node_id: str) -> str | None:
-        return os.path.join(self.thumb_dir, f"{node_id}.thumb") if self.thumb_dir else None
+        return self._slot_path(node_id)
 
     def has_thumbnail(self, node_id: str) -> bool:
         path = self._thumb_path(node_id)
@@ -1930,12 +2048,15 @@ class Storage:
         return os.path.exists(path) or self.conn.execute(
             "SELECT 1 FROM thumbs WHERE node_id = ?", (node_id,)).fetchone() is not None
 
-    def _remove_thumbnail(self, node_id: str) -> None:
+    def _remove_slot(self, slot: str) -> None:
         """From the cache and the send queue; the row is the caller's."""
-        self._thumb_queue.pop(node_id, None)
-        path = self._thumb_path(node_id)
+        self._thumb_queue.pop(slot, None)
+        path = self._slot_path(slot)
         if path:
             self._unlink_thumb(path)
+
+    def _remove_thumbnail(self, node_id: str) -> None:
+        self._remove_slot(node_id)
 
     def _unlink_thumb(self, path: str) -> None:
         try:
@@ -1977,7 +2098,7 @@ class Storage:
         for path, _, _ in files:
             if self._thumb_total <= limit * 0.9:
                 break
-            if os.path.basename(path).split(".", 1)[0] not in self._thumb_queue:
+            if os.path.basename(path).removesuffix(".thumb") not in self._thumb_queue:
                 self._unlink_thumb(path)
 
     def _file_key(self, drive: Drive, node_id: str) -> bytes:
@@ -1995,6 +2116,7 @@ class Storage:
             raise StorageError("thumbnails are turned off")
         file_key = self._file_key(drive, node_id)
         webp = await asyncio.to_thread(thumbs.make, image)
+        self._file_key(drive, node_id)   # not deleted meanwhile, or the row couldn't be written
         blob = crypto.encrypt_thumbnail(file_key, node_id, webp)
         self._write_thumb(path, blob)
         self._thumb_failed.discard(node_id)
@@ -2017,14 +2139,17 @@ class Storage:
             await self.discard([old])
 
     def _forget_thumb_row(self, node_id: str) -> BlobRef | None:
-        """Deletes where the file's thumbnail was in Telegram. Returns that
+        return self._forget_slot_row(node_id)
+
+    def _forget_slot_row(self, slot: str) -> BlobRef | None:
+        """Deletes where the slot's picture was in Telegram. Returns that
         message if nothing else is in it any more, for the caller to discard."""
-        row = self.conn.execute(
-            "SELECT chat_id, message_id, file_id FROM thumbs WHERE node_id = ?", (node_id,)).fetchone()
+        row = self._slot_row(slot)
         if row is None:
             return None
+        table, where, args = self._slot_where(slot)
         with self.conn:
-            self.conn.execute("DELETE FROM thumbs WHERE node_id = ?", (node_id,))
+            self.conn.execute(f"DELETE FROM {table} WHERE {where}", args)
         self.on_change()
         if not self._message_unused((row["chat_id"], row["message_id"])):
             return None
@@ -2040,7 +2165,7 @@ class Storage:
         file_key = self._file_key(drive, node_id)
         blob = self._read_thumbnail(path)
         if blob is None:
-            blob = await self._thumb_from_pack(node_id)
+            blob = await self._from_pack(node_id)
         if blob is None:
             entry = self.stat(drive, node_id)
             if node_id in self._thumb_failed or not thumbs.can_generate(entry.name, entry.size):
@@ -2069,18 +2194,19 @@ class Storage:
                 return None
         return crypto.decrypt_thumbnail(file_key, node_id, blob)
 
-    async def _thumb_from_pack(self, node_id: str) -> bytes | None:
-        """A thumbnail missing from the cache, fetched with its whole pack;
-        the others in the pack go back in the cache too, as the folder being
-        shown usually holds them. Requests for the same pack share a fetch."""
-        row = self.conn.execute("SELECT * FROM thumbs WHERE node_id = ?", (node_id,)).fetchone()
+    async def _from_pack(self, slot: str) -> bytes | None:
+        """A thumbnail (or sheet) missing from the cache, fetched with its
+        whole pack; the others in the pack go back in the cache too, as the
+        folder being shown usually holds them. Requests for the same pack
+        share a fetch."""
+        row = self._slot_row(slot)
         if row is None:
             return None
         key = (row["chat_id"], row["message_id"])
         lock = self._thumb_pack_fetches.setdefault(key, asyncio.Lock())
         try:
             async with lock:
-                blob = self._read_thumbnail(self._thumb_path(node_id))
+                blob = self._read_thumbnail(self._slot_path(slot))
                 if blob is not None:
                     return blob   # the fetch we waited for brought it
                 try:
@@ -2090,12 +2216,14 @@ class Storage:
                     raise TransportUnavailable(f"could not fetch the thumbnail from Telegram: {e}") from e
                 # Read again: rows may have gone while the pack was fetched.
                 for r in self.conn.execute(
-                        "SELECT node_id, pack_offset, pack_length FROM thumbs WHERE chat_id = ? AND message_id = ?",
-                        key).fetchall():
+                        "SELECT node_id AS slot, pack_offset, pack_length FROM thumbs "
+                        "WHERE chat_id = ?1 AND message_id = ?2 UNION ALL "
+                        "SELECT node_id || '.s' || level || '.' || part, pack_offset, pack_length FROM sheets "
+                        "WHERE chat_id = ?1 AND message_id = ?2", key).fetchall():
                     part = pack[r["pack_offset"]:r["pack_offset"] + r["pack_length"]]
-                    if r["node_id"] == node_id:
+                    if r["slot"] == slot:
                         blob = part
-                    path = self._thumb_path(r["node_id"])
+                    path = self._slot_path(r["slot"])
                     if len(part) == r["pack_length"] and not os.path.exists(path):
                         self._write_thumb(path, part)
                 self._trim_thumbnails()
@@ -2115,7 +2243,7 @@ class Storage:
             return None
 
     def sweep_thumbnails(self) -> int:
-        """Remove thumbnails whose file no longer exists (after a restore)."""
+        """Remove thumbnails (and sheets) whose file no longer exists (after a restore)."""
         if not self.thumb_dir:
             return 0
         removed = 0
@@ -2129,12 +2257,72 @@ class Storage:
         self._trim_thumbnails()
         return removed
 
+    # --- video preview sheets ------------------------------------------------
+
+    def has_sheet(self, node_id: str) -> bool:
+        """Whether the file has level 0 of a preview sheet: in Telegram, or
+        waiting to be sent (every cached one is queued at start)."""
+        if not self.thumb_dir:
+            return False
+        return self._sheet_slot(node_id, 0, 0) in self._thumb_queue or self.conn.execute(
+            "SELECT 1 FROM sheets WHERE node_id = ? AND level = 0 AND part = 0", (node_id,)).fetchone() is not None
+
+    async def set_sheet(self, drive: Drive, node_id: str, level: int, part: int, image: bytes) -> None:
+        """Stores one part of one level of the file's preview sheet, re-encoded
+        and sealed with the file's own key, replacing any it had. Raises
+        thumbs.BadImage."""
+        slot = self._sheet_slot(node_id, level, part)
+        path = self._slot_path(slot)
+        if path is None:
+            raise StorageError("thumbnails are turned off")
+        file_key = self._file_key(drive, node_id)
+        webp = await asyncio.to_thread(thumbs.make_sheet, image)
+        self._file_key(drive, node_id)   # not deleted meanwhile, or the row couldn't be written
+        blob = crypto.encrypt_sheet(file_key, node_id, level, part, webp)
+        self._write_thumb(path, blob)
+        old = self._forget_slot_row(slot)
+        self._queue_thumb(slot, len(blob))
+        self._trim_thumbnails()
+        self.version += 1
+        if old:
+            await self.discard([old])
+
+    async def sheet(self, drive: Drive, node_id: str, level: int, part: int) -> bytes | None:
+        """One part of the file's preview sheet, or None. Raises
+        TransportUnavailable when it is only in Telegram and Telegram fails."""
+        slot = self._sheet_slot(node_id, level, part)
+        path = self._slot_path(slot)
+        if path is None:
+            return None
+        file_key = self._file_key(drive, node_id)
+        blob = self._read_thumbnail(path)
+        if blob is None:
+            blob = await self._from_pack(slot)
+        if blob is None:
+            return None
+        return crypto.decrypt_sheet(file_key, node_id, level, part, blob)
+
+    async def remove_sheets(self, drive: Drive, node_id: str) -> None:
+        """Forgets every part of the file's preview sheet, to make it afresh."""
+        self._file_key(drive, node_id)
+        slots = {r[0] for r in self.conn.execute(
+            "SELECT node_id || '.s' || level || '.' || part FROM sheets WHERE node_id = ?", (node_id,))}
+        slots.update(s for s in self._thumb_queue if s.startswith(f"{node_id}.s"))
+        refs = []
+        for slot in slots:
+            self._remove_slot(slot)
+            ref = self._forget_slot_row(slot)
+            if ref:
+                refs.append(ref)
+        self.version += 1
+        await self.discard(refs)
+
     # --- thumbnail packs ----------------------------------------------------
 
-    def _queue_thumb(self, node_id: str, size: int) -> None:
-        self._thumb_queue.pop(node_id, None)   # a replaced one goes to the back
+    def _queue_thumb(self, slot: str, size: int) -> None:
+        self._thumb_queue.pop(slot, None)   # a replaced one goes to the back
         self._thumb_generation += 1
-        self._thumb_queue[node_id] = (self._thumb_generation, size)
+        self._thumb_queue[slot] = (self._thumb_generation, size)
         if self._thumb_timer is None or self._thumb_timer.done():
             self._thumb_timer = asyncio.create_task(self._thumb_timer_loop())
 
@@ -2144,13 +2332,14 @@ class Storage:
         Telegram are sent this way too. Run it after sweep_thumbnails."""
         if not self.thumb_dir:
             return 0
-        sent = {r["node_id"] for r in self.conn.execute("SELECT node_id FROM thumbs")}
+        sent = {r[0] for r in self.conn.execute(
+            "SELECT node_id FROM thumbs UNION ALL SELECT node_id || '.s' || level || '.' || part FROM sheets")}
         found = 0
         for path, size, _ in sorted(self._thumb_files(), key=lambda f: -f[2]):
             name = os.path.basename(path)
-            node_id = name.removesuffix(".thumb")
-            if name.endswith(".thumb") and node_id not in sent and node_id not in self._thumb_queue:
-                self._queue_thumb(node_id, size)
+            slot = name.removesuffix(".thumb")
+            if name.endswith(".thumb") and slot not in sent and slot not in self._thumb_queue:
+                self._queue_thumb(slot, size)
                 found += 1
         return found
 
@@ -2175,37 +2364,44 @@ class Storage:
         """Sends the oldest waiting thumbnails that fit in one pack. When the
         transport gives up, they keep waiting and this raises."""
         async with self._thumb_send_lock:
-            items: list[tuple[str, int, int, int]] = []   # node id, generation, offset, length
+            items: list[tuple[str, int, int, int]] = []   # slot, generation, offset, length
             blobs: list[bytes] = []
             total = 0
-            for node_id, (generation, _) in list(self._thumb_queue.items()):
+            for slot, (generation, _) in list(self._thumb_queue.items()):
                 try:
-                    with open(self._thumb_path(node_id), "rb") as f:
+                    with open(self._slot_path(slot), "rb") as f:
                         blob = f.read()
                 except FileNotFoundError:
-                    self._thumb_queue.pop(node_id, None)
+                    self._thumb_queue.pop(slot, None)
                     continue
                 if items and total + len(blob) > self._thumb_pack_limit:
                     break
-                items.append((node_id, generation, total, len(blob)))
+                items.append((slot, generation, total, len(blob)))
                 blobs.append(blob)
                 total += len(blob)
             if not items:
                 return
             ref = await self.transport.put(b"".join(blobs))
             # Not deleted or replaced while it was sent.
-            rows = [(n, ref.chat_id, ref.message_id, ref.file_id, offset, length)
-                    for n, generation, offset, length in items
-                    if self._thumb_queue.get(n, (None,))[0] == generation]
-            if not rows:
+            sent = [(slot, offset, length) for slot, generation, offset, length in items
+                    if self._thumb_queue.get(slot, (None,))[0] == generation]
+            if not sent:
                 await self.discard([ref])
                 return
             with self.conn:
-                self.conn.executemany(
-                    "INSERT INTO thumbs (node_id, chat_id, message_id, file_id, pack_offset, pack_length) "
-                    "VALUES (?, ?, ?, ?, ?, ?)", rows)
-            for r in rows:
-                del self._thumb_queue[r[0]]
+                for slot, offset, length in sent:
+                    table, _, args = self._slot_where(slot)
+                    if table == "thumbs":
+                        self.conn.execute(
+                            "INSERT INTO thumbs (node_id, chat_id, message_id, file_id, pack_offset, pack_length) "
+                            "VALUES (?, ?, ?, ?, ?, ?)", (*args, ref.chat_id, ref.message_id, ref.file_id, offset, length))
+                    else:
+                        self.conn.execute(
+                            "INSERT INTO sheets (node_id, level, part, chat_id, message_id, file_id, pack_offset, "
+                            "pack_length) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (*args, ref.chat_id, ref.message_id, ref.file_id, offset, length))
+            for slot, _, _ in sent:
+                del self._thumb_queue[slot]
             self.on_change()
 
     async def flush_thumbnails(self) -> None:
@@ -2238,12 +2434,16 @@ class Storage:
     def set_info(self, drive: Drive, node_id: str, fields: dict) -> dict:
         """Merges `fields` into the file's details and returns them all."""
         merged = {**self.info(drive, node_id), **fields}
+        self.replace_info(drive, node_id, merged)
+        return merged
+
+    def replace_info(self, drive: Drive, node_id: str, info: dict) -> None:
+        """Replaces the file's details with `info`, all of them."""
         file_key = self._file_key(drive, node_id)
-        blob = crypto.encrypt_info(file_key, node_id, json.dumps(merged, separators=(",", ":")).encode())
+        blob = crypto.encrypt_info(file_key, node_id, json.dumps(info, separators=(",", ":")).encode())
         with self.conn:
             self.conn.execute("UPDATE nodes SET info_enc = ? WHERE id = ?", (blob, node_id))
         self.version += 1
-        return merged
 
     # --- database backup ----------------------------------------------------
 

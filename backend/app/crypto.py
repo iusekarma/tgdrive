@@ -316,6 +316,19 @@ def decrypt_thumbnail(file_key: bytes, node_id: str, blob: bytes) -> bytes:
     return _open(file_key, blob, b"tgdrive/thumbnail|" + node_id.encode())
 
 
+def _sheet_aad(node_id: str, level: int, part: int) -> bytes:
+    # Its place too, so one file's sheets can't be passed off as each other.
+    return f"tgdrive/sheet|{node_id}|{level}|{part}".encode()
+
+
+def encrypt_sheet(file_key: bytes, node_id: str, level: int, part: int, data: bytes) -> bytes:
+    return _seal(file_key, data, _sheet_aad(node_id, level, part))
+
+
+def decrypt_sheet(file_key: bytes, node_id: str, level: int, part: int, blob: bytes) -> bytes:
+    return _open(file_key, blob, _sheet_aad(node_id, level, part))
+
+
 # --- file details -----------------------------------------------------------
 
 def encrypt_info(file_key: bytes, node_id: str, data: bytes) -> bytes:

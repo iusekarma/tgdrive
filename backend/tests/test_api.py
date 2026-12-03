@@ -114,6 +114,28 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(c.post("/api/drives/main/delete", json={"password": "password3"}).status_code, 204)
         self.assertEqual(c.get("/api/drives").json(), [])
 
+    def test_debug_details_only_with_the_flag(self):
+        c = self.c
+        folder = c.post("/api/drives/main/folders", json={"name": "docs"}).json()
+        node = c.put("/api/drives/main/files", params={"filename": "a.bin", "parent": folder["id"]},
+                     content=os.urandom(5000)).json()
+        url = f"/api/drives/main/nodes/{node['id']}/debug"
+        self.assertEqual(c.get("/api/features").json(), {"debug": False})
+        self.assertEqual(c.get(url).status_code, 404)
+
+        self._client.app.state.cfg.debug = True
+        self.assertEqual(c.get("/api/features").json(), {"debug": True})
+        r = c.get(url)
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual((d["node"]["name"], d["node"]["size"], d["node"]["chunk_size"]), ("a.bin", 5000, 1024))
+        self.assertEqual([p["name"] for p in d["path"]], ["docs"])
+        self.assertEqual([ch["idx"] for ch in d["chunks"]], [0, 1, 2, 3, 4])
+        self.assertEqual(sum(ch["size"] for ch in d["chunks"]), 5000)
+        self.assertEqual(d["formats"]["chunks"], 5)
+        self.assertEqual((d["thumbnail"]["telegram"], d["sheets"]), (None, []))
+        self.assertEqual(c.get(f"/api/drives/main/nodes/{folder['id']}/debug").json()["children"], 1)
+
     def test_session_cookie_and_errors(self):
         c = self.c
         self.assertIn(COOKIE, c.cookies)
@@ -341,6 +363,53 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(c.delete(url).status_code, 204)          # to make a new one
         self.assertEqual(c.get(url).status_code, 404)
         self.assertFalse(c.get("/api/drives/main/nodes").json()["entries"][1]["thumb"])
+
+    def test_sheets(self):
+        c = self.c
+        sheet = BytesIO()
+        Image.new("RGB", (960, 540), (30, 60, 90)).save(sheet, "PNG")
+        video = c.put("/api/drives/main/files", params={"filename": "v.mp4"}, content=b"\0" * 2000).json()
+        self.assertFalse(video["sheet"])
+        base = f"/api/drives/main/files/{video['id']}/sheets"
+        self.assertEqual(c.get(f"{base}/0/0").status_code, 404)
+        self.assertEqual(c.put(f"{base}/0/0", content=b"<svg/>").status_code, 400)
+        big = BytesIO()
+        Image.new("RGB", (1100, 300)).save(big, "PNG")
+        self.assertEqual(c.put(f"{base}/0/0", content=big.getvalue()).status_code, 400)   # never scaled
+        self.assertEqual(c.put(f"{base}/8/0", content=sheet.getvalue()).status_code, 422)
+        for level, part in ((0, 0), (1, 0), (2, 1)):
+            self.assertEqual(c.put(f"{base}/{level}/{part}", content=sheet.getvalue()).status_code, 204)
+        r = c.get(f"{base}/2/1")
+        self.assertEqual((r.status_code, r.headers["content-type"]), (200, "image/webp"))
+        self.assertEqual(Image.open(BytesIO(r.content)).size, (960, 540))
+        self.assertTrue(c.get("/api/drives/main/nodes").json()["entries"][0]["sheet"])
+
+        layout = {"base": 16, "levels": 2, "span": 61.5, "w": 240, "h": 135}
+        r = c.put(f"/api/drives/main/files/{video['id']}/info", json={"duration": 61.5, "sheets": layout})
+        self.assertEqual(r.json()["sheets"], layout)
+        r = c.put(f"/api/drives/main/files/{video['id']}/info", json={"sheets": {**layout, "w": 300}})
+        self.assertEqual(r.status_code, 422)   # four to a row must fit a sheet
+
+        # Sent to Telegram with the thumbnails, and back from there once the cache is gone.
+        store = self._client.app.state.store
+        self._client.portal.call(store.flush_thumbnails)
+        for name in os.listdir(store.thumb_dir):
+            os.remove(os.path.join(store.thumb_dir, name))
+        self.assertEqual(c.get(f"{base}/1/0").status_code, 200)
+        self.assertTrue(c.get("/api/drives/main/nodes").json()["entries"][0]["sheet"])
+
+        self.assertEqual(c.delete(base).status_code, 204)
+        self.assertEqual(c.get(f"{base}/0/0").status_code, 404)
+        self.assertFalse(c.get("/api/drives/main/nodes").json()["entries"][0]["sheet"])
+        info = c.get(f"/api/drives/main/files/{video['id']}/info").json()
+        self.assertEqual(info, {"duration": 61.5})
+
+        # Deleting the file takes its sheets with it.
+        self.assertEqual(c.put(f"{base}/0/0", content=sheet.getvalue()).status_code, 204)
+        self._client.portal.call(store.flush_thumbnails)
+        self.assertEqual(c.delete(f"/api/drives/main/nodes/{video['id']}").status_code, 204)
+        self.assertEqual(store.conn.execute("SELECT COUNT(*) FROM sheets").fetchone()[0], 0)
+        self.assertEqual([n for n in os.listdir(store.thumb_dir) if ".s" in n], [])
 
     @unittest.skipUnless(thumbs.HEIF, "pillow-heif is not installed")
     def test_heic_preview_and_thumbnail(self):

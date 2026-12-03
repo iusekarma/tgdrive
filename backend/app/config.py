@@ -31,6 +31,7 @@ class Config:
     pack_wait: float = 5.0              # seconds a pack that isn't full waits for more
     thumb_pack_wait: float = 60.0       # the same for thumbnails, which are in no hurry
     reformat_on_read: bool = True       # rewrite old-format chunks in the new format as they are read
+    debug: bool = False                 # show storage internals in the UI, for testing
 
     @property
     def pack_dir(self) -> str:
@@ -69,6 +70,7 @@ class Config:
             pack_wait=float(os.environ.get("TGDRIVE_PACK_WAIT_SECONDS", "5")),
             thumb_pack_wait=float(os.environ.get("TGDRIVE_THUMB_PACK_WAIT_SECONDS", "60")),
             reformat_on_read=os.environ.get("TGDRIVE_REFORMAT_ON_READ", "true").lower() in ("1", "true", "yes"),
+            debug=os.environ.get("TGDRIVE_DEBUG", "false").lower() in ("1", "true", "yes"),
         )
 
     def make_transport(self):

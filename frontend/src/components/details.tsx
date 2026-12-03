@@ -7,13 +7,16 @@ import {
   Folder,
   Image as ImageIcon,
   Music,
+  Wrench,
   X,
   type LucideIcon,
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 
 import { api, type ChunkFormats, type ChunkTotals, type Entry, type FileChunks, type ReformatJob } from "../api";
+import { debugPath, useDebug } from "../debug";
 import { useFileInfo } from "../fileinfo";
 import { formatDateTime, formatLength, formatSize, previewKind, typeName, type PreviewKind } from "../format";
 import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
@@ -283,6 +286,7 @@ const takenAt = (taken: string) => formatDateTime(new Date(taken.replace(" ", "T
  * database; the file itself is never fetched to fill them in. */
 export function EntryDetails({ drive, entry, location }: { drive: string; entry: Entry; location: string }) {
   const info = useFileInfo(drive, entry).data;
+  const debug = useDebug();
   const kind = entry.kind === "file" ? previewKind(entry.name, entry.size) : null;
   const media = kind === "image" || kind === "video" || kind === "audio";
   const shape = kind === "audio" ? info?.duration : kind === "image" ? info?.width : info?.width && info.duration;
@@ -319,7 +323,7 @@ export function EntryDetails({ drive, entry, location }: { drive: string; entry:
         {info?.camera && <Row label="Camera">{info.camera}</Row>}
         {info?.modified !== undefined && <Row label="Modified">{formatDateTime(new Date(info.modified * 1000))}</Row>}
         <Row label="Added">{formatDateTime(new Date(entry.created_at * 1000))}</Row>
-        {entry.kind === "file" && <StorageRows drive={drive} entry={entry} />}
+        {debug && entry.kind === "file" && <StorageRows drive={drive} entry={entry} />}
         <Row label="Location">{location}</Row>
       </dl>
       {media && info && !shape && (
@@ -327,6 +331,15 @@ export function EntryDetails({ drive, entry, location }: { drive: string; entry:
           {kind === "audio" ? "Its length and song details" : kind === "image" ? "Its dimensions" : "Its dimensions and length"} will
           show here after it's opened once.
         </p>
+      )}
+      {debug && (
+        <Link
+          to={debugPath(drive, entry.id)}
+          className="mt-3 inline-flex items-center gap-1.5 text-xs text-muted hover:text-ink"
+        >
+          <Wrench size={12} aria-hidden="true" />
+          Technical details
+        </Link>
       )}
     </div>
   );
@@ -343,6 +356,7 @@ function Summary({ drive, title, entries, note }: { drive: string; title: string
     folders > 0,
   );
   const tree = query.data;
+  const debug = useDebug();
   return (
     <div>
       <div className="flex aspect-video w-full items-center justify-center rounded-xl bg-ink/5">
@@ -366,7 +380,7 @@ function Summary({ drive, title, entries, note }: { drive: string; title: string
             <span className="text-muted">{query.isError ? "Couldn't count" : "Counting…"}</span>
           )}
         </Row>
-        <ItemsStorageRows drive={drive} entries={entries} />
+        {debug && <ItemsStorageRows drive={drive} entries={entries} />}
       </dl>
       {note && <p className="mt-3 text-xs text-muted">{note}</p>}
     </div>

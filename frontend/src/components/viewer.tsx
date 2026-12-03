@@ -9,10 +9,11 @@ import {
 } from "react";
 
 import { api, type Entry, type FileInfo, type SongInfo } from "../api";
-import { seconds, useFileInfo, useLearn } from "../fileinfo";
+import { infoKey, seconds, useFileInfo, useLearn } from "../fileinfo";
 import { formatDate, formatSize, isConvertedImage, isTransportStream, previewKind } from "../format";
 import { highlightCode } from "../highlight";
 import { useSavedFlag } from "../saved";
+import { canSheet, checkOldFormat, frameAt, makeSheets, sheetLevels } from "../sheets";
 import { cachedThumbnail, frameTime, hasThumbnail, loadThumbnail, useThumbnailVersion, sendFrame, sendPdfPage, sendPicture, sendVideoFrame } from "../thumbs";
 import { byName, junk, listZip, pageType, readZipEntry, zipEntryStart, type ZipEntry } from "../zip";
 import { dropWarmVideo, warmVideo } from "../player/bytes";
@@ -211,9 +212,15 @@ function TextBody({ name, text, cut }: { name: string; text: string; cut: boolea
 
 // --- video -----------------------------------------------------------------
 
+/** While a video plays, after this long, its preview sheets get their finer levels. */
+const SHEETS_DELAY = 8000;
+
 /** A video opened without a thumbnail gets one, from a frame frameTime() in
  * read by a hidden second player. Transport streams, which only play
- * through mpegts.js, take it from this player once it gets there instead. */
+ * through mpegts.js, take it from this player once it gets there instead.
+ * Its seek bar shows frames from its preview sheets; once it has played a
+ * while, the levels a run over many videos left out are made, with the same
+ * hidden player, so only videos people watch pay for the finest. */
 function VideoPreview({
   drive,
   entry,
@@ -233,13 +240,44 @@ function VideoPreview({
   const saved = (sent: boolean) => {
     if (sent) void queryClient.invalidateQueries({ queryKey: ["nodes", drive] });
   };
+  const info = useFileInfo(drive, entry);
+  const sheets = info.data?.sheets && info.data.sheets.levels > 0 ? info.data.sheets : undefined;
+  const known = useRef(sheets);
+  known.current = sheets;
+  const [started, setStarted] = useState(false);
+  useEffect(() => {
+    if (!started || !info.isSuccess || !canSheet(entry)) return;
+    const run = new AbortController();
+    const timer = setTimeout(() => {
+      const have = known.current;
+      if (have && have.levels >= sheetLevels(have.base, have.span)) return;
+      void (async () => {
+        if (await checkOldFormat(drive, entry)) return;
+        await makeSheets(drive, entry.id, url, {
+          known: have,
+          signal: run.signal,
+          onLevel: (next) => {
+            queryClient.setQueryData(infoKey(drive, entry.id), next);
+            if (!entry.sheet) void queryClient.invalidateQueries({ queryKey: ["nodes", drive] });
+          },
+        });
+      })();
+    }, SHEETS_DELAY);
+    return () => {
+      clearTimeout(timer);
+      run.abort();
+    };
+    // Once per video opened: each level made updates the details, which mustn't start it again.
+  }, [started, info.isSuccess, drive, entry.id]);
   return (
     <VideoPlayer
       source={{ url, size: entry.size }}
       name={entry.name}
       subtitles={subtitles}
       focus
+      frameAt={sheets ? (time) => frameAt(drive, entry.id, sheets, time / sheets.span) : undefined}
       onLoadedMetadata={(video) => {
+        setStarted(true);
         learn({
           width: video.videoWidth || undefined,
           height: video.videoHeight || undefined,
@@ -940,7 +978,6 @@ function SinglePage({
     for (const e of items.slice(current + 1, current + 1 + READ_AHEAD)) {
       if (!isZipVideo(e)) void queryClient.prefetchQuery(pageQuery(drive, archive, e));
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [image.data, video, current, items]);
 
   // A new page starts at its top left.
@@ -1184,21 +1221,31 @@ function ZipReader({
     if (!vertical) return;
     boxes.current[current]?.scrollIntoView({ block: "start" });
     scroller.current?.focus({ preventScroll: true });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
   // Resizing the pages keeps the one being read in place.
   useLayoutEffect(() => {
     if (vertical) boxes.current[current]?.scrollIntoView({ block: "start" });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sizing]);
 
   function jump(to: number) {
     setPage(to);
     if (vertical) boxes.current[to]?.scrollIntoView({ block: "start" });
   }
+  // Past the first or last page nothing happens, rather than leaving for another
+  // file: a note says so, and [ ] still go on to the next file.
+  const [edge, setEdge] = useState<-1 | 1 | null>(null);
+  useEffect(() => {
+    if (edge === null) return;
+    const timer = setTimeout(() => setEdge(null), 1500);
+    return () => clearTimeout(timer);
+  }, [edge]);
   const turn = (dir: -1 | 1) => {
     const to = current + dir;
-    if (to < 0 || to >= items.length) return false;
+    if (to < 0 || to >= items.length) {
+      if (items.length > 0) setEdge(dir);
+      return true;
+    }
+    setEdge(null);
     jump(to);
     return true;
   };
@@ -1240,59 +1287,75 @@ function ZipReader({
       <div
         className={`pointer-events-none absolute inset-x-0 bottom-0 flex justify-center bg-linear-to-t from-black/80 to-transparent px-2 pb-2 pt-10 ${fade(idle)}`}
       >
-        <div
-          data-control
-          className={`flex w-full max-w-2xl items-center gap-1 text-sm text-white/75 sm:gap-2 ${idle ? "" : "pointer-events-auto"}`}
-        >
-          {extra}
-          <button
-            type="button"
-            onClick={() => turn(-1)}
-            disabled={current === 0}
-            aria-label="Previous page"
-            className={`${DARK_BUTTON} hidden disabled:opacity-30 sm:inline-flex`}
+        <div className="flex w-full max-w-2xl flex-col gap-1">
+          <p
+            title={items[current]?.path}
+            className={`truncate px-1 text-center text-xs text-white/60 ${idle ? "" : "pointer-events-auto"}`}
           >
-            <ChevronLeft size={18} />
-          </button>
-          <input
-            type="range"
-            min={1}
-            max={items.length}
-            value={current + 1}
-            onChange={(e) => jump(Number(e.target.value) - 1)}
-            aria-label="Page"
-            className="min-w-0 flex-1 accent-[var(--accent)]"
-          />
-          <span className="w-20 shrink-0 text-center tabular-nums">
-            {current + 1} / {items.length}
-          </span>
-          <button
-            type="button"
-            onClick={() => turn(1)}
-            disabled={current === items.length - 1}
-            aria-label="Next page"
-            className={`${DARK_BUTTON} hidden disabled:opacity-30 sm:inline-flex`}
+            {items[current] ? baseName(items[current].path) : ""}
+          </p>
+          <div
+            data-control
+            className={`flex w-full items-center gap-1 text-sm text-white/75 sm:gap-2 ${idle ? "" : "pointer-events-auto"}`}
           >
-            <ChevronRight size={18} />
-          </button>
-          <div role="group" aria-label="Reading mode" className="flex shrink-0 border-l border-white/15 pl-1 sm:pl-2">
-            <SizingMenu sizing={sizing} onChange={setSizing} />
-            {MODES.map(({ mode: m, label, Icon }) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => setMode(m)}
-                aria-pressed={mode === m}
-                aria-label={label}
-                title={label}
-                className={`${DARK_BUTTON} ${mode === m ? "bg-white/15 text-white" : ""}`}
-              >
-                <Icon size={18} />
-              </button>
-            ))}
+            {extra}
+            <button
+              type="button"
+              onClick={() => turn(-1)}
+              disabled={current === 0}
+              aria-label="Previous page"
+              className={`${DARK_BUTTON} hidden disabled:opacity-30 sm:inline-flex`}
+            >
+              <ChevronLeft size={18} />
+            </button>
+            <input
+              type="range"
+              min={1}
+              max={items.length}
+              value={current + 1}
+              onChange={(e) => jump(Number(e.target.value) - 1)}
+              aria-label="Page"
+              className="min-w-0 flex-1 accent-[var(--accent)]"
+            />
+            <span className="w-20 shrink-0 text-center tabular-nums">
+              {current + 1} / {items.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => turn(1)}
+              disabled={current === items.length - 1}
+              aria-label="Next page"
+              className={`${DARK_BUTTON} hidden disabled:opacity-30 sm:inline-flex`}
+            >
+              <ChevronRight size={18} />
+            </button>
+            <div role="group" aria-label="Reading mode" className="flex shrink-0 border-l border-white/15 pl-1 sm:pl-2">
+              <SizingMenu sizing={sizing} onChange={setSizing} />
+              {MODES.map(({ mode: m, label, Icon }) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setMode(m)}
+                  aria-pressed={mode === m}
+                  aria-label={label}
+                  title={label}
+                  className={`${DARK_BUTTON} ${mode === m ? "bg-white/15 text-white" : ""}`}
+                >
+                  <Icon size={18} />
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       </div>
+      {edge !== null && (
+        <span
+          role="status"
+          className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-md bg-black/70 px-3 py-1.5 text-sm text-white/90"
+        >
+          {edge > 0 ? "Last page · ] for next file" : "First page · [ for previous file"}
+        </span>
+      )}
     </div>
   );
 }
@@ -1453,7 +1516,6 @@ function Stage({
     // Anything streamed gets a moment to itself first.
     const timer = setTimeout(onSettled, fetchedWhole ? 0 : SETTLE_DELAY);
     return () => clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fetchedWhole, inHand]);
 
   // A PDF opened without a thumbnail: the file is here, so make it one.
