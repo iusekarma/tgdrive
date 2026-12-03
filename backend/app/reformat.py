@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 
 from . import crypto
 from .storage import Drive, Storage
+from .traffic import Meter, job_meter
 from .transport import Wait, on_wait
 
 SEND_GAP = 3.0   # least seconds between rewritten pieces sent
@@ -53,6 +54,14 @@ class ReformatJob:
     wait: Wait | None = None
     wait_until: float = 0.0
     task: asyncio.Task | None = None
+    #: What it has moved to and from Telegram, and how long it has run (paused time left out).
+    meter: Meter = field(default_factory=Meter)
+    ran: float = 0.0              # seconds, of runs that are over
+    run_started: float | None = None
+
+    def seconds(self) -> float:
+        now = time.monotonic()
+        return self.ran + (now - self.run_started if self.run_started is not None else 0.0)
 
     def waiting(self, wait: Wait) -> None:
         self.wait, self.wait_until = wait, time.monotonic() + wait.seconds
@@ -78,6 +87,7 @@ class ReformatJob:
                 "attempts": wait.attempts,
                 "retry_in": round(max(0.0, self.wait_until - time.monotonic()), 1),
             },
+            "stats": {**self.meter.as_dict(), "seconds": round(self.seconds(), 1)},
         }
 
 
@@ -186,6 +196,8 @@ class Reformatter:
         take turns. Only one is fetched ahead, as each is held whole."""
         ahead: tuple[_Item, asyncio.Task] | None = None
         last_send = 0.0
+        counting = job_meter.set(job.meter)   # this task's reads and sends, and the fetches it starts
+        job.run_started = time.monotonic()
         try:
             while job.todo and not job.paused:
                 item = job.todo[0]
@@ -231,3 +243,6 @@ class Reformatter:
         finally:
             if ahead is not None:
                 ahead[1].cancel()
+            job.ran += time.monotonic() - job.run_started
+            job.run_started = None
+            job_meter.reset(counting)

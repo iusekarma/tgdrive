@@ -37,10 +37,16 @@ async def file_response(request: Request, store: Storage, drive: Drive, node_id:
     except StopAsyncIteration:
         first = b""
 
+    traffic = getattr(request.app.state, "traffic", None)
+
     async def body():
         try:
+            if traffic is not None:
+                traffic.serve(node_id, len(first))
             yield first
             async for piece in stream:
+                if traffic is not None:
+                    traffic.serve(node_id, len(piece))
                 yield piece
         finally:
             await stream.aclose()   # a client that went away stops the fetch from Telegram too

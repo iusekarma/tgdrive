@@ -27,7 +27,8 @@ export type Entry = {
   sheet?: boolean;
 };
 /** How a video's preview sheets are laid out; see sheets.ts. */
-export type SheetsInfo = { base: number; levels: number; span: number; w: number; h: number };
+/** `keyframes`: some frames are the keyframe nearest their moment, not the moment itself. */
+export type SheetsInfo = { base: number; levels: number; span: number; w: number; h: number; keyframes?: boolean };
 /** What is known about a file beyond its name and size; any field may be missing.
  * `modified` is the file's own last-modified time in seconds; `taken` is
  * "YYYY-MM-DD HH:MM:SS" in the camera's local time. */
@@ -142,7 +143,13 @@ export type ReformatJob = {
   left: number;
   error: string | null;
   wait: UploadWait | null;
+  /** What it has moved to and from Telegram, and for how long it has run (pauses left out). */
+  stats?: Traffic & { seconds: number };
 };
+/** Counts of what went to and from Telegram: bytes `down` in `requests`, bytes `up` in `sent` messages. */
+export type Traffic = { down: number; requests: number; up: number; sent: number };
+/** Since the server started: in `total`, and of some files' messages (`served`: bytes of them sent to browsers). TGDRIVE_DEBUG only. */
+export type TrafficCounts = { total: Traffic; files: Traffic & { served: number } };
 /** `legacy`: old-format chunks still in the drive. `job`: the current or last rewrite. */
 export type ReformatStatus = { legacy: number; job: ReformatJob | null };
 
@@ -529,6 +536,9 @@ async function request<T>(method: string, path: string, body?: unknown, keepaliv
   return data as T;
 }
 
+/** Thumbnails and preview sheets this tab has sent to the server, counted for TGDRIVE_DEBUG. */
+export const sentToServer = { bytes: 0, uploads: 0 };
+
 const drivePath = (name: string) => `/drives/${encodeURIComponent(name)}`;
 
 /** "?a=1&b=2", leaving out what is null or undefined. */
@@ -671,6 +681,8 @@ export const api = {
   putThumbnail: async (drive: string, id: string, image: Blob) => {
     const res = await fetch(`/api${drivePath(drive)}/files/${id}/thumbnail`, { method: "PUT", body: image });
     if (!res.ok) throw new ApiError(res.status, `Thumbnail upload failed (${res.status}).`);
+    sentToServer.bytes += image.size;
+    sentToServer.uploads += 1;
   },
   /** Forgets the thumbnail, to make a new one. */
   deleteThumbnail: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/files/${id}/thumbnail`),
@@ -679,10 +691,14 @@ export const api = {
   putSheet: async (drive: string, id: string, level: number, part: number, image: Blob) => {
     const res = await fetch(`/api${drivePath(drive)}/files/${id}/sheets/${level}/${part}`, { method: "PUT", body: image });
     if (!res.ok) throw new ApiError(res.status, `Preview upload failed (${res.status}).`);
+    sentToServer.bytes += image.size;
+    sentToServer.uploads += 1;
   },
   /** Forgets a video's preview sheets, and what its details say of them. */
   deleteSheets: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/files/${id}/sheets`),
 
+  /** Only when the server runs with TGDRIVE_DEBUG; 404 otherwise. */
+  traffic: (drive: string, ids: string[]) => request<TrafficCounts>("POST", `${drivePath(drive)}/traffic`, { ids }),
   /** Only when the server runs with TGDRIVE_DEBUG; 404 otherwise. */
   debugDetails: (drive: string, id: string) =>
     request<DebugDetails>("GET", `${drivePath(drive)}/nodes/${id}/debug`),

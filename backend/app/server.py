@@ -41,6 +41,7 @@ from .music.subsonic import router as subsonic_router
 from .reformat import Reformatter
 from .sendfile import disposition, file_response
 from .sessions import LoginThrottle, Session, Sessions
+from .traffic import MeteredTransport, Traffic
 from .storage import (Conflict, Drive, Gone, NoSnapshot, NotFound, NoVault, Storage, StorageError,
                       TransportUnavailable, UploadState, restore_database)
 from .transport import BlobRef
@@ -179,13 +180,15 @@ class SheetsInfo(BaseModel):
     frame is where without fetching them. Level 0 has `base` frames spread
     evenly over `span` seconds, and level k > 0 base * 2^(k-1) frames halfway
     between those of the levels before; `levels` of them are complete. Each
-    frame is `w` by `h` pixels, 4 to a row, at most 16 to a part."""
+    frame is `w` by `h` pixels, 4 to a row, at most 16 to a part. With
+    `keyframes`, frames may be the keyframe nearest their moment instead."""
     model_config = {"extra": "forbid"}
     base: int = Field(ge=1, le=64)
     levels: int = Field(ge=0, le=thumbs.SHEET_LEVELS)
     span: float = Field(gt=0, le=10_000_000)
     w: int = Field(ge=1, le=thumbs.SHEET_SIDE // 4)
     h: int = Field(ge=1, le=thumbs.SHEET_SIDE // 4)
+    keyframes: bool | None = None
 
 
 class FileInfo(BaseModel):
@@ -994,6 +997,23 @@ async def debug_details(node_id: str, request: Request, drive: Drive = Depends(u
     details["drive"] = {"id": drive.id, "name": drive.name, "protected": drive.protected}
     details["reformat"] = request.app.state.reformat.status(drive)
     return details
+
+
+@router.post("/drives/{name}/traffic")
+async def traffic_of(body: NodeList, request: Request, drive: Drive = Depends(unlocked_drive),
+                     store: Storage = Depends(get_store)):
+    """What has gone to and from Telegram since the server started: in all,
+    and of the messages the given files' chunks are in (and the files under
+    given folders), with what was served of those files to browsers. Counts
+    only go up: take them before and after something, and subtract. Only
+    when TGDRIVE_DEBUG is on."""
+    if not request.app.state.cfg.debug:
+        raise HTTPException(404, "debug details are off; set TGDRIVE_DEBUG=true")
+    traffic: Traffic = request.app.state.traffic
+    ids, messages = store.chunk_messages(drive, body.ids)
+    return {"total": traffic.total.as_dict(),
+            "files": {**traffic.of_messages(messages).as_dict(),
+                      "served": sum(traffic.served.get(i, 0) for i in ids)}}
 
 
 @router.post("/drives/{name}/sizes")
@@ -2314,7 +2334,8 @@ def _serve_ui(app: FastAPI, static_dir: str) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     cfg: Config = app.state.cfg
-    transport = cfg.make_transport()
+    traffic = Traffic()
+    transport = MeteredTransport(cfg.make_transport(), traffic)
     os.makedirs(os.path.dirname(os.path.abspath(cfg.db_path)), exist_ok=True)
     if not os.path.exists(cfg.db_path):
         # Any failure other than "there is no snapshot" stops startup here.
@@ -2363,6 +2384,7 @@ async def lifespan(app: FastAPI):
     expiry = asyncio.create_task(expire_uploads())
 
     app.state.store = store
+    app.state.traffic = traffic
     app.state.backup = backup
     app.state.sessions = Sessions(idle_seconds=cfg.session_idle)
     app.state.throttle = LoginThrottle()

@@ -389,6 +389,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(r.json()["sheets"], layout)
         r = c.put(f"/api/drives/main/files/{video['id']}/info", json={"sheets": {**layout, "w": 300}})
         self.assertEqual(r.status_code, 422)   # four to a row must fit a sheet
+        r = c.put(f"/api/drives/main/files/{video['id']}/info", json={"sheets": {**layout, "keyframes": True}})
+        self.assertEqual(r.json()["sheets"], {**layout, "keyframes": True})   # made at keyframes
 
         # Sent to Telegram with the thumbnails, and back from there once the cache is gone.
         store = self._client.app.state.store

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 
 import { api, type ReformatStatus, type WebDavStatus } from "../api";
 import { DRIVE_NAME, formatDate, PASSWORD_MIN } from "../format";
+import { rewriteStatsText, useDebug } from "../debug";
 import { sheetsAfterRewrite } from "../sheets";
 import { Button, Dialog, DialogActions, ErrorNote, Field, useSubmit } from "./ui";
 
@@ -755,6 +756,7 @@ export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () 
   const job = status.data?.job ?? null;
   const legacy = status.data?.legacy ?? 0;
   const active = job?.state === "running" || job?.state === "waiting";
+  const debug = useDebug();
   const handled = job ? job.done + job.skipped + job.failed : 0;
   const percent = job && job.total ? Math.round((handled / job.total) * 100) : 0;
 
@@ -797,6 +799,9 @@ export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () 
               Last run: {plural(job.done, "piece")} rewritten
               {job.skipped > 0 && `, ${job.skipped.toLocaleString()} no longer needed it`}.
             </p>
+          )}
+          {debug && job?.stats && job.total > 0 && (
+            <p className="text-[13px] tabular-nums text-muted">{rewriteStatsText(job.stats)}</p>
           )}
           {job && job.failed > 0 && (
             <ErrorNote>
@@ -862,6 +867,7 @@ export function RewriteToast({ drive, onDetails }: { drive: string; onDetails: (
   });
   const job = status.data?.job ?? null;
   const shown = job !== null && job.state !== "done";
+  const debug = useDebug();
 
   // When it finishes, the files' Storage rows catch up.
   const wasShown = useRef(shown);
@@ -912,6 +918,7 @@ export function RewriteToast({ drive, onDetails }: { drive: string; onDetails: (
             style={{ width: `${percent}%` }}
           />
         </span>
+        {debug && job.stats && <span className="block text-xs tabular-nums text-muted">{rewriteStatsText(job.stats)}</span>}
         {(job.error || error) && <span className="block text-xs text-danger">{job.error ?? error}</span>}
       </div>
       <span className="flex items-center">

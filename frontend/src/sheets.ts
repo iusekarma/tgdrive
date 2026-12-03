@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 
 import { api, type Entry, type FileInfo, type SheetsInfo } from "./api";
 import { isTransportStream, previewKind } from "./format";
+import { nearestKeyframe, readKeyframes, type Keyframes } from "./keyframes";
 
 // A video's preview sheets: frames from through it, drawn into grids by the
 // browser and kept by the server like thumbnails. They show what is where
@@ -25,6 +26,8 @@ const GAP = 15;
 const LAST_LEVEL = 4;
 /** Videos shorter than this get 8 frames, not 16, and no more. */
 const SHORT = 30;
+/** Frames missed in a row, after some came, before a video is left for another time. */
+const MISSES = 3;
 /** How many levels a run over many videos makes; their player makes the rest when they're watched. */
 export const FIRST_LEVELS = 2;
 
@@ -197,38 +200,86 @@ export type MakeOptions = {
   /** Stop after this many levels, even if the video would get more. */
   upTo?: number;
   signal?: AbortSignal;
+  /** Each frame at its exact moment, rather than at the keyframe nearest it.
+   * By default exact from a local copy, or to go on with sheets made that way;
+   * otherwise keyframes, which from the server costs far less. */
+  exact?: boolean;
   /** After each level is saved, with the details as the server now has them. */
   onLevel?: (info: FileInfo) => void;
+  /** How much of what this call makes is done, 0 to 1: after each level, as it is saved. */
+  onProgress?: (fraction: number) => void;
 };
 
 /** Draws the levels a video doesn't have yet with a hidden player, seeking from
  * frame to frame in order, and saves each as it is finished. `source` is a
  * local copy (right after uploading it) or the server's, of which the player
  * fetches only what each seek needs. Resolves to the details as the server
- * has them after the last level saved, or null if none could be. */
+ * has them after the last level saved, or null if none could be.
+ *
+ * Not exact, a frame is the keyframe nearest its moment, when there is one
+ * close enough: a seek to an exact moment fetches the video from the keyframe
+ * before it, which in a video with keyframes far apart is many MB a frame. */
 export async function makeSheets(
   drive: string,
   id: string,
   source: Blob | string,
-  { known, upTo = Infinity, signal, onLevel }: MakeOptions = {},
+  { known, upTo = Infinity, exact: askedExact, signal, onLevel, onProgress }: MakeOptions = {},
 ): Promise<FileInfo | null> {
   const local = typeof source !== "string";
+  const going = known && known.levels > 0 ? known : undefined;
+  const exact = askedExact ?? (going ? !going.keyframes : local);
   const url = local ? URL.createObjectURL(source) : source;
   // From the server, each frame may first have to come from Telegram.
   const wait = local ? 15_000 : 45_000;
-  const video = document.createElement("video");
-  video.muted = true;
-  video.playsInline = true;
-  video.preload = local ? "auto" : "metadata";
+  const newPlayer = () => {
+    const v = document.createElement("video");
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = local ? "auto" : "metadata";
+    return v;
+  };
+  const closePlayer = (v: HTMLVideoElement) => {
+    v.removeAttribute("src");
+    v.load();
+  };
+  let video = newPlayer();
   let info: FileInfo | null = null;
   try {
     await mediaEvent(video, "loadedmetadata", () => (video.src = url), wait, signal);
     const duration = video.duration;
     if (!Number.isFinite(duration) || duration <= 0 || !video.videoWidth || !video.videoHeight) return null;
-    let plan = known && known.levels > 0 ? known : newPlan(duration, video.videoWidth, video.videoHeight);
+    let plan = going ?? newPlan(duration, video.videoWidth, video.videoHeight);
     const target = Math.min(sheetLevels(plan.base, plan.span), upTo);
     if (plan.levels >= target) return { sheets: plan };
-    for (let level = plan.levels; level < target; level += 1) {
+    const first = plan.levels;
+    // Not an MP4 or MOV, or its index can't be read: every frame exact.
+    const keys: Keyframes | null = exact ? null : await readKeyframes(url, signal);
+    if (signal?.aborted) return null;
+    if (keys) plan = { ...plan, keyframes: true };
+    const seeks = seekTimes(plan, target, keys);
+    onProgress?.(0);
+    // The last frame drawn, standing in for one that couldn't be had.
+    const held = document.createElement("canvas");
+    held.width = plan.w;
+    held.height = plan.h;
+    const heldCtx = held.getContext("2d");
+    if (!heldCtx) return info;
+    // A video that has given a frame (now, or in a level made before) plays
+    // here: a frame missed after that was a slow or failed fetch, so the
+    // frames already fetched are kept rather than fetched again next time.
+    let good = plan.levels > 0;
+    let missed = 0;   // in a row
+    for (let level = first; level < target; level += 1) {
+      // Each level goes through the video from the start again. Some browsers
+      // (decoding on the GPU, it seems) take a seek that far back as done yet
+      // keep giving frames from where they were: a whole level came out as the
+      // end of the video. So a player only ever seeks forward: a new one per
+      // level, at the cost of reading the video's index again.
+      if (level > first) {
+        closePlayer(video);
+        video = newPlayer();
+        await mediaEvent(video, "loadedmetadata", () => (video.src = url), wait, signal);
+      }
       const count = levelFrames(plan.base, level);
       for (let part = 0; part * PER_PART < count; part += 1) {
         const n = Math.min(PER_PART, count - part * PER_PART);
@@ -238,9 +289,22 @@ export async function makeSheets(
         const ctx = canvas.getContext("2d");
         if (!ctx) return info;
         for (let i = 0; i < n; i += 1) {
-          const time = frameTime(plan, level, part * PER_PART + i);
-          await mediaEvent(video, "seeked", () => (video.currentTime = time), wait, signal);
-          ctx.drawImage(video, (i % COLUMNS) * plan.w, Math.floor(i / COLUMNS) * plan.h, plan.w, plan.h);
+          const time = seeks[level][part * PER_PART + i];
+          const x = (i % COLUMNS) * plan.w;
+          const y = Math.floor(i / COLUMNS) * plan.h;
+          try {
+            await mediaEvent(video, "seeked", () => (video.currentTime = time), wait, signal);
+          } catch (err) {
+            // Stopped; never a frame, so not one this browser can show; the
+            // player itself failed; or Telegram is out of reach for now.
+            if (signal?.aborted || !good || video.error || (missed += 1) >= MISSES) throw err;
+            ctx.drawImage(held, x, y);
+            continue;
+          }
+          good = true;
+          missed = 0;
+          ctx.drawImage(video, x, y, plan.w, plan.h);
+          heldCtx.drawImage(video, 0, 0, plan.w, plan.h);
         }
         const image = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/webp", 0.85));
         if (!image || signal?.aborted) return info;
@@ -249,15 +313,50 @@ export async function makeSheets(
       plan = { ...plan, levels: level + 1 };
       info = await api.putFileInfo(drive, id, { sheets: plan });
       onLevel?.(info);
+      onProgress?.((level + 1 - first) / (target - first));
     }
     return info;
   } catch {
     return info;   // not decodable here, a seek that never finished, or stopped
   } finally {
-    video.removeAttribute("src");
-    video.load();
+    closePlayer(video);
     if (local) URL.revokeObjectURL(url);
   }
+}
+
+/** Where to seek for each frame of levels 0 to `levels` - 1: its moment, or
+ * with `keys` the nearest keyframe no earlier frame took, if one is within
+ * half the gap between frames once its level is made. A frame with none is
+ * sought a little early, not at a keyframe: one further off would show another
+ * frame's moment, and one taken would show the same picture twice. Worked out from level 0
+ * every time, so levels made later know which keyframes earlier ones took. */
+function seekTimes(plan: SheetsInfo, levels: number, keys: Keyframes | null): number[][] {
+  const used = new Set<number>();
+  const out: number[][] = [];
+  for (let level = 0; level < levels; level += 1) {
+    const within = plan.span / (plan.base * 2 ** level) / 2;
+    const times: number[] = [];
+    let last = -Infinity;   // in order, so the player only seeks forward
+    for (let m = 0; m < levelFrames(plan.base, level); m += 1) {
+      const time = frameTime(plan, level, m);
+      // The first frame is a moment in, past a black start; keyframe 0 is at the start.
+      const from = Math.max(last, framePlace(plan.base, level, m) === 0 ? time / 2 : -Infinity);
+      const key = keys && nearestKeyframe(keys, time, within, from, used);
+      if (!keys) {
+        times.push(time);
+      } else if (key === null) {
+        // As little past the keyframe before it as the frame's place allows:
+        // that is what the player fetches.
+        times.push(Math.max(time - within / 2, from, 0));
+      } else {
+        used.add(key);
+        times.push(Math.min(key + keys.nudge, plan.span));
+      }
+      last = times[times.length - 1];
+    }
+    out.push(times);
+  }
+  return out;
 }
 
 // One local video at a time: each decodes the whole way through.
