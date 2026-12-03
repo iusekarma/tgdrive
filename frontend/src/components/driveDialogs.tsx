@@ -829,7 +829,8 @@ export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () 
                 onClick={() =>
                   act(async () => {
                     const next = await api.startReformat(drive, null);
-                    sheetsAfterRewrite(drive, null);   // its videos get previews when it's over
+                    queryClient.setQueryData(["reformat", drive], next);
+                    if (next.added > 0) sheetsAfterRewrite(drive, null);   // its videos get previews when it's over
                     return next;
                   })
                 }

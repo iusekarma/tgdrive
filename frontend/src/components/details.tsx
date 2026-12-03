@@ -19,6 +19,7 @@ import { api, type ChunkFormats, type ChunkTotals, type Entry, type FileChunks, 
 import { debugPath, useDebug } from "../debug";
 import { useFileInfo } from "../fileinfo";
 import { formatDateTime, formatLength, formatSize, previewKind, typeName, type PreviewKind } from "../format";
+import { sheetsAfterRewrite } from "../sheets";
 import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
 import { Button, Dialog, ICON_BUTTON, useSubmit } from "./ui";
 
@@ -82,9 +83,10 @@ export function describeFormats(f: ChunkFormats): string {
 
 const jobActive = (job: ReformatJob | null | undefined) => job?.state === "running" || job?.state === "waiting";
 
-/** Starts rewriting `ids` and follows the drive's rewrite while it runs, so the
- * counts shown can follow too. */
-function useRewrite(drive: string, ids: string[]) {
+/** Starts rewriting `items` and follows the drive's rewrite while it runs, so the
+ * counts shown can follow too. Their videos get previews when it's over. */
+function useRewrite(drive: string, items: Entry[]) {
+  const ids = items.map((e) => e.id);
   const queryClient = useQueryClient();
   const [watching, setWatching] = useState(false);
   const [note, setNote] = useState<string | null>(null);
@@ -108,6 +110,7 @@ function useRewrite(drive: string, ids: string[]) {
     void run(async () => {
       const { added, ...status } = await api.startReformat(drive, ids);
       queryClient.setQueryData(["reformat", drive], status);
+      if (added > 0) sheetsAfterRewrite(drive, items);
       setNote(added === 0 ? "Nothing here can be rewritten right now." : null);
       setWatching(true);
     });
@@ -195,7 +198,7 @@ function TotalMessages({ t }: { t: ChunkTotals }) {
  * the current format, so there's nothing to say otherwise. Only asks the
  * server's database; nothing is fetched from Telegram. */
 function StorageRows({ drive, entry }: { drive: string; entry: Entry }) {
-  const rewrite = useRewrite(drive, [entry.id]);
+  const rewrite = useRewrite(drive, [entry]);
   const formats = useQuery({
     queryKey: ["chunks", drive, entry.id],
     queryFn: () => api.chunkFormats(drive, entry.id),
@@ -218,7 +221,7 @@ function StorageRows({ drive, entry }: { drive: string; entry: Entry }) {
 /** The same for several items, folders' contents included at any depth. */
 function ItemsStorageRows({ drive, entries }: { drive: string; entries: Entry[] }) {
   const ids = entries.map((e) => e.id);
-  const rewrite = useRewrite(drive, ids);
+  const rewrite = useRewrite(drive, entries);
   const totals = useQuery({
     queryKey: ["chunks", drive, "totals", ids.join(",")],
     queryFn: () => api.chunkTotals(drive, ids),

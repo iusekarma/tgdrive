@@ -275,21 +275,14 @@ export function sendSheets(drive: string, id: string, file: File): Promise<FileI
 // --- files in the old format ---------------------------------------------------------
 
 // A video stored in the old format would have every frame fetched as a whole
-// 16 MB piece, so it gets its sheets once it is rewritten instead: those met
-// on the way are remembered here, with whatever was asked to be rewritten,
-// and done when a rewrite finishes.
+// 16 MB piece, so it gets its sheets once it is rewritten instead. What was
+// asked to be rewritten is remembered in this browser (a rewrite can take
+// hours, through reloads and closed tabs), and its videos are done the next
+// time the drive is open with no rewrite running.
 
 const oldFormat = new Set<string>();
-type Waiting = { all: boolean; files: Map<string, Entry>; folders: Set<string> };
-const afterRewrite = new Map<string, Waiting>();
 
-const waitingFor = (drive: string) => {
-  let w = afterRewrite.get(drive);
-  if (!w) afterRewrite.set(drive, (w = { all: false, files: new Map(), folders: new Set() }));
-  return w;
-};
-
-/** Whether the video was found to be in the old format; it waits for a rewrite. */
+/** Whether the video was found to be in the old format. */
 export const isOldFormat = (drive: string, id: string) => oldFormat.has(`${drive}\n${id}`);
 
 /** Whether the video is in the old format, asked of the server (which only reads its database). */
@@ -297,38 +290,106 @@ export async function checkOldFormat(drive: string, entry: Entry): Promise<boole
   const chunks = await api.chunkFormats(drive, entry.id).catch(() => null);
   if (!chunks || chunks.legacy === 0) return false;
   oldFormat.add(`${drive}\n${entry.id}`);
-  waitingFor(drive).files.set(entry.id, entry);
   return true;
+}
+
+type LooseFile = { id: string; name: string; size: number };
+/** Videos waiting for a rewrite: under these folders, these files, or the whole
+ * drive; `since` is when the last were added, as only what the server says
+ * after that can tell the rewrite is over. */
+export type Waiting = { all: boolean; folders: string[]; files: LooseFile[]; since: number };
+
+const WAITING_KEY = "tgdrive.sheetsAfterRewrite";
+const waitListeners = new Set<() => void>();
+
+function readWaiting(): Record<string, Waiting> {
+  try {
+    return JSON.parse(localStorage.getItem(WAITING_KEY) ?? "{}") as Record<string, Waiting>;
+  } catch {
+    return {};
+  }
+}
+
+let waiting = readWaiting();
+
+function writeWaiting(next: Record<string, Waiting>) {
+  waiting = next;
+  try {
+    localStorage.setItem(WAITING_KEY, JSON.stringify(next));
+  } catch {
+    /* private mode: it lasts as long as the tab */
+  }
+  for (const listener of waitListeners) listener();
+}
+
+// Another tab started a rewrite, or made the previews.
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key !== WAITING_KEY) return;
+    waiting = readWaiting();
+    for (const listener of waitListeners) listener();
+  });
+}
+
+const subscribeWaiting = (listener: () => void) => {
+  waitListeners.add(listener);
+  return () => void waitListeners.delete(listener);
+};
+
+/** The drive's videos waiting for a rewrite to finish, if any. */
+export function useWaitingForRewrite(drive: string): Waiting | undefined {
+  return useSyncExternalStore(subscribeWaiting, () => waiting[drive]);
 }
 
 /** These items (folders' contents too), or the whole drive, are being rewritten: their videos get sheets after. */
 export function sheetsAfterRewrite(drive: string, items: Entry[] | null) {
-  const w = waitingFor(drive);
-  if (items === null) w.all = true;
+  const w = waiting[drive] ?? { all: false, folders: [], files: [], since: 0 };
+  const folders = new Set(w.folders);
+  const files = new Map(w.files.map((f) => [f.id, f]));
   for (const item of items ?? []) {
-    if (item.kind === "dir") w.folders.add(item.id);
-    else if (canSheet(item)) w.files.set(item.id, item);
+    if (item.kind === "dir") folders.add(item.id);
+    else if (canSheet(item) && !item.sheet) files.set(item.id, { id: item.id, name: item.name, size: item.size });
   }
+  if (items !== null && folders.size === w.folders.length && files.size === w.files.length) return;
+  const next = { all: w.all || items === null, folders: [...folders], files: [...files.values()], since: Date.now() };
+  writeWaiting({ ...waiting, [drive]: next });
 }
 
-/** When a rewrite has finished: the videos waiting for it that have no sheet yet. */
-export async function takeAfterRewrite(drive: string): Promise<Entry[]> {
-  const w = afterRewrite.get(drive);
-  if (!w) return [];
-  afterRewrite.delete(drive);
+/** Those are done (or given up on): forgets them, keeping any added since. */
+export function doneWaiting(drive: string, done: Waiting) {
+  const w = waiting[drive];
+  if (!w) return;
+  const next = {
+    all: w.all && !done.all,
+    folders: w.folders.filter((f) => !done.folders.includes(f)),
+    files: w.files.filter((f) => !done.files.some((d) => d.id === f.id)),
+    since: w.since,
+  };
+  const rest = { ...waiting };
+  if (next.all || next.folders.length || next.files.length) rest[drive] = next;
+  else delete rest[drive];
+  writeWaiting(rest);
+}
+
+/** The videos waiting that still have no sheet: the folders' looked through again, so new and deleted files count. */
+export async function rewrittenVideos(drive: string, w: Waiting): Promise<Entry[]> {
   for (const k of [...oldFormat]) if (k.startsWith(`${drive}\n`)) oldFormat.delete(k);
   const found = new Map<string, Entry>();
-  const under = w.all ? [null] : [...w.folders];
-  for (const folder of under) {
+  for (const folder of w.all ? [null] : w.folders) {
     try {
-      for (const e of (await api.tree(drive, folder)).entries) found.set(e.id, e);
+      for (const e of (await api.tree(drive, folder)).entries) if (canSheet(e) && !e.sheet) found.set(e.id, e);
     } catch {
       /* gone */
     }
   }
-  for (const [id, e] of w.files) if (!found.has(id)) found.set(id, e);
-  return [...found.values()].filter((e) => canSheet(e) && !e.sheet);
+  const loose = w.files.filter((f) => !found.has(f.id));
+  if (loose.length > 0) {
+    // Their details say whether they have sheets now; one that is gone isn't in them.
+    const infos = await api.filesInfo(drive, loose.map((f) => f.id));
+    for (const f of loose) {
+      if (!(f.id in infos) || (infos[f.id].sheets?.levels ?? 0) > 0) continue;
+      found.set(f.id, { ...f, kind: "file", created_at: 0, thumb: false, sheet: false });
+    }
+  }
+  return [...found.values()];
 }
-
-/** Whether videos are waiting for a rewrite to finish. */
-export const waitingForRewrite = (drive: string) => afterRewrite.has(drive);

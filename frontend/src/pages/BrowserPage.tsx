@@ -57,8 +57,8 @@ import { refreshSoon } from "../refresh";
 import type { RenameItem } from "../rename";
 import { useSavedFlag } from "../saved";
 import {
-  canSheet, checkOldFormat, FIRST_LEVELS, forgetSheets, isOldFormat, makeSheets, sheetsAfterRewrite, takeAfterRewrite,
-  waitingForRewrite,
+  canSheet, checkOldFormat, doneWaiting, FIRST_LEVELS, forgetSheets, isOldFormat, makeSheets, rewrittenVideos,
+  sheetsAfterRewrite, useWaitingForRewrite, type Waiting,
 } from "../sheets";
 import { DEFAULT_SORT, sortByColumn, sortEntries, useSavedSort, type Sort } from "../sorting";
 import { driveUrl, formatSize, previewKind } from "../format";
@@ -717,6 +717,10 @@ export default function BrowserPage() {
   }
 
   function stopMakingThumbnails() {
+    if (afterRewrite.current && afterRewrite.current.run === makingRun.current) {
+      doneWaiting(drive, afterRewrite.current.waiting);
+      afterRewrite.current = null;
+    }
     makingRun.current?.abort();
     makingRun.current = null;
     setMaking(null);
@@ -752,23 +756,38 @@ export default function BrowserPage() {
     runHere(PREVIEWS, [{ ...entry, sheet: false }]);
   }
 
-  // Videos rewritten into the current format get their previews when the rewrite is over.
+  // Videos asked to be rewritten get their previews once no rewrite is running:
+  // when it finishes, or the next time the drive is open if this tab wasn't.
+  // Only the server's word since they were asked for counts, so a rewrite that
+  // has just been started isn't taken for one that's over.
+  const waitingVideos = useWaitingForRewrite(drive);
   const rewriting = !!reformatJob && reformatJob.state !== "done";
-  const wasRewriting = useRef(rewriting);
-  const [rewritten, setRewritten] = useState<Entry[]>([]);
+  const rewriteSettled = !reformat.isFetching && reformat.dataUpdatedAt > (waitingVideos?.since ?? 0);
+  const afterRewrite = useRef<{ run: AbortController; waiting: Waiting } | null>(null);
   useEffect(() => {
-    const finished = wasRewriting.current && !rewriting;
-    wasRewriting.current = rewriting;
-    if (!finished || !waitingForRewrite(drive)) return;
-    void takeAfterRewrite(drive).then((todo) => todo.length > 0 && setRewritten(todo));
-  }, [rewriting, drive]);
-  useEffect(() => {
-    // After whatever else is being made here.
-    if (rewritten.length === 0 || making) return;
-    setRewritten([]);
-    runHere(PREVIEWS, rewritten);
-    // runHere is new each render, and only these two say when to run.
-  }, [rewritten, making]);
+    if (!waitingVideos || rewriting || !rewriteSettled || making) return;
+    void previewsAfterRewrite(waitingVideos);
+    // previewsAfterRewrite is new each render; these say when to run.
+  }, [waitingVideos, rewriting, rewriteSettled, making]);
+
+  async function previewsAfterRewrite(waiting: Waiting) {
+    const run = startRun(PREVIEWS, "Looking for rewritten videos…");
+    if (!run) return;
+    afterRewrite.current = { run, waiting };
+    let todo: Entry[] | null = null;
+    try {
+      todo = await rewrittenVideos(drive, waiting);
+    } catch {
+      /* the server can't be reached: tried again the next time */
+    }
+    if (run.signal.aborted) return;
+    if (todo === null) return endRun(run, "Rewritten videos couldn't be looked for; their previews will be made later.");
+    if (todo.length > 0) await work(PREVIEWS, todo, run);
+    else endRun(run);
+    // Leaving the folder stops it and it starts again in the next; Stop gives up on them.
+    if (!run.signal.aborted) doneWaiting(drive, waiting);
+    if (afterRewrite.current?.run === run) afterRewrite.current = null;
+  }
 
   /** Queues the old-format chunks of these items (folders' contents included) for rewriting. */
   async function rewrite(items: Entry[]) {
