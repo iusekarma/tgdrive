@@ -1,5 +1,6 @@
 """SQLite metadata store: the vault, drives, the folder tree, the chunk map,
-where thumbnails are in Telegram, and replaced messages still to delete."""
+where thumbnails and video preview sheets are in Telegram, and replaced
+messages still to delete."""
 from __future__ import annotations
 
 import gzip
@@ -98,6 +99,24 @@ CREATE TABLE IF NOT EXISTS thumbs (
     pack_length INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS thumbs_by_message ON thumbs(chat_id, message_id);
+
+-- A video's preview sheets: grids of frames from through the video, kept
+-- like thumbnails (in thumbnail packs, sealed with the file's key). Level 0
+-- is frames spread evenly through it; each further level the frames halfway
+-- between all those before. A level of more than 16 frames is in parts of
+-- 16. A file with a cached sheet but no row here has one waiting to be sent.
+CREATE TABLE IF NOT EXISTS sheets (
+    node_id     TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    level       INTEGER NOT NULL,
+    part        INTEGER NOT NULL,
+    chat_id     TEXT NOT NULL,
+    message_id  INTEGER NOT NULL,
+    file_id     TEXT NOT NULL,
+    pack_offset INTEGER NOT NULL,
+    pack_length INTEGER NOT NULL,
+    PRIMARY KEY (node_id, level, part)
+);
+CREATE INDEX IF NOT EXISTS sheets_by_message ON sheets(chat_id, message_id);
 
 -- A drive's music library: which folders it covers and how songs are
 -- grouped, as JSON sealed with the drive's music key. No row, no library.

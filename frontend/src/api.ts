@@ -23,7 +23,11 @@ export type Entry = {
   size: number;
   created_at: number;
   thumb: boolean;
+  /** A video with a preview sheet (its level 0, at least). */
+  sheet?: boolean;
 };
+/** How a video's preview sheets are laid out; see sheets.ts. */
+export type SheetsInfo = { base: number; levels: number; span: number; w: number; h: number };
 /** What is known about a file beyond its name and size; any field may be missing.
  * `modified` is the file's own last-modified time in seconds; `taken` is
  * "YYYY-MM-DD HH:MM:SS" in the camera's local time. */
@@ -34,6 +38,7 @@ export type FileInfo = {
   modified?: number;
   taken?: string;
   camera?: string;
+  sheets?: SheetsInfo;
 } & SongInfo;
 /** A song's own tags. `track` and `disc` are "3" or "3/12". */
 export type SongInfo = {
@@ -66,6 +71,61 @@ export type ChunkFormats = { chunks: number; legacy: number };
  * `shared` other files in it) or is still `waiting` on the server to be sent
  * with them. */
 export type FileChunks = ChunkFormats & { messages: number; packed: boolean; waiting: boolean; shared: number };
+/** Where a thumbnail or a part of a preview sheet is: in a Telegram pack
+ * (`telegram`), in the server's local cache, and/or queued to be sent. */
+export type DebugSlot = {
+  telegram: { chat_id: string; message_id: number; file_id: string; pack_offset: number; pack_length: number } | null;
+  cached: boolean;
+  cached_bytes: number | null;
+  queued: boolean;
+};
+export type DebugChunk = {
+  idx: number;
+  format: number;
+  size: number;
+  sealed_size: number;
+  chat_id: string;
+  message_id: number;
+  file_id: string;
+  pack_offset: number | null;
+  pack_length: number | null;
+  /** Other files with a chunk in the same message. */
+  message_shared_with: number;
+  in_memory: boolean;
+  on_disk: boolean;
+  fetching: boolean;
+  head_bytes: number;
+  reformat_queued: boolean;
+};
+/** Everything the server stores about a node; only with TGDRIVE_DEBUG. */
+export type DebugDetails = {
+  drive: { id: string; name: string; protected: boolean };
+  node: {
+    id: string;
+    kind: "file" | "dir";
+    name: string;
+    parent_id: string | null;
+    size: number;
+    chunk_size: number | null;
+    state: string;
+    created_at: number;
+    wrapped_key_bytes: number | null;
+    name_enc_bytes: number;
+    info_enc_bytes: number | null;
+  };
+  path: Crumb[];
+  children?: number;
+  info?: FileInfo & Record<string, unknown>;
+  info_error?: string;
+  chunks?: DebugChunk[];
+  formats?: FileChunks | null;
+  waiting?: { format: number; size: number; sealed_size: number; path: string; in_current_pack: boolean } | null;
+  cached_ranges?: [number, number][];
+  upload?: boolean;
+  thumbnail?: DebugSlot & { failed: boolean };
+  sheets?: (DebugSlot & { level: number; part: number })[];
+  reformat: unknown;
+};
 /** ChunkFormats summed over many files, folders' contents included, with the
  * distinct Telegram `messages` they're in (a pack counts once), how many files
  * are `packed` and how many still `waiting` for their pack. */
@@ -481,6 +541,8 @@ type RecoveryResult = { recovery_key: string | null };
 
 export const api = {
   vault: () => request<VaultStatus>("GET", "/vault"),
+  /** Switches from the server's settings: `debug` is TGDRIVE_DEBUG. */
+  features: () => request<{ debug: boolean }>("GET", "/features"),
   setupVault: (password: string, adminPassword: string) =>
     request<{ recovery_key: string }>("POST", "/vault/setup", { password, admin_password: adminPassword || null }),
   unlockVault: (password: string) => request<unknown>("POST", "/vault/unlock", { password }),
@@ -612,7 +674,18 @@ export const api = {
   },
   /** Forgets the thumbnail, to make a new one. */
   deleteThumbnail: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/files/${id}/thumbnail`),
+  sheetUrl: (drive: string, id: string, level: number, part: number) =>
+    `/api${drivePath(drive)}/files/${id}/sheets/${level}/${part}`,
+  putSheet: async (drive: string, id: string, level: number, part: number, image: Blob) => {
+    const res = await fetch(`/api${drivePath(drive)}/files/${id}/sheets/${level}/${part}`, { method: "PUT", body: image });
+    if (!res.ok) throw new ApiError(res.status, `Preview upload failed (${res.status}).`);
+  },
+  /** Forgets a video's preview sheets, and what its details say of them. */
+  deleteSheets: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/files/${id}/sheets`),
 
+  /** Only when the server runs with TGDRIVE_DEBUG; 404 otherwise. */
+  debugDetails: (drive: string, id: string) =>
+    request<DebugDetails>("GET", `${drivePath(drive)}/nodes/${id}/debug`),
   chunkFormats: (drive: string, id: string) =>
     request<FileChunks>("GET", `${drivePath(drive)}/files/${id}/chunks`),
   reformat: (drive: string) => request<ReformatStatus>("GET", `${drivePath(drive)}/reformat`),

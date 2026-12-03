@@ -10,9 +10,11 @@ import { formatLength, isTransportStream } from "../format";
 import { BlobBytes, bytesFor, FetchError } from "../player/bytes";
 import type { AudioChoice, Engine as EngineType } from "../player/engine";
 import { languageKey, languageName, parseSubtitles, sidecarTag, type Cue } from "../player/subtitles";
+import { useSheetsVersion, type Frame } from "../sheets";
 import { fade, useIdle } from "./idle";
 import { Loading } from "./loading";
 import { Menu, MENU_ROW, MenuHeading } from "./menu";
+import { SheetFrame } from "./SheetFrame";
 
 /** Where a video comes from: a URL that answers range requests, or a local copy. */
 export type VideoSource = { url: string; size: number; blob?: Blob };
@@ -294,13 +296,20 @@ interface Span {
 
 const clockLabel = (s: number) => formatLength(Math.floor(Math.max(0, s)));
 
-/** What has been played, what is in memory, and what isn't. */
-function SeekBar({ time, duration, buffered, onSeek }: {
+/** Widest a frame of the preview sheet is shown over the seek bar, and tallest. */
+const FRAME_WIDTH = 192;
+const FRAME_HEIGHT = 160;
+
+/** What has been played, what is in memory, and what isn't; over it, where
+ * the pointer is, the frame there if the video has preview sheets. */
+function SeekBar({ time, duration, buffered, onSeek, frameAt }: {
   time: number;
   duration: number;
   buffered: Span[];
   onSeek: (time: number) => void;
+  frameAt?: (time: number) => Frame | null;
 }) {
+  useSheetsVersion();   // a finer sheet arriving shows at once
   const [hover, setHover] = useState<number | null>(null);
   const [drag, setDrag] = useState<number | null>(null);
   const bar = useRef<HTMLDivElement>(null);
@@ -310,6 +319,11 @@ function SeekBar({ time, duration, buffered, onSeek }: {
   };
   const pct = (t: number) => `${duration > 0 ? Math.min(100, (t / duration) * 100) : 0}%`;
   const shown = drag ?? time;
+  const pointed = drag ?? hover;
+  const frame = pointed !== null && frameAt ? frameAt(pointed) : null;
+  const frameWidth = frame ? Math.min(FRAME_WIDTH, Math.round((FRAME_HEIGHT * frame.w) / frame.h)) : 0;
+  // Kept inside the bar, the frame and all.
+  const edge = Math.max(28, frameWidth / 2 + 2);
   return (
     <div
       ref={bar}
@@ -355,12 +369,19 @@ function SeekBar({ time, duration, buffered, onSeek }: {
         className="absolute size-3 -translate-x-1/2 rounded-full bg-white opacity-0 shadow group-hover/bar:opacity-100 group-focus-visible/bar:opacity-100"
         style={{ left: pct(shown) }}
       />
-      {(drag ?? hover) !== null && (
+      {pointed !== null && (
         <span
-          className="pointer-events-none absolute bottom-full mb-1 -translate-x-1/2 rounded bg-black/80 px-1.5 py-0.5 text-xs tabular-nums text-white"
-          style={{ left: `clamp(1.75rem, ${pct((drag ?? hover)!)}, calc(100% - 1.75rem))` }}
+          className="pointer-events-none absolute bottom-full mb-1 flex -translate-x-1/2 flex-col items-center gap-1"
+          style={{ left: `clamp(${edge}px, ${pct(pointed)}, calc(100% - ${edge}px))` }}
         >
-          {clockLabel((drag ?? hover)!)}
+          {frame && (
+            <SheetFrame
+              frame={frame}
+              className="block rounded-md border border-white/25 bg-black shadow-lg shadow-black/50"
+              style={{ width: frameWidth, height: Math.round((frameWidth * frame.h) / frame.w) }}
+            />
+          )}
+          <span className="rounded bg-black/80 px-1.5 py-0.5 text-xs tabular-nums text-white">{clockLabel(pointed)}</span>
         </span>
       )}
     </div>
@@ -378,6 +399,8 @@ export interface VideoPlayerProps {
   focus?: boolean;
   onLoadedMetadata?: (video: HTMLVideoElement) => void;
   onTimeUpdate?: (video: HTMLVideoElement) => void;
+  /** The frame of the video's preview sheet nearest a time, to show over the seek bar. */
+  frameAt?: (time: number) => Frame | null;
 }
 
 /** Fills the space it's given from the start, so nothing jumps once the video's size is known. */
@@ -404,7 +427,8 @@ export function VideoPlayer(props: VideoPlayerProps) {
 }
 
 function Player({
-  source, name, subtitles: files = [], autoPlay = true, focus = false, onLoadedMetadata, onTimeUpdate, mode, startAt, onFail,
+  source, name, subtitles: files = [], autoPlay = true, focus = false, onLoadedMetadata, onTimeUpdate, frameAt, mode, startAt,
+  onFail,
 }: VideoPlayerProps & { mode: Mode; startAt: number; onFail: (time: number) => void }) {
   const root = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
@@ -680,7 +704,7 @@ function Player({
         data-control
         className={`absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/55 to-transparent px-3 pb-2 pt-8 ${fade(hidden)}`}
       >
-        <SeekBar time={time} duration={duration} buffered={buffered} onSeek={seek} />
+        <SeekBar time={time} duration={duration} buffered={buffered} onSeek={seek} frameAt={frameAt} />
         <div className="flex items-center gap-0.5 text-sm">
           <button type="button" onClick={toggle} aria-label={playing ? "Pause" : "Play"} title={playing ? "Pause (Space)" : "Play (Space)"} className={BUTTON}>
             {playing ? <Pause size={20} className="fill-current" /> : <Play size={20} className="fill-current" />}

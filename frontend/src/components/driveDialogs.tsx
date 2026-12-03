@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 
 import { api, type ReformatStatus, type WebDavStatus } from "../api";
 import { DRIVE_NAME, formatDate, PASSWORD_MIN } from "../format";
+import { sheetsAfterRewrite } from "../sheets";
 import { Button, Dialog, DialogActions, ErrorNote, Field, useSubmit } from "./ui";
 
 export function checkNewPassword(password: string, repeat: string): string | null {
@@ -822,7 +823,17 @@ export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () 
                 Resume
               </Button>
             ) : (
-              <Button variant="primary" disabled={busy || legacy === 0} onClick={() => act(() => api.startReformat(drive, null))}>
+              <Button
+                variant="primary"
+                disabled={busy || legacy === 0}
+                onClick={() =>
+                  act(async () => {
+                    const next = await api.startReformat(drive, null);
+                    sheetsAfterRewrite(drive, null);   // its videos get previews when it's over
+                    return next;
+                  })
+                }
+              >
                 Rewrite all
               </Button>
             )}

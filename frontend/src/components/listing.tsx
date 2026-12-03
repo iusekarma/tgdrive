@@ -10,14 +10,18 @@ import {
   type Ref,
   type RefObject,
 } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 
 import { api, type Entry } from "../api";
+import { infoKey } from "../fileinfo";
 import { driveUrl, formatDate, formatSize, previewKind, typeName } from "../format";
+import { canSheet, FIRST_LEVELS, frameAt, useSheetsVersion } from "../sheets";
 import type { Sort, SortKey } from "../sorting";
 import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
 import { KindIcon } from "./details";
 import { scrollToRow, useVisibleRows } from "./rows";
+import { SheetFrame } from "./SheetFrame";
 import { ICON_BUTTON } from "./ui";
 
 /** A row scrolled straight past doesn't ask for its thumbnail. */
@@ -53,6 +57,119 @@ function Thumb({ drive, entry, large = false }: { drive: string; entry: Entry; l
         </>
       ) : (
         <KindIcon entry={entry} size={large ? 38 : 17} className="shrink-0" />
+      )}
+      {large && entry.sheet && canSheet(entry) && <Scrub drive={drive} entry={entry} />}
+    </span>
+  );
+}
+
+/** How long a finger rests on a video's tile before sliding it scrubs, rather than scrolls. */
+const HOLD = 350;
+/** How far a finger may drift while held before it counts as scrolling. */
+const DRIFT = 10;
+
+/** On a video's tile, the frame where the mouse is across it, from its
+ * preview sheets: the coarse levels only, which a run over a folder makes.
+ * On a touch screen, press and hold the tile, then slide: a finger that
+ * moves at once scrolls the page as usual, and a tap still opens it. */
+function Scrub({ drive, entry }: { drive: string; entry: Entry }) {
+  const [at, setAt] = useState<number | null>(null);
+  const box = useRef<HTMLSpanElement>(null);
+  // A hold-and-slide ends without opening the video: the click after it is swallowed.
+  const swallowUntil = useRef(0);
+  // Its details say how the sheets are laid out; asked for the first time it's pointed at.
+  const info = useQuery({
+    queryKey: infoKey(drive, entry.id),
+    queryFn: () => api.fileInfo(drive, entry.id),
+    enabled: at !== null,
+    staleTime: Infinity,
+  });
+  useSheetsVersion(at !== null);
+  const sheets = info.data?.sheets;
+  const frame =
+    at !== null && sheets && sheets.levels > 0
+      ? frameAt(drive, entry.id, { ...sheets, levels: Math.min(sheets.levels, FIRST_LEVELS) }, at)
+      : null;
+
+  const place = (clientX: number) => {
+    const r = box.current?.getBoundingClientRect();
+    if (r) setAt(Math.min(1, Math.max(0, (clientX - r.left) / r.width)));
+  };
+
+  // Touch, by hand: only a non-passive touchmove can keep the page from scrolling once the hold has begun.
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    let timer = 0;
+    let start: { x: number; y: number } | null = null;
+    let holding = false;
+    const stop = () => {
+      clearTimeout(timer);
+      start = null;
+      if (!holding) return;
+      holding = false;
+      swallowUntil.current = Date.now() + 600;
+      setAt(null);
+    };
+    const onStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return stop();
+      const t = e.touches[0];
+      const at = { x: t.clientX, y: t.clientY };
+      start = at;
+      timer = window.setTimeout(() => {
+        holding = true;
+        navigator.vibrate?.(10);
+        place(at.x);
+      }, HOLD);
+    };
+    const onMove = (e: TouchEvent) => {
+      const t = e.touches[0];
+      if (holding) {
+        e.preventDefault();
+        place(t.clientX);
+      } else if (start && Math.hypot(t.clientX - start.x, t.clientY - start.y) > DRIFT) {
+        clearTimeout(timer);   // scrolling
+        start = null;
+      }
+    };
+    // A long press would otherwise bring up the browser's own menu, or select text.
+    const onMenu = (e: Event) => {
+      if (start || holding) e.preventDefault();
+    };
+    el.addEventListener("touchstart", onStart, { passive: true });
+    el.addEventListener("touchmove", onMove, { passive: false });
+    el.addEventListener("touchend", stop);
+    el.addEventListener("touchcancel", stop);
+    el.addEventListener("contextmenu", onMenu);
+    return () => {
+      clearTimeout(timer);
+      el.removeEventListener("touchstart", onStart);
+      el.removeEventListener("touchmove", onMove);
+      el.removeEventListener("touchend", stop);
+      el.removeEventListener("touchcancel", stop);
+      el.removeEventListener("contextmenu", onMenu);
+    };
+  }, []);
+
+  return (
+    <span
+      ref={box}
+      aria-hidden="true"
+      className="absolute inset-0 select-none [-webkit-touch-callout:none]"
+      onPointerMove={(e) => e.pointerType === "mouse" && place(e.clientX)}
+      onPointerLeave={(e) => e.pointerType === "mouse" && setAt(null)}
+      onClickCapture={(e) => {
+        if (Date.now() > swallowUntil.current) return;
+        swallowUntil.current = 0;
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+    >
+      {frame && <SheetFrame frame={frame} className="absolute inset-0 h-full w-full bg-black object-contain" />}
+      {frame && (
+        <span className="absolute inset-x-0 bottom-0 h-0.5 bg-black/40">
+          <span className="block h-full bg-accent" style={{ width: `${at! * 100}%` }} />
+        </span>
       )}
     </span>
   );

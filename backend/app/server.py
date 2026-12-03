@@ -174,6 +174,20 @@ class QueueLeave(BaseModel):
     client: ClientId
 
 
+class SheetsInfo(BaseModel):
+    """How a video's preview sheets are laid out, so a browser can tell which
+    frame is where without fetching them. Level 0 has `base` frames spread
+    evenly over `span` seconds, and level k > 0 base * 2^(k-1) frames halfway
+    between those of the levels before; `levels` of them are complete. Each
+    frame is `w` by `h` pixels, 4 to a row, at most 16 to a part."""
+    model_config = {"extra": "forbid"}
+    base: int = Field(ge=1, le=64)
+    levels: int = Field(ge=0, le=thumbs.SHEET_LEVELS)
+    span: float = Field(gt=0, le=10_000_000)
+    w: int = Field(ge=1, le=thumbs.SHEET_SIDE // 4)
+    h: int = Field(ge=1, le=thumbs.SHEET_SIDE // 4)
+
+
 class FileInfo(BaseModel):
     """Details a browser read from a file it had in hand: while uploading it,
     or while showing it. Only what is sent is changed. `modified` is the
@@ -195,6 +209,7 @@ class FileInfo(BaseModel):
     disc: str | None = Field(None, pattern=r"^\d{1,4}(/\d{1,4})?$")
     year: int | None = Field(None, ge=1, le=9999)
     genre: str | None = Field(None, max_length=200)
+    sheets: SheetsInfo | None = None
 
 
 class NodeList(BaseModel):
@@ -488,6 +503,13 @@ router = APIRouter(prefix="/api")
 @router.get("/health")
 async def health():
     return {"ok": True}
+
+
+@router.get("/features")
+async def features(request: Request):
+    """Switches the UI reads from the server's settings. `debug` (TGDRIVE_DEBUG)
+    shows storage internals: chunk counts in Details, and a page of them."""
+    return {"debug": request.app.state.cfg.debug}
 
 
 @router.get("/vault")
@@ -961,6 +983,19 @@ async def chunk_formats(node_id: str, drive: Drive = Depends(unlocked_drive), st
     return store.chunk_formats(drive, node_id)
 
 
+@router.get("/drives/{name}/nodes/{node_id}/debug")
+async def debug_details(node_id: str, request: Request, drive: Drive = Depends(unlocked_drive),
+                        store: Storage = Depends(get_store)):
+    """Everything stored about a file or folder, for testing. Only when
+    TGDRIVE_DEBUG is on; reads the database and local caches, not Telegram."""
+    if not request.app.state.cfg.debug:
+        raise HTTPException(404, "debug details are off; set TGDRIVE_DEBUG=true")
+    details = store.debug_details(drive, node_id)
+    details["drive"] = {"id": drive.id, "name": drive.name, "protected": drive.protected}
+    details["reformat"] = request.app.state.reformat.status(drive)
+    return details
+
+
 @router.post("/drives/{name}/sizes")
 async def tree_size(body: NodeList, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
     """How many files and folders the given items and everything under them
@@ -1154,6 +1189,49 @@ async def delete_thumbnail(node_id: str, drive: Drive = Depends(unlocked_drive),
     """Forgets the thumbnail, to make a new one: the browser sends it, or for
     an image the next GET makes it."""
     await store.remove_thumbnail(drive, node_id)
+    return Response(status_code=204)
+
+
+SheetLevel = Annotated[int, Path(ge=0, lt=thumbs.SHEET_LEVELS)]
+SheetPart = Annotated[int, Path(ge=0, lt=thumbs.SHEET_PARTS)]
+
+
+@router.get("/drives/{name}/files/{node_id}/sheets/{level}/{part}")
+async def get_sheet(node_id: str, level: SheetLevel, part: SheetPart, drive: Drive = Depends(unlocked_drive),
+                    store: Storage = Depends(get_store)):
+    """One part of a video's preview sheet, a WebP (see SheetsInfo). 404
+    when it has none; 503 when it is only in Telegram and Telegram failed."""
+    data = await store.sheet(drive, node_id, level, part)
+    if data is None:
+        raise HTTPException(404, "no preview sheet")
+    return Response(data, media_type="image/webp", headers={
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+    })
+
+
+@router.put("/drives/{name}/files/{node_id}/sheets/{level}/{part}", status_code=204)
+async def put_sheet(node_id: str, level: SheetLevel, part: SheetPart, request: Request,
+                    drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    """The body is the grid of frames the browser drew, as any image. It is
+    decoded and re-encoded before it is stored."""
+    data = bytearray()
+    async for piece in request.stream():
+        data += piece
+        if len(data) > thumbs.UPLOAD_MAX:
+            raise HTTPException(413, "preview sheet is too large")
+    await store.set_sheet(drive, node_id, level, part, bytes(data))
+    return Response(status_code=204)
+
+
+@router.delete("/drives/{name}/files/{node_id}/sheets", status_code=204)
+async def delete_sheets(node_id: str, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    """Forgets the video's preview sheets, and what the details say of them, to make them afresh."""
+    await store.remove_sheets(drive, node_id)
+    info = store.info(drive, node_id)
+    if "sheets" in info:
+        del info["sheets"]
+        store.replace_info(drive, node_id, info)
     return Response(status_code=204)
 
 

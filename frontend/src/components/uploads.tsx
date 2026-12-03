@@ -7,6 +7,7 @@ import { formatDuration, formatSize } from "../format";
 import { infoKey } from "../fileinfo";
 import { refreshSoon } from "../refresh";
 import { useSavedFlag } from "../saved";
+import { sendSheets } from "../sheets";
 import { sendDetails } from "../thumbs";
 import { Button, Dialog, DialogActions, ICON_BUTTON } from "./ui";
 
@@ -497,6 +498,12 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
           void sendDetails(batch.drive, entry.id, file).then(({ thumb, info }) => {
             if (thumb) refreshSoon(queryClient, batch.drive);
             if (info) queryClient.setQueryData(infoKey(batch.drive, entry.id), info);
+          });
+          // A video's preview sheets, all of them, from the same local copy; one video at a time.
+          void sendSheets(batch.drive, entry.id, file).then((info) => {
+            if (!info) return;
+            refreshSoon(queryClient, batch.drive);
+            queryClient.setQueryData(infoKey(batch.drive, entry.id), info);
           });
         },
         (e: unknown) => {
