@@ -427,6 +427,8 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_PACK_WAIT_SECONDS` | `5` | How long a pack that isn't full waits for more files before it is sent |
 | `TGDRIVE_THUMB_PACK_WAIT_SECONDS` | `60` | The same for thumbnails, which go to the channel in packs of their own |
 | `TGDRIVE_REFORMAT_ON_READ` | `true` | Files uploaded before chunks were sealed in segments are rewritten in the new format, chunk by chunk, as they are read. Costs one upload per chunk read; `false` leaves them until you choose **Storage format** in a drive's menu |
+| `TGDRIVE_FFMPEG` | `auto` | Video previews (the frames shown when scrubbing a video's tile or seek bar) made on the server with ffmpeg, for any video, including those browsers can't play (HEVC, AVI, MPEG-TS...). `auto` turns it on when `ffmpeg` and `ffprobe` are installed. In Docker, set `TGDRIVE_FFMPEG=true` in the `.env` next to `compose.yaml` and rebuild, which puts ffmpeg in the image (a few hundred MB larger) |
+| `TGDRIVE_FFMPEG_AFTER_UPLOAD` | `true` | With server previews on, a new video that has no preview two minutes after its upload (no browser could make one, or it came over WebDAV) gets one from the server |
 | `TGDRIVE_TRANSPORT` | `telegram` | `local` stores chunks on disk instead, for trying tgdrive without Telegram |
 | `TGDRIVE_LOCAL_DIR` | `./data/blobs` | Where chunks go with `TGDRIVE_TRANSPORT=local` |
 | `TGDRIVE_DB` | `./data/tgdrive.db` | Database path (fixed to `/data` in Docker) |
@@ -543,6 +545,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET | `/api/drives/{name}/zips/{id}` | The zip, streamed as it is built (stored, not compressed; length known up front) |
 | GET · PUT · DELETE | `/api/drives/{name}/files/{id}/thumbnail` | Get, upload, or forget (to make a new one) a 320px WebP thumbnail |
 | GET | `/api/drives/{name}/files/{id}/preview` | A HEIC/HEIF image (up to 50 MB) converted to JPEG for viewing |
+| POST · GET · DELETE | `/api/drives/{name}/files/{id}/sheets/make` | With `TGDRIVE_FFMPEG`: have the server make a video's preview sheets (up to `levels`, `exact` frames or keyframes) / how that is going (`state`, `progress`, `info`) / stop it |
 | GET · PUT | `/api/drives/{name}/files/{id}/info` | Get or merge a file's details (dimensions, length, dates, camera) |
 | GET | `/api/drives/{name}/files/{id}/chunks` | How many of the file's chunks are still in the old storage format |
 | POST | `/api/drives/{name}/chunks` | The same, summed over `ids` (files, and everything under folders) |

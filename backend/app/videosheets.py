@@ -1,0 +1,587 @@
+"""Video preview sheets made on the server with ffmpeg (TGDRIVE_FFMPEG), for
+videos a browser can't make them of: a codec or container it can't play, a
+transport stream, or no tab open at all.
+
+They are the sheets a browser makes (frontend/src/sheets.ts): the plan
+(base, levels, span, w, h) is worked out the same way and stored in the same
+place, so browsers show them, and could go on from them, without telling
+them apart.
+
+ffmpeg reads the file over HTTP from a server of this process on 127.0.0.1
+(Source), which serves the plaintext from Storage.download by ranges: a seek
+fetches only what it covers from Telegram, as a browser's would. What was
+read is kept in memory for the run (BLOCK_CACHE), so the index each ffmpeg
+run reads again comes from Telegram once. There is one ffmpeg run per frame,
+at the keyframe at or before its moment (or exactly there, when asked).
+
+ffmpeg parses whatever was uploaded, so it is kept on a short lead: only the
+container formats in FORMATS are opened (no playlists, which could point
+anywhere), only over http and tcp, one run at a time, at a lower priority,
+for at most RUN_SECONDS.
+
+Jobs come from two places. After an upload (after_upload), a video that
+still has no sheet AFTER_UPLOAD seconds later gets FIRST_LEVELS levels: by
+then a browser that had the file has made its own from its local copy. And
+browsers ask (ask), for videos they can't make sheets of themselves, or to
+have the server do the work. The queue lives in memory and holds the keys
+of the drives it has work in until that work is done, like a rewrite does;
+a restart forgets it.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from io import BytesIO
+from typing import AsyncIterator, Callable
+
+from PIL import Image
+
+from .storage import Drive, Entry, Storage
+
+log = logging.getLogger("tgdrive.videosheets")
+
+# --- the layout, as frontend/src/sheets.ts has it ------------------------------
+
+FRAME_SIDE = 240     # longest side of one frame, in pixels
+COLUMNS = 4
+PER_PART = 16        # frames in one part of a level
+GAP = 15             # seconds between frames that are close enough
+LAST_LEVEL = 4
+SHORT = 30           # videos shorter than this get 8 frames, not 16, and no more
+MISSES = 3           # frames missed in a row, after some came, before giving up
+FIRST_LEVELS = 2     # what a video gets without being opened
+THUMB_SIDE = 320     # as thumbs.SIZE
+
+
+def sheet_levels(base: int, span: float) -> int:
+    """How many levels a video of this length gets."""
+    level = 0
+    while level < LAST_LEVEL and span / (base * 2 ** level) > GAP:
+        level += 1
+    return 1 if base < 16 else level + 1
+
+
+def level_frames(base: int, level: int) -> int:
+    return base if level == 0 else base * 2 ** (level - 1)
+
+
+def frame_place(base: int, level: int, m: int) -> float:
+    """How far into the video (0 to 1) frame m of a level is."""
+    return m / base if level == 0 else (2 * m + 1) / (base * 2 ** level)
+
+
+def frame_time(plan: dict, level: int, m: int) -> float:
+    """When that is, in seconds. The very first frame is a moment in, past a black first frame."""
+    place = frame_place(plan["base"], level, m)
+    return min(2, plan["span"] / (4 * plan["base"])) if place == 0 else place * plan["span"]
+
+
+def new_plan(duration: float, width: int, height: int) -> dict:
+    scale = FRAME_SIDE / max(width, height)
+    return {
+        "base": 8 if duration < SHORT else 16,
+        "levels": 0,
+        "span": round(duration, 3),
+        "w": max(1, round(width * scale)),
+        "h": max(1, round(height * scale)),
+    }
+
+
+def thumb_time(duration: float) -> float:
+    """As frameTime in frontend/src/thumbs.ts."""
+    return min(max(duration * 0.1, 3), 180, duration / 2)
+
+
+VIDEO_EXTENSIONS = {".mp4", ".m4v", ".mov", ".webm", ".mkv", ".ogv", ".m2ts", ".mts", ".ts",
+                    ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp"}
+TS_TEXT_MAX = 1024 * 1024   # a smaller .ts is TypeScript, as format.ts has it
+
+
+def is_video(name: str, size: int) -> bool:
+    ext = os.path.splitext(name)[1].lower()
+    if ext == ".ts":
+        return size > TS_TEXT_MAX
+    return ext in VIDEO_EXTENSIONS and size > 0
+
+
+# --- serving a file to ffmpeg ---------------------------------------------------
+
+BLOCK = 256 * 1024
+BLOCK_CACHE = 64 * 1024 * 1024   # per file being served
+SEND_AHEAD = 64 * 1024           # what may be on its way to ffmpeg before it reads it
+
+Opener = Callable[[int, int], AsyncIterator[bytes]]
+
+
+class _Served:
+    """One file, and the blocks of it read so far (the least recently used go first)."""
+
+    def __init__(self, size: int, opener: Opener):
+        self.size = size
+        self.opener = opener
+        self.blocks: OrderedDict[int, bytes] = OrderedDict()
+        self.total = 0
+
+    def _keep(self, n: int, block: bytes) -> None:
+        old = self.blocks.pop(n, None)
+        if old is not None:
+            self.total -= len(old)
+        self.blocks[n] = block
+        self.total += len(block)
+        while self.total > BLOCK_CACHE:
+            _, gone = self.blocks.popitem(last=False)
+            self.total -= len(gone)
+
+    async def read(self, start: int, end: int) -> AsyncIterator[bytes]:
+        """Bytes [start, end): kept blocks from memory, the rest read from
+        the opener in one go up to the next block kept, and kept."""
+        pos = start
+        while pos < end:
+            n = pos // BLOCK
+            block = self.blocks.get(n)
+            if block is not None:
+                self.blocks.move_to_end(n)
+                at = n * BLOCK
+                yield block[pos - at:end - at]
+                pos = min(at + len(block), end)
+                continue
+            last, final = n, (end - 1) // BLOCK
+            while last < final and last + 1 not in self.blocks:
+                last += 1
+            a, b = n * BLOCK, min((last + 1) * BLOCK, self.size)
+            at = a
+            buf = bytearray()
+            async with contextlib.aclosing(self.opener(a, b)) as pieces:
+                async for piece in pieces:
+                    buf += piece
+                    while len(buf) >= BLOCK or (buf and at + len(buf) >= b):
+                        take = min(BLOCK, len(buf))
+                        block = bytes(buf[:take])
+                        del buf[:take]
+                        self._keep(at // BLOCK, block)
+                        if at + take > pos and pos < end:
+                            yield block[pos - at:min(end, at + take) - at]
+                            pos = min(end, at + take)
+                        at += take
+            if at < b:
+                raise OSError("the file is shorter than recorded")
+
+
+class Source:
+    """A small HTTP server on 127.0.0.1, on a port of its own, serving files
+    by range to ffmpeg. Each file is at a random path for as long as `serve`
+    lasts; anything else is a 404."""
+
+    def __init__(self) -> None:
+        self._server: asyncio.Server | None = None
+        self._files: dict[str, _Served] = {}
+        self.port = 0
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self._server.wait_closed(), 5)
+
+    @contextlib.contextmanager
+    def serve(self, size: int, opener: Opener):
+        token = secrets.token_urlsafe(24)
+        self._files[token] = _Served(size, opener)
+        try:
+            yield f"http://127.0.0.1:{self.port}/{token}"
+        finally:
+            del self._files[token]
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 30)
+            lines = head.decode("latin-1").split("\r\n")
+            method, path, _ = lines[0].split(" ", 2)
+            headers = {}
+            for line in lines[1:]:
+                name, _, value = line.partition(":")
+                headers[name.strip().lower()] = value.strip()
+            served = self._files.get(path.lstrip("/"))
+            if served is None or method not in ("GET", "HEAD"):
+                writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            size = served.size
+            start, end, status, extra = 0, size, "200 OK", ""
+            m = re.fullmatch(r"bytes=(\d+)-(\d*)", headers.get("range", ""))
+            if m:
+                start = int(m.group(1))
+                end = min(int(m.group(2)) + 1, size) if m.group(2) else size
+                if start >= size or start >= end:
+                    writer.write(f"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\n"
+                                 "Content-Length: 0\r\nConnection: close\r\n\r\n".encode())
+                    return
+                status, extra = "206 Partial Content", f"Content-Range: bytes {start}-{end - 1}/{size}\r\n"
+            writer.write(f"HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n"
+                         f"Content-Length: {end - start}\r\nAccept-Ranges: bytes\r\n{extra}"
+                         "Connection: close\r\n\r\n".encode())
+            if method == "GET":
+                # ffmpeg asks for everything from where it seeks to, and hangs
+                # up once it has its frame: what went out ahead of its reading
+                # was fetched for nothing, so very little does.
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_AHEAD)
+                writer.transport.set_write_buffer_limits(high=SEND_AHEAD)
+                async with contextlib.aclosing(served.read(start, end)) as pieces:
+                    async for piece in pieces:
+                        for i in range(0, len(piece), SEND_AHEAD):
+                            writer.write(piece[i:i + SEND_AHEAD])
+                            await writer.drain()
+            await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                asyncio.TimeoutError, ValueError):
+            pass   # ffmpeg went on to another range, or sent nonsense
+        except Exception:
+            log.warning("could not serve a video to ffmpeg", exc_info=True)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+
+# --- ffmpeg -----------------------------------------------------------------------
+
+#: Demuxers ffmpeg may open (as ffmpeg names them; "mov" is MP4 too, and
+#: "matroska" WebM). Playlist formats (HLS, concat...) can name other files
+#: and URLs, so they are left out.
+FORMATS = "mov,matroska,avi,mpegts,flv,asf,mpeg,ogg"
+INPUT = ["-protocol_whitelist", "http,tcp", "-format_whitelist", FORMATS]
+RUN_SECONDS = 120   # one run, which may have to wait for Telegram
+
+
+class FFmpegError(Exception):
+    pass
+
+
+class FFmpeg:
+    def __init__(self, ffmpeg: str, ffprobe: str, nice: str | None = None):
+        self.ffmpeg = ffmpeg
+        self.ffprobe = ffprobe
+        self._prefix = [nice, "-n", "10"] if nice else []
+
+    @classmethod
+    def find(cls) -> FFmpeg | None:
+        ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            return None
+        return cls(ffmpeg, ffprobe, shutil.which("nice"))
+
+    async def _run(self, args: list[str]) -> bytes:
+        proc = await asyncio.create_subprocess_exec(
+            *self._prefix, *args, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), RUN_SECONDS)
+        except BaseException:   # timed out, or the job was stopped
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(proc.wait(), 5)
+            raise
+        if proc.returncode != 0:
+            message = err.decode(errors="replace").strip().splitlines()
+            raise FFmpegError(message[-1] if message else f"ffmpeg exited with {proc.returncode}")
+        return out
+
+    async def probe(self, url: str) -> tuple[float, int, int]:
+        """(duration in seconds, width, height) of the first video stream that
+        isn't cover art, as shown: pixel aspect and rotation applied."""
+        try:
+            out = await self._run([self.ffprobe, "-v", "error", *INPUT, "-print_format", "json",
+                                   "-show_format", "-show_streams", "-select_streams", "V:0", url])
+        except asyncio.TimeoutError:
+            raise FFmpegError("reading the video took too long") from None
+        data = json.loads(out or b"{}")
+        streams = data.get("streams") or []
+        if not streams:
+            raise FFmpegError("no video in the file")
+        s = streams[0]
+        w, h = int(s.get("width") or 0), int(s.get("height") or 0)
+        sar = re.fullmatch(r"(\d+):(\d+)", s.get("sample_aspect_ratio") or "")
+        if sar and int(sar.group(1)) > 0 and int(sar.group(2)) > 0:
+            w = round(w * int(sar.group(1)) / int(sar.group(2)))
+        rotation = 0.0
+        for side in s.get("side_data_list") or []:
+            if "rotation" in side:
+                rotation = float(side["rotation"])
+        if not rotation and (s.get("tags") or {}).get("rotate"):
+            rotation = float(s["tags"]["rotate"])
+        if round(abs(rotation)) % 180 == 90:
+            w, h = h, w
+        duration = 0.0
+        for d in ((data.get("format") or {}).get("duration"), s.get("duration")):
+            with contextlib.suppress(TypeError, ValueError):
+                duration = duration or float(d)
+        if not (w > 0 and h > 0 and duration > 0 and math.isfinite(duration)):
+            raise FFmpegError("the video's size or length can't be read")
+        return duration, w, h
+
+    async def frame(self, url: str, at: float, w: int, h: int, exact: bool) -> Image.Image:
+        """The frame at `at` seconds, `w` by `h`; unless `exact`, the keyframe
+        at or before it, which costs far less to fetch. Decoding only
+        keyframes keeps a seek that lands between them (in a transport stream)
+        from showing a broken picture, but some keyframes (HEVC's open-GOP
+        ones) give nothing that way: those are decoded as usual."""
+        if exact:
+            return await self._frame(url, at, w, h, [])
+        try:
+            return await self._frame(url, at, w, h, ["-noaccurate_seek", "-skip_frame", "nokey"])
+        except FFmpegError:
+            return await self._frame(url, at, w, h, ["-noaccurate_seek"])
+
+    async def _frame(self, url: str, at: float, w: int, h: int, seek: list[str]) -> Image.Image:
+        args = [self.ffmpeg, "-nostdin", "-v", "error", *INPUT, "-threads", "1", *seek,
+                "-ss", f"{max(at, 0):.3f}", "-i", url, "-map", "0:V:0", "-an", "-sn", "-dn",
+                "-frames:v", "1", "-fps_mode", "passthrough", "-vf", f"scale={w}:{h}:flags=bilinear,format=rgb24",
+                "-f", "rawvideo", "pipe:1"]
+        try:
+            out = await self._run(args)
+        except asyncio.TimeoutError:
+            raise FFmpegError("the frame took too long") from None
+        if len(out) != w * h * 3:
+            raise FFmpegError("no frame there")
+        return Image.frombytes("RGB", (w, h), out)
+
+
+def _png(im: Image.Image) -> bytes:
+    buf = BytesIO()
+    im.save(buf, "PNG", compress_level=1)   # re-encoded as WebP when stored
+    return buf.getvalue()
+
+
+# --- the jobs -------------------------------------------------------------------
+
+AFTER_UPLOAD = 120.0   # seconds a new video is left for the browser that sent it
+KEEP_FINISHED = 600.0  # seconds a finished job's outcome can still be asked for
+
+
+@dataclass(eq=False)
+class _Job:
+    drive: Drive
+    node_id: str
+    levels: int | None   # up to this many; None for all the video gets
+    exact: bool
+    asked: bool          # by a browser, rather than after an upload
+    after: float         # when it may start (time.monotonic)
+    state: str = "queued"   # queued, working, done, failed, cancelled
+    progress: float = 0.0
+    error: str | None = None
+    finished: float = 0.0
+
+
+class ServerSheets:
+    """The queue of videos to make sheets of, worked through one at a time."""
+
+    def __init__(self, store: Storage, ffmpeg: FFmpeg, auto: bool = True):
+        self.store = store
+        self.ffmpeg = ffmpeg
+        self.auto = auto
+        self.source = Source()
+        self._jobs: dict[str, _Job] = {}   # by node id, in the order they came
+        self._wake = asyncio.Event()
+        self._task: asyncio.Task | None = None
+        self._current: tuple[_Job, asyncio.Task] | None = None
+
+    async def start(self) -> None:
+        await self.source.start()
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(BaseException):
+                await self._task
+        await self.source.stop()
+
+    # --- asking -----------------------------------------------------------
+
+    def after_upload(self, drive: Drive, entry: Entry) -> None:
+        """A file has just been uploaded: a video gets sheets if no browser made them."""
+        if not self.auto or entry.kind != "file" or not is_video(entry.name, entry.size):
+            return
+        job = self._jobs.get(entry.id)
+        if job is not None and job.state in ("queued", "working"):
+            return
+        self._add(_Job(drive, entry.id, FIRST_LEVELS, False, False, time.monotonic() + AFTER_UPLOAD))
+
+    def ask(self, drive: Drive, node_id: str, levels: int | None, exact: bool) -> dict:
+        """Makes the video's sheets up to `levels` (None: all), before any
+        that are only waiting after an upload. Asking again while one is
+        queued widens it; while one is working, it stands."""
+        job = self._jobs.get(node_id)
+        if job is not None and job.state == "queued":
+            if job.asked:
+                job.levels = None if levels is None or job.levels is None else max(levels, job.levels)
+                job.exact = job.exact or exact
+            else:   # only waiting after an upload: what is asked for now is what counts
+                job.levels, job.exact = levels, exact
+            job.asked, job.after, job.drive = True, 0.0, drive
+            self._wake.set()
+        elif job is None or job.state != "working":
+            self._add(_Job(drive, node_id, levels, exact, True, 0.0))
+        return self.status(drive, node_id)
+
+    def cancel(self, drive: Drive, node_id: str) -> None:
+        job = self._jobs.get(node_id)
+        if job is None or job.drive.id != drive.id or job.state not in ("queued", "working"):
+            return
+        self._finish(job, "cancelled")
+        if self._current is not None and self._current[0] is job:
+            self._current[1].cancel()
+
+    def status(self, drive: Drive, node_id: str) -> dict:
+        """What became of the video's job: its state ("none" when there was
+        none lately), how far along it is (0 to 1), and once it has begun,
+        the file's details as they now are."""
+        self._prune()
+        job = self._jobs.get(node_id)
+        if job is None or job.drive.id != drive.id:
+            return {"state": "none"}
+        out: dict = {"state": job.state, "progress": round(job.progress, 3)}
+        if job.error:
+            out["error"] = job.error
+        if job.state != "queued":
+            with contextlib.suppress(Exception):
+                out["info"] = self.store.info(drive, node_id)
+        return out
+
+    def _add(self, job: _Job) -> None:
+        self._prune()
+        self._jobs.pop(job.node_id, None)
+        self._jobs[job.node_id] = job
+        self._wake.set()
+
+    def _finish(self, job: _Job, state: str, error: str | None = None) -> None:
+        job.state, job.error, job.finished = state, error, time.monotonic()
+
+    def _prune(self) -> None:
+        now = time.monotonic()
+        for node_id, job in list(self._jobs.items()):
+            if job.finished and now - job.finished > KEEP_FINISHED:
+                del self._jobs[node_id]
+
+    def _next(self) -> tuple[_Job | None, float | None]:
+        """The job to do now (those asked for first), or else how long until one may start."""
+        now = time.monotonic()
+        waiting = [j for j in self._jobs.values() if j.state == "queued"]
+        for job in sorted(waiting, key=lambda j: not j.asked):
+            if job.after <= now:
+                return job, None
+        return None, (min(j.after for j in waiting) - now if waiting else None)
+
+    # --- working ----------------------------------------------------------
+
+    async def _loop(self) -> None:
+        while True:
+            job, wait = self._next()
+            if job is None:
+                self._wake.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._wake.wait(), wait)
+                continue
+            job.state, job.progress = "working", 0.0
+            task = asyncio.create_task(self._make(job))
+            self._current = (job, task)
+            try:
+                await task
+            except asyncio.CancelledError:
+                if job.state != "cancelled":   # the server is stopping
+                    task.cancel()
+                    raise
+            except Exception as e:
+                reason = str(e) or type(e).__name__
+                log.info("no preview of video %s: %s", job.node_id, reason)
+                self._finish(job, "failed", reason)
+            else:
+                self._finish(job, "done")
+            finally:
+                self._current = None
+
+    async def _make(self, job: _Job) -> None:
+        store, drive, node_id = self.store, job.drive, job.node_id
+        entry = store.stat(drive, node_id)
+        if not job.asked and store.has_sheet(node_id):
+            return   # the browser that uploaded it made them
+        info = store.info(drive, node_id)
+        going = info.get("sheets") if (info.get("sheets") or {}).get("levels", 0) > 0 else None
+
+        def opener(a: int, b: int) -> AsyncIterator[bytes]:
+            return store.download(drive, node_id, a, b)
+
+        with self.source.serve(entry.size, opener) as url:
+            if going is not None:
+                plan = dict(going)
+            else:
+                duration, width, height = await self.ffmpeg.probe(url)
+                plan = new_plan(duration, width, height)
+                learned = {k: v for k, v in (("width", width), ("height", height), ("duration", round(duration, 3)))
+                           if not info.get(k)}
+                if learned:
+                    store.set_info(drive, node_id, learned)
+            if not job.exact:
+                plan["keyframes"] = True
+
+            if not store.has_thumbnail(node_id):
+                side = THUMB_SIDE / max(plan["w"], plan["h"])
+                try:
+                    im = await self.ffmpeg.frame(url, thumb_time(plan["span"]),
+                                                 max(1, round(plan["w"] * side)), max(1, round(plan["h"] * side)),
+                                                 job.exact)
+                    await store.set_thumbnail(drive, node_id, _png(im))
+                except Exception as e:
+                    log.info("no thumbnail of video %s: %s", node_id, e)
+
+            first = plan["levels"]
+            target = sheet_levels(plan["base"], plan["span"])
+            if job.levels is not None:
+                target = min(target, job.levels)
+            total = sum(level_frames(plan["base"], level) for level in range(first, target))
+            w, h, done = plan["w"], plan["h"], 0
+            held: Image.Image | None = None   # the last frame had, standing in for one that can't be
+            good, missed = first > 0, 0
+            for level in range(first, target):
+                count = level_frames(plan["base"], level)
+                for part in range(-(-count // PER_PART)):
+                    n = min(PER_PART, count - part * PER_PART)
+                    sheet = Image.new("RGB", (COLUMNS * w, -(-n // COLUMNS) * h))
+                    for i in range(n):
+                        m = part * PER_PART + i
+                        # The first frame exactly: the keyframe before it is the black start.
+                        exact = job.exact or frame_place(plan["base"], level, m) == 0
+                        try:
+                            im = await self.ffmpeg.frame(url, frame_time(plan, level, m), w, h, exact)
+                        except FFmpegError:
+                            missed += 1
+                            if not good or missed >= MISSES:
+                                raise
+                            im = held
+                        else:
+                            good, missed, held = True, 0, im
+                        if im is not None:
+                            sheet.paste(im, ((i % COLUMNS) * w, (i // COLUMNS) * h))
+                        done += 1
+                        job.progress = done / total
+                    await store.set_sheet(drive, node_id, level, part, _png(sheet))
+                plan["levels"] = level + 1
+                store.set_info(drive, node_id, {"sheets": dict(plan)})

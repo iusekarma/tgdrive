@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-import { api, type Entry, type FileInfo, type SheetsInfo } from "./api";
+import { api, type Entry, type FileInfo, type SheetsInfo, type SheetsJob } from "./api";
 import { isTransportStream, previewKind } from "./format";
 import { nearestKeyframe, readKeyframes, type Keyframes } from "./keyframes";
 
@@ -31,10 +31,98 @@ const MISSES = 3;
 /** How many levels a run over many videos makes; their player makes the rest when they're watched. */
 export const FIRST_LEVELS = 2;
 
-/** Whether a preview sheet can be made of the file: a video the browser can seek
- * on its own (a transport stream only plays through mpegts.js). */
+// --- made by the server ------------------------------------------------------------
+
+/** Whether the server makes previews itself, with ffmpeg (TGDRIVE_FFMPEG). Asked
+ * once; false until it answers. */
+let onServer = false;
+const serverAnswer: Promise<boolean> = api
+  .features()
+  .then((f) => {
+    onServer = !!f.ffmpeg;
+    if (onServer) changed();
+    return onServer;
+  })
+  .catch(() => false);
+
+/** Whether a preview sheet can be made of the file: by the server, any video;
+ * by the browser, one it can seek on its own (a transport stream only plays
+ * through mpegts.js). */
 export const canSheet = (entry: Entry) =>
-  entry.kind === "file" && previewKind(entry.name, entry.size) === "video" && !isTransportStream(entry.name);
+  entry.kind === "file" &&
+  previewKind(entry.name, entry.size) === "video" &&
+  (onServer || !isTransportStream(entry.name));
+
+const POLL = 1500;
+
+const pause = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error("stopped"));
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      if (signal?.aborted) reject(new Error("stopped"));
+      else resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done);
+  });
+
+export type ServerOptions = Pick<MakeOptions, "upTo" | "exact" | "signal" | "onLevel" | "onProgress"> & {
+  /** Let the server carry on when `signal` stops this: a video left, not a run stopped. */
+  keep?: boolean;
+};
+
+/** Has the server make the video's sheets, and follows its work. Resolves to
+ * the details once it is over, or null if it made none. */
+export async function makeSheetsOnServer(
+  drive: string,
+  id: string,
+  { upTo, exact = false, signal, onLevel, onProgress, keep = false }: ServerOptions = {},
+): Promise<FileInfo | null> {
+  let job: SheetsJob;
+  try {
+    job = await api.askSheets(drive, id, upTo !== undefined && Number.isFinite(upTo) ? upTo : undefined, exact);
+  } catch {
+    return null;
+  }
+  const stop = () => {
+    if (!keep) void api.cancelSheetsJob(drive, id).catch(() => undefined);
+  };
+  signal?.addEventListener("abort", stop, { once: true });
+  let info: FileInfo | null = null;
+  let levels = 0;
+  try {
+    for (;;) {
+      const now = job.info?.sheets?.levels ?? 0;
+      if (job.info && now > 0) info = job.info;
+      if (job.info && now > levels) {
+        levels = now;
+        onLevel?.(job.info);
+      }
+      if (job.progress !== undefined) onProgress?.(job.progress);
+      if (job.state !== "queued" && job.state !== "working") return info;
+      await pause(POLL, signal);
+      job = await api.sheetsJob(drive, id);
+    }
+  } catch {
+    return info;   // stopped, or the server is out of reach
+  } finally {
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
+/** Sheets from the server's copy of a video: made by the server when it can,
+ * otherwise by this browser fetching what it needs (see makeSheets). */
+export async function makeStoredSheets(
+  drive: string,
+  entry: Entry,
+  options: MakeOptions & { keep?: boolean } = {},
+): Promise<FileInfo | null> {
+  if (await serverAnswer) return makeSheetsOnServer(drive, entry.id, options);
+  if (isTransportStream(entry.name)) return null;
+  return makeSheets(drive, entry.id, api.fileUrl(drive, entry.id, true), options);
+}
 
 /** How many levels a video of this length gets. */
 export function sheetLevels(base: number, span: number): number {
@@ -363,12 +451,19 @@ function seekTimes(plan: SheetsInfo, levels: number, keys: Keyframes | null): nu
 let localChain: Promise<unknown> = Promise.resolve();
 
 /** Made from the local copy right after an upload, every level at once: the
- * file is here, so it costs nothing from Telegram. */
-export function sendSheets(drive: string, id: string, file: File): Promise<FileInfo | null> {
-  if (previewKind(file.name, file.size) !== "video" || isTransportStream(file.name)) return Promise.resolve(null);
-  const job = localChain.then(() => makeSheets(drive, id, file));
-  localChain = job.catch(() => null);
-  return job;
+ * file is here, so it costs nothing from Telegram. A video this browser can't
+ * make them of is left to the server, when it makes them: its first levels,
+ * as for any video not yet opened. */
+export async function sendSheets(drive: string, id: string, file: File): Promise<FileInfo | null> {
+  if (previewKind(file.name, file.size) !== "video") return null;
+  if (!isTransportStream(file.name)) {
+    const job = localChain.then(() => makeSheets(drive, id, file));
+    localChain = job.catch(() => null);
+    const info = await job;
+    if (info) return info;
+  }
+  if (!(await serverAnswer)) return null;
+  return makeSheetsOnServer(drive, id, { upTo: FIRST_LEVELS, keep: true });
 }
 
 // --- files in the old format ---------------------------------------------------------

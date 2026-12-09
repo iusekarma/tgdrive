@@ -120,11 +120,11 @@ class ApiTest(unittest.TestCase):
         node = c.put("/api/drives/main/files", params={"filename": "a.bin", "parent": folder["id"]},
                      content=os.urandom(5000)).json()
         url = f"/api/drives/main/nodes/{node['id']}/debug"
-        self.assertEqual(c.get("/api/features").json(), {"debug": False})
+        self.assertEqual(c.get("/api/features").json(), {"debug": False, "ffmpeg": False})
         self.assertEqual(c.get(url).status_code, 404)
 
         self._client.app.state.cfg.debug = True
-        self.assertEqual(c.get("/api/features").json(), {"debug": True})
+        self.assertEqual(c.get("/api/features").json(), {"debug": True, "ffmpeg": False})
         r = c.get(url)
         self.assertEqual(r.status_code, 200, r.text)
         d = r.json()
