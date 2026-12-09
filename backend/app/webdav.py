@@ -65,6 +65,13 @@ def _node_id(entry: Entry) -> str | None:
 
 # --- helpers -------------------------------------------------------------------
 
+def _uploaded(request: Request, drive: Drive, node_id: str) -> None:
+    """As server._uploaded: a video may get preview sheets made on the server."""
+    sheets = getattr(request.app.state, "server_sheets", None)
+    if sheets is not None:
+        sheets.after_upload(drive, request.app.state.store.stat(drive, node_id))
+
+
 def _changed(request: Request) -> None:
     request.app.state.backup.mark_dirty()
 
@@ -256,8 +263,9 @@ async def _put(request: Request, store: Storage, drive: Drive, parent: str | Non
         raise DavError(405)
     try:
         if entry is None:
-            await store.upload(drive, parent, name, request.stream())
+            node_id = await store.upload(drive, parent, name, request.stream())
             _changed(request)
+            _uploaded(request, drive, node_id)
             return Response(status_code=201)
         # Replacing: the new copy goes in under a temporary name (uploads in
         # progress aren't listed), then takes the old one's place in one step.
@@ -275,6 +283,7 @@ async def _put(request: Request, store: Storage, drive: Drive, parent: str | Non
         raise
     _discard_later(request, refs)
     _changed(request)
+    _uploaded(request, drive, temp)
     return Response(status_code=204)
 
 

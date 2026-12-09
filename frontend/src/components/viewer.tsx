@@ -13,7 +13,7 @@ import { infoKey, seconds, useFileInfo, useLearn } from "../fileinfo";
 import { formatDate, formatSize, isConvertedImage, isTransportStream, previewKind } from "../format";
 import { highlightCode } from "../highlight";
 import { useSavedFlag } from "../saved";
-import { canSheet, checkOldFormat, frameAt, makeSheets, sheetLevels } from "../sheets";
+import { canSheet, checkOldFormat, frameAt, makeStoredSheets, sheetLevels } from "../sheets";
 import { cachedThumbnail, frameTime, hasThumbnail, loadThumbnail, useThumbnailVersion, sendFrame, sendPdfPage, sendPicture, sendVideoFrame } from "../thumbs";
 import { byName, junk, listZip, pageType, readZipEntry, zipEntryStart, type ZipEntry } from "../zip";
 import { dropWarmVideo, warmVideo } from "../player/bytes";
@@ -253,8 +253,10 @@ function VideoPreview({
       if (have && have.levels >= sheetLevels(have.base, have.span)) return;
       void (async () => {
         if (await checkOldFormat(drive, entry)) return;
-        await makeSheets(drive, entry.id, url, {
+        // Made by the server if it can, which carries on when the video is closed.
+        await makeStoredSheets(drive, entry, {
           known: have,
+          keep: true,
           signal: run.signal,
           onLevel: (next) => {
             queryClient.setQueryData(infoKey(drive, entry.id), next);

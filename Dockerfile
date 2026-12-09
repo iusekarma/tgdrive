@@ -11,6 +11,17 @@ RUN npm run build
 # --- server ------------------------------------------------------------------
 FROM python:3.12-slim
 
+# ffmpeg, for video previews made on the server (see TGDRIVE_FFMPEG in
+# backend/.env.example). It makes the image a few hundred MB larger, so it is
+# left out unless asked for: TGDRIVE_FFMPEG=true in the .env next to
+# compose.yaml, or --build-arg FFMPEG=true.
+ARG FFMPEG=false
+RUN if [ "$FFMPEG" = "true" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends ffmpeg \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \

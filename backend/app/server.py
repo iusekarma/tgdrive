@@ -42,10 +42,11 @@ from .reformat import Reformatter
 from .sendfile import disposition, file_response
 from .sessions import LoginThrottle, Session, Sessions
 from .traffic import MeteredTransport, Traffic
-from .storage import (Conflict, Drive, Gone, NoSnapshot, NotFound, NoVault, Storage, StorageError,
+from .storage import (Conflict, Drive, Entry, Gone, NoSnapshot, NotFound, NoVault, Storage, StorageError,
                       TransportUnavailable, UploadState, restore_database)
 from .transport import BlobRef
 from .uploadqueue import UploadQueue
+from .videosheets import FFmpeg, ServerSheets
 from .webdav import router as webdav_router
 from .zipstream import Member, ZipStream
 
@@ -189,6 +190,15 @@ class SheetsInfo(BaseModel):
     w: int = Field(ge=1, le=thumbs.SHEET_SIDE // 4)
     h: int = Field(ge=1, le=thumbs.SHEET_SIDE // 4)
     keyframes: bool | None = None
+
+
+class SheetsMake(BaseModel):
+    """`levels`: make the sheets up to this many levels (all the video gets
+    when left out). `exact`: each frame at its very moment, which costs
+    more from Telegram than the keyframe nearest it."""
+    model_config = {"extra": "forbid"}
+    levels: int | None = Field(None, ge=1, le=thumbs.SHEET_LEVELS)
+    exact: bool = False
 
 
 class FileInfo(BaseModel):
@@ -487,6 +497,13 @@ def _changed(request: Request) -> None:
     request.app.state.backup.mark_dirty()
 
 
+def _uploaded(request: Request, drive: Drive, entry: Entry) -> None:
+    """A file was uploaded: a video gets preview sheets made on the server if no browser makes them."""
+    sheets: ServerSheets | None = request.app.state.server_sheets
+    if sheets is not None:
+        sheets.after_upload(drive, entry)
+
+
 def _discard_later(request: Request, refs: list[BlobRef]) -> None:
     """The rows are already gone, so the UI can move on; Telegram catches up
     in the background. Shutdown waits for these."""
@@ -511,8 +528,9 @@ async def health():
 @router.get("/features")
 async def features(request: Request):
     """Switches the UI reads from the server's settings. `debug` (TGDRIVE_DEBUG)
-    shows storage internals: chunk counts in Details, and a page of them."""
-    return {"debug": request.app.state.cfg.debug}
+    shows storage internals: chunk counts in Details, and a page of them.
+    `ffmpeg` says the server makes video previews (TGDRIVE_FFMPEG)."""
+    return {"debug": request.app.state.cfg.debug, "ffmpeg": request.app.state.server_sheets is not None}
 
 
 @router.get("/vault")
@@ -807,7 +825,9 @@ async def upload_file(request: Request, filename: str, parent: str | None = None
     except ClientDisconnect:
         return Response(status_code=400)  # nobody is listening; the partial upload is already purged
     _changed(request)
-    return asdict(store.stat(drive, node_id))
+    entry = store.stat(drive, node_id)
+    _uploaded(request, drive, entry)
+    return asdict(entry)
 
 
 def _upload_status(state: UploadState) -> dict:
@@ -885,7 +905,9 @@ async def write_upload(node_id: str, request: Request, offset: Annotated[int, Qu
     if not done:
         return _upload_status(store.upload_state(drive, node_id))
     _changed(request)
-    return JSONResponse({"done": True, "entry": asdict(store.stat(drive, node_id))}, status_code=201)
+    entry = store.stat(drive, node_id)
+    _uploaded(request, drive, entry)
+    return JSONResponse({"done": True, "entry": asdict(entry)}, status_code=201)
 
 
 @router.delete("/drives/{name}/uploads/{node_id}", status_code=204)
@@ -1245,13 +1267,51 @@ async def put_sheet(node_id: str, level: SheetLevel, part: SheetPart, request: R
 
 
 @router.delete("/drives/{name}/files/{node_id}/sheets", status_code=204)
-async def delete_sheets(node_id: str, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+async def delete_sheets(node_id: str, request: Request, drive: Drive = Depends(unlocked_drive),
+                        store: Storage = Depends(get_store)):
     """Forgets the video's preview sheets, and what the details say of them, to make them afresh."""
+    sheets: ServerSheets | None = request.app.state.server_sheets
+    if sheets is not None:
+        sheets.cancel(drive, node_id)   # it would carry on with the old plan
     await store.remove_sheets(drive, node_id)
     info = store.info(drive, node_id)
     if "sheets" in info:
         del info["sheets"]
         store.replace_info(drive, node_id, info)
+    return Response(status_code=204)
+
+
+def _server_sheets(request: Request) -> ServerSheets:
+    sheets: ServerSheets | None = request.app.state.server_sheets
+    if sheets is None:
+        raise HTTPException(409, "video previews aren't made on the server: TGDRIVE_FFMPEG is off or ffmpeg isn't installed")
+    return sheets
+
+
+@router.post("/drives/{name}/files/{node_id}/sheets/make", status_code=202)
+async def make_sheets(node_id: str, body: SheetsMake, request: Request, drive: Drive = Depends(unlocked_drive),
+                      store: Storage = Depends(get_store)):
+    """Has the server make the video's preview sheets with ffmpeg, up to
+    `levels` (all it gets when left out), going on from any it has. Answers
+    as GET does; ask that until the state is done, failed or cancelled."""
+    sheets = _server_sheets(request)
+    if store.stat(drive, node_id).kind != "file":
+        raise HTTPException(400, "not a file")
+    return sheets.ask(drive, node_id, body.levels, body.exact)
+
+
+@router.get("/drives/{name}/files/{node_id}/sheets/make")
+async def sheets_job(node_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The server's work on the video's sheets: `state` is queued, working,
+    done, failed, cancelled, or none (nothing lately); `progress` is 0 to 1,
+    and `info` the file's details as they now are."""
+    return _server_sheets(request).status(drive, node_id)
+
+
+@router.delete("/drives/{name}/files/{node_id}/sheets/make", status_code=204)
+async def cancel_sheets_job(node_id: str, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Stops the server's work on the video's sheets; levels already made stay."""
+    _server_sheets(request).cancel(drive, node_id)
     return Response(status_code=204)
 
 
@@ -2404,10 +2464,22 @@ async def lifespan(app: FastAPI):
     app.state.covers = Covers(store)
     app.state.smart = smart.Smart()
     app.state.lyrics = Lyrics(store)
+    app.state.server_sheets = None
+    if cfg.ffmpeg != "off":
+        ffmpeg = FFmpeg.find()
+        if ffmpeg is not None:
+            app.state.server_sheets = ServerSheets(store, ffmpeg, auto=cfg.ffmpeg_after_upload)
+            await app.state.server_sheets.start()
+            log.info("video previews are made on the server with %s", ffmpeg.ffmpeg)
+        elif cfg.ffmpeg == "on":
+            log.warning("TGDRIVE_FFMPEG is on, but ffmpeg and ffprobe aren't installed: "
+                        "video previews come from browsers only")
     try:
         yield
     finally:
         expiry.cancel()
+        if app.state.server_sheets is not None:
+            await app.state.server_sheets.stop()
         await app.state.scanner.stop()
         await app.state.reformat.stop()
         await store.stop_reformatting()

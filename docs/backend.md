@@ -46,6 +46,7 @@ flowchart TD
 - [uploadqueue.py](#uploadqueuepy)
 - [backup.py](#backuppy)
 - [thumbs.py](#thumbspy)
+- [videosheets.py](#videosheetspy)
 - [httprange.py](#httprangepy)
 - [sendfile.py](#sendfilepy)
 - [zipstream.py](#zipstreampy)
@@ -826,6 +827,51 @@ the whole image; nothing is kept, so each view converts again.
 `describe(data)` reads an image's headers only: its shown width and height
 (EXIF rotation applied), and the EXIF date taken and camera, if present.
 It returns `{}` for anything that isn't a readable image.
+
+---
+
+## videosheets.py
+
+Video preview sheets made on the server with ffmpeg, when `TGDRIVE_FFMPEG`
+is `auto` (and ffmpeg is installed) or `on`. They are laid out exactly as
+browsers lay theirs out (`frontend/src/sheets.ts`), and stored the same way
+(`Storage.set_sheet`, and `sheets` in the file's details), so the UI can't
+tell who made them.
+
+- **Reading the file.** `Source` is an HTTP server of the process's own on
+  `127.0.0.1`, on a free port, that serves each file being worked on at a
+  random path, by range, from `Storage.download`. ffmpeg seeks in it as a
+  browser would, so only what a seek covers comes from Telegram. Blocks read
+  are kept in memory for the job (64 MB at most), so the index that each
+  ffmpeg run reads again comes from Telegram once, and at most 64 KB goes out
+  ahead of what ffmpeg has read, since it hangs up once it has its frame.
+- **Frames.** `ffprobe` reads the length and the shown size (pixel aspect
+  and rotation applied, cover art skipped), then one ffmpeg run per frame
+  takes the keyframe at or before the frame's moment (`-noaccurate_seek`;
+  only keyframes are decoded, unless that gives nothing, as with HEVC's
+  open-GOP keyframes), or the exact moment when asked. Making the first two
+  levels (32 frames) of a 15-minute 720p MP4 read about 36 MB of its 744 MB;
+  MKV is about the same, and MPEG-TS, which has no index to seek by, about
+  five times that. A video without a thumbnail gets one too, and its
+  width, height and length go in its details if they aren't there.
+- **Keeping ffmpeg in check.** It parses whatever was uploaded, so it opens
+  only the containers in `FORMATS` (no playlists, which could name other
+  files or URLs), only over `http`/`tcp`, one run at a time, under `nice`,
+  for at most 2 minutes a run.
+- **Jobs.** `after_upload` (called for uploads from the web UI and WebDAV)
+  queues a new video for `AFTER_UPLOAD` seconds later, and then makes its
+  first two levels only if it still has no sheet: a browser that had the
+  file has made them from its local copy by then. `ask` (`POST
+  /sheets/make`) queues a video ahead of those, to make up to `levels`
+  levels, going on from any it has. One job runs at a time. The queue is in
+  memory and holds the keys of the drives it has work in until that work is
+  done, as a rewrite does; a restart forgets it.
+
+In the UI, a browser still makes a video's sheets from its local copy right
+after uploading it, and hands any it can't make (or an MPEG-TS) to the
+server. With server previews on, everything made from the stored copy (a
+folder's **Make video previews**, a video opened in the viewer) is made by
+the server.
 
 ---
 

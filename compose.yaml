@@ -1,6 +1,11 @@
 services:
   tgdrive:
-    build: .
+    build:
+      context: .
+      args:
+        # Set TGDRIVE_FFMPEG=true in .env next to this file to put ffmpeg in
+        # the image: the server then makes video previews itself.
+        FFMPEG: ${TGDRIVE_FFMPEG:-false}
     image: tgdrive:latest
     container_name: tgdrive
     restart: unless-stopped

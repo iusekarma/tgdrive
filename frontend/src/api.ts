@@ -29,6 +29,14 @@ export type Entry = {
 /** How a video's preview sheets are laid out; see sheets.ts. */
 /** `keyframes`: some frames are the keyframe nearest their moment, not the moment itself. */
 export type SheetsInfo = { base: number; levels: number; span: number; w: number; h: number; keyframes?: boolean };
+/** The server's work on a video's sheets (with TGDRIVE_FFMPEG): `progress` is
+ * 0 to 1, and `info` the file's details as they are now, once it has begun. */
+export type SheetsJob = {
+  state: "queued" | "working" | "done" | "failed" | "cancelled" | "none";
+  progress?: number;
+  error?: string;
+  info?: FileInfo;
+};
 /** What is known about a file beyond its name and size; any field may be missing.
  * `modified` is the file's own last-modified time in seconds; `taken` is
  * "YYYY-MM-DD HH:MM:SS" in the camera's local time. */
@@ -551,8 +559,9 @@ type RecoveryResult = { recovery_key: string | null };
 
 export const api = {
   vault: () => request<VaultStatus>("GET", "/vault"),
-  /** Switches from the server's settings: `debug` is TGDRIVE_DEBUG. */
-  features: () => request<{ debug: boolean }>("GET", "/features"),
+  /** Switches from the server's settings: `debug` is TGDRIVE_DEBUG, and
+   * `ffmpeg` says the server makes video previews (TGDRIVE_FFMPEG). */
+  features: () => request<{ debug: boolean; ffmpeg: boolean }>("GET", "/features"),
   setupVault: (password: string, adminPassword: string) =>
     request<{ recovery_key: string }>("POST", "/vault/setup", { password, admin_password: adminPassword || null }),
   unlockVault: (password: string) => request<unknown>("POST", "/vault/unlock", { password }),
@@ -696,6 +705,12 @@ export const api = {
   },
   /** Forgets a video's preview sheets, and what its details say of them. */
   deleteSheets: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/files/${id}/sheets`),
+  /** Has the server make a video's sheets, up to `levels` (all when left out). */
+  askSheets: (drive: string, id: string, levels?: number, exact = false) =>
+    request<SheetsJob>("POST", `${drivePath(drive)}/files/${id}/sheets/make`, { levels: levels ?? null, exact }),
+  sheetsJob: (drive: string, id: string) => request<SheetsJob>("GET", `${drivePath(drive)}/files/${id}/sheets/make`),
+  cancelSheetsJob: (drive: string, id: string) =>
+    request<void>("DELETE", `${drivePath(drive)}/files/${id}/sheets/make`),
 
   /** Only when the server runs with TGDRIVE_DEBUG; 404 otherwise. */
   traffic: (drive: string, ids: string[]) => request<TrafficCounts>("POST", `${drivePath(drive)}/traffic`, { ids }),

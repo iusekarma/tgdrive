@@ -57,7 +57,7 @@ import { refreshSoon } from "../refresh";
 import type { RenameItem } from "../rename";
 import { useSavedFlag } from "../saved";
 import {
-  canSheet, checkOldFormat, doneWaiting, FIRST_LEVELS, forgetSheets, isOldFormat, makeSheets, rewrittenVideos,
+  canSheet, checkOldFormat, doneWaiting, FIRST_LEVELS, forgetSheets, isOldFormat, makeStoredSheets, rewrittenVideos,
   sheetsAfterRewrite, useWaitingForRewrite, type Waiting,
 } from "../sheets";
 import { startMeasuring, useDebug } from "../debug";
@@ -630,7 +630,7 @@ export default function BrowserPage() {
       inMakeLane(async (): Promise<Outcome> => {
         if (signal.aborted) return "failed";
         if (await checkOldFormat(drive, entry)) return "bare";
-        const info = await makeSheets(drive, entry.id, api.fileUrl(drive, entry.id, true), {
+        const info = await makeStoredSheets(drive, entry, {
           upTo: FIRST_LEVELS,
           exact,
           signal,
