@@ -8,8 +8,8 @@ from app import crypto, db
 from app.backup import BackupScheduler
 from app.httprange import RangeNotSatisfiable, parse_range
 from app.sessions import LoginThrottle, Sessions
-from app.storage import (Conflict, Gone, NoSnapshot, NotFound, Storage, StorageError, TransportUnavailable,
-                         restore_database)
+from app.storage import (Conflict, Gone, NoSnapshot, NotFound, SnapshotConflict, Storage, StorageError,
+                         TransportUnavailable, catch_up, read_snapshot_mark, restore_database)
 from app.transport.base import Wait, report_wait
 from app.transport.local import LocalTransport
 from app.uploadqueue import UploadQueue
@@ -168,6 +168,129 @@ class StorageApiSurfaceTest(unittest.IsolatedAsyncioTestCase):
     async def test_restore_without_snapshot_is_distinguishable(self):
         with self.assertRaises(NoSnapshot):
             await restore_database(self.transport, os.path.join(self.tmp.name, "new.db"))
+
+
+class SharedChannelTest(unittest.IsolatedAsyncioTestCase):
+    """Two servers on one channel: neither replaces a snapshot it hasn't seen."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.transport = LocalTransport(os.path.join(self.tmp.name, "blobs"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def path(self, name):
+        return os.path.join(self.tmp.name, name)
+
+    def server(self, name):
+        db_path = self.path(name + ".db")
+        return Storage(db.connect(db_path), self.transport, chunk_size=CHUNK,
+                       snapshot_mark=db_path + ".snapshot-id")
+
+    def names(self, store, vault):
+        return sorted(e.name for e in store.list(store.open_drive(vault, "main")))
+
+    async def test_second_server_does_not_overwrite(self):
+        a = self.server("a")
+        vault, _ = await a.setup_vault("master-pw")
+        drive, _ = await a.create_drive(vault, "main", None)
+        await a.backup()
+        # B starts from A's snapshot, as a fresh install would.
+        await restore_database(self.transport, self.path("b.db"), snapshot_mark=self.path("b.db.snapshot-id"))
+        b = self.server("b")
+        await b.upload(b.open_drive(vault, "main"), None, "from-b", gen(b"b"))
+        await b.backup()
+        # A still has the older database: it must leave B's snapshot alone.
+        await a.upload(drive, None, "from-a", gen(b"a"))
+        self.assertIsInstance(await a.snapshot_conflict(), SnapshotConflict)
+        with self.assertRaises(SnapshotConflict):
+            await a.backup()
+        await restore_database(self.transport, self.path("check.db"))
+        check = Storage(db.connect(self.path("check.db")), self.transport, chunk_size=CHUNK)
+        self.assertEqual(self.names(check, vault), ["from-b"])
+        # Taking B's snapshot clears it; A's own change is gone with its old database.
+        a.conn.close()
+        await restore_database(self.transport, self.path("a.db"), overwrite=True,
+                               snapshot_mark=self.path("a.db.snapshot-id"))
+        a = self.server("a")
+        self.assertIsNone(await a.snapshot_conflict())
+        await a.backup()
+
+    async def test_force_replaces(self):
+        a, b = self.server("a"), self.server("b")
+        vault, _ = await a.setup_vault("master-pw")
+        await a.backup()
+        await b.setup_vault("other-pw")
+        await b.backup()                       # no mark yet: B takes the pinned snapshot as its own
+        with self.assertRaises(SnapshotConflict):
+            await a.backup()
+        await a.backup(force=True)
+        self.assertIsNone(await a.snapshot_conflict())
+        self.assertIsInstance(await b.snapshot_conflict(), SnapshotConflict)
+
+    async def two_servers(self):
+        """A stores, B restores it, adds a file and stores: A is now behind."""
+        a = self.server("a")
+        self.vault, _ = await a.setup_vault("master-pw")
+        await a.create_drive(self.vault, "main", None)
+        await a.backup()
+        await restore_database(self.transport, self.path("b.db"), snapshot_mark=self.path("b.db.snapshot-id"))
+        b = self.server("b")
+        await b.upload(b.open_drive(self.vault, "main"), None, "from-b", gen(b"b"))
+        b.note_unsaved()
+        await b.backup()
+        return a, b
+
+    async def test_catch_up_takes_newer_when_nothing_unsaved(self):
+        a, _ = await self.two_servers()
+        a.conn.close()
+        outcome, conflict = await catch_up(self.transport, self.path("a.db"), None, self.path("a.db.snapshot-id"))
+        self.assertEqual((outcome, conflict), ("restored", None))
+        a = self.server("a")
+        self.assertEqual(self.names(a, self.vault), ["from-b"])
+        self.assertIsNone(await a.snapshot_conflict())
+        self.assertEqual(await catch_up(self.transport, self.path("a.db"), None, self.path("a.db.snapshot-id")),
+                         ("current", None))
+
+    async def test_catch_up_keeps_unsaved_changes(self):
+        a, _ = await self.two_servers()
+        await a.upload(a.open_drive(self.vault, "main"), None, "from-a", gen(b"a"))
+        a.note_unsaved()                       # as BackupScheduler.mark_dirty does
+        a.conn.close()                         # a restart before its backup ran
+        outcome, conflict = await catch_up(self.transport, self.path("a.db"), None, self.path("a.db.snapshot-id"))
+        self.assertEqual(outcome, "conflict")
+        self.assertIsInstance(conflict, SnapshotConflict)
+        a = self.server("a")
+        self.assertTrue(a.has_unsaved)
+        self.assertEqual(self.names(a, self.vault), ["from-a"])   # left alone
+
+    async def test_unsaved_mark_follows_backups(self):
+        mark = self.path("a.db.snapshot-id")
+        a = self.server("a")
+        await a.setup_vault("master-pw")
+        a.note_unsaved()
+        self.assertEqual(read_snapshot_mark(mark), (None, True))
+        await a.backup()
+        sid, unsaved = read_snapshot_mark(mark)
+        self.assertIsNotNone(sid)
+        self.assertFalse(unsaved)
+        # A change while the snapshot is being sent isn't in it: still unsaved.
+        put = self.transport.put_snapshot
+
+        async def slow_put(data):
+            a.note_unsaved()
+            return await put(data)
+        self.transport.put_snapshot = slow_put
+        await a.backup()
+        self.assertTrue(read_snapshot_mark(mark)[1])
+        self.assertTrue(self.server("a").has_unsaved)   # and after a restart
+
+    async def test_no_mark_means_no_check(self):
+        a = Storage(db.connect(self.path("a.db")), self.transport, chunk_size=CHUNK)
+        await a.setup_vault("master-pw")
+        await self.transport.put_snapshot(b"someone else's")
+        await a.backup()                       # tests and old callers: unchanged
 
 
 class ResumableUploadTest(unittest.IsolatedAsyncioTestCase):
@@ -400,6 +523,38 @@ class BackupSchedulerTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.2)
         self.assertEqual(len(calls), 2)
         await b.stop()
+        self.assertEqual(len(calls), 2)
+
+    async def test_on_change_for_changes_not_retries(self):
+        changes, calls = [], []
+
+        async def backup():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("telegram down")
+
+        b = BackupScheduler(backup, debounce=0.01, retry=0.02, on_change=lambda: changes.append(1))
+        b.start()
+        b.mark_dirty()
+        await asyncio.sleep(0.15)
+        self.assertEqual((len(calls), len(changes)), (2, 1))
+        await b.stop()
+
+    async def test_conflict_waits_longer_and_stop_survives_it(self):
+        calls = []
+
+        async def backup():
+            calls.append(1)
+            raise SnapshotConflict("1", "2")
+
+        b = BackupScheduler(backup, debounce=0.01, retry=0.01, conflict_retry=60)
+        b.start()
+        b.mark_dirty()
+        await asyncio.sleep(0.15)
+        self.assertEqual(len(calls), 1)             # not every `retry`
+        self.assertTrue(b.dirty)
+        with self.assertLogs("tgdrive.backup", "ERROR"):
+            await b.stop()                          # tries once more, logs, doesn't raise
         self.assertEqual(len(calls), 2)
 
 

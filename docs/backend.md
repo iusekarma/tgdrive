@@ -452,8 +452,34 @@ file chunks:
   `transport.put_snapshot`, then deletes the messages retired before the
   snapshot was taken (see [Reformatting](#reformatting)). Fails if the
   snapshot is larger than one blob (20 MB).
-- `restore_database(transport, path, passphrase, overwrite)`: the reverse,
-  as a module function since there is no `Storage` yet when it runs.
+- `restore_database(transport, path, passphrase, overwrite, snapshot_mark)`:
+  the reverse, as a module function since there is no `Storage` yet when it
+  runs.
+- **Two servers on one channel.** `snapshot_mark` (`Config.snapshot_mark`,
+  `tgdrive.db.snapshot-id` next to the database) holds the id of the last
+  snapshot this database stored or was restored from. Before storing one,
+  `backup()` compares it with `transport.snapshot_id()`. If they differ,
+  another server has stored one since, and it raises `SnapshotConflict`
+  rather than replace it. `backup(force=True)` (`cli backup --force`)
+  replaces it anyway, and `cli restore --overwrite` takes it. With no mark
+  (a database from before marks) there is no check, and the first backup
+  writes one. `BackupScheduler` logs a conflict in a line and tries again
+  after `conflict_retry` (5 min). The CLI refuses commands that change the
+  database while there is one.
+- **Unsaved changes.** The mark's second line is `unsaved` while the
+  database has changes no snapshot carries: `Storage.note_unsaved()`,
+  called by `BackupScheduler.mark_dirty` (its `on_change`) and by the CLI
+  before a change, writes it on the first; `backup()` clears it unless a
+  change was noted while the snapshot was being sent. `has_unsaved` reads it.
+- **At startup**, with a database already there, `catch_up()` compares
+  the mark with the pinned snapshot. If another server stored a newer one
+  and nothing here is unsaved, it restores that one (nothing is lost);
+  otherwise it leaves the database alone, and the server logs a
+  `SNAPSHOT CONFLICT` block (`conflict_banner`) with the two ways out.
+- `GET /api/snapshot` (vault unlocked) gives `{conflict, unsaved, mine,
+  pinned}`, checking the channel at most every 30 s. `Storage.conflict`
+  holds the last conflict found, by that check or a refused backup, until a
+  snapshot is stored. The UI's `SnapshotBanner` shows it.
 
 ---
 
@@ -677,8 +703,9 @@ class Transport(ABC):
     async def get_range(ref, start, end) -> bytes        # stream, joined
     async def delete(ref: BlobRef) -> None
     async def delete_many(refs: list[BlobRef]) -> None   # default: loop over delete
-    async def put_snapshot(data: bytes) -> None
+    async def put_snapshot(data: bytes) -> str      # the new snapshot's id
     async def get_snapshot() -> bytes | None
+    async def snapshot_id() -> str | None
     async def close() -> None
 ```
 
@@ -705,6 +732,7 @@ overhead.
 | `delete_many` | `deleteMessages`, 100 ids per call; failures are logged |
 | `put_snapshot` | Send with caption `tgdrive-snapshot`, `pinChatMessage`, then delete the previously pinned snapshot |
 | `get_snapshot` | `getChat` → the pinned message, if its caption is `tgdrive-snapshot` → download |
+| `snapshot_id` | The pinned snapshot's message id, from `getChat` |
 
 `_call()` retries every API call up to 6 times:
 
@@ -769,6 +797,87 @@ same list. It holds no file data: each tab still sends its own files.
   stays an unfinished upload on the server, ready to resume.
 - `epoch` changes on every restart; with `resend`, the server asks a tab
   to report all of its rows again.
+
+## urlimport.py
+
+**`UrlImports`**: files the server downloads from links itself, then
+stores like any upload. The browser only sends the pasted text
+(`POST /api/drives/{name}/imports`), so the tab can be closed while they run.
+
+- `parse_paste(text)` reads bare links and curl commands, any number of
+  each. A curl command may run over several lines (bash `\`, cmd `^`) as a
+  browser's **Copy as cURL** gives it; its headers, cookies (`-b`), user
+  (`-u`), method and data (`-d`, `--data-raw`, `-G`) are kept, and `-k`
+  turns off certificate checks. Forms and data read from files (`-F`,
+  `-d @file`) are refused. Lines it can't use come back as `skipped`.
+- The file is named as the site names it (`Content-Disposition`), or after
+  the last part of the URL it ended up at, with an extension from its type
+  if it has none. A name already taken in the folder gets " (2)" and so on.
+- Each file gets to Telegram one of two ways (`using`, with a `reason` in
+  words for the UI):
+  - **stream**: sent on as it arrives. Reading from the site waits while a
+    chunk goes to Telegram, so it downloads only as fast as Telegram takes
+    it (about 20 messages a minute).
+  - **disk**: `Spool` writes the download to `TGDRIVE_DOWNLOAD_DIR/<job>.part`
+    as fast as the site sends, while a second task stores it from there,
+    reading behind the writer. Each side tries again on its own: a dropped
+    connection asks for what follows the disk, a Telegram failure resumes
+    from what is stored. Once all of it is on disk the link isn't needed
+    again.
+  - `mode` is what was asked for: `auto` (default), `disk` or `stream`.
+    `auto` takes the disk for a file of known size of at least 64 MiB when
+    it fits with 256 MiB to spare, and streams the rest (also a file of
+    unknown size). `POST /api/imports/{id}/mode` changes it; a running
+    download starts its attempt over the new way from what is stored.
+- With a `Content-Length`, the file goes in as a resumable upload: after a
+  dropped connection it asks for the rest (`Range`), or for the whole file
+  again from a site without ranges, keeping only what isn't stored yet.
+  Without one, `Storage.upload` streams it and a failed try starts over (from
+  the disk, if it went there).
+- `POST /api/imports/{id}/link` gives a download a new link or curl command
+  for the same file (an expired one, say). It goes on from what is on disk
+  and in Telegram; a size that doesn't match starts it over. While stored
+  parts are still going in, `link_error` says the link stopped working.
+- A failed download keeps what it stored and its file on disk, for a retry
+  or a new link; dismissing or cancelling it lets both go. On start, files
+  named like jobs' in the download folder are deleted.
+  4xx answers (but 408, 425, 429) fail at once; the rest are tried up to 8
+  times in a row without progress, waiting longer each time.
+- Two run at a time, oldest first. Every device sees them in the reply to
+  `POST /api/uploads/sync`, under `imports`. Cancel, retry and dismiss are
+  `POST /api/imports/{id}/cancel`, `POST /api/imports/{id}/retry` and
+  `DELETE /api/imports/{id}` (`DELETE /api/imports` for all that stopped).
+- Jobs live in memory, like unfinished uploads: a restart forgets them.
+- The server fetches any http(s) address it is given, including ones on
+  its own network. Only someone who has unlocked the vault can ask it to.
+
+## torrents.py
+
+**`Torrents`**: torrents the server downloads with aria2c, then stores.
+Magnet links come in the same paste as links; a .torrent file is the body of
+`PUT /api/drives/{name}/torrents?filename=&parent=`. Progress joins the
+links' in `imports` (with `kind: "torrent"`), and the sync reply says
+whether torrents are available (`torrents`). Cancel, retry and dismiss use
+the same `/api/imports/...` routes.
+
+- **`Aria2`**: one aria2c process, started on first use, listening for
+  JSON-RPC on localhost only, with a random secret. `--seed-time=0` stops
+  each torrent the moment it is complete, so nothing is seeded; while it
+  downloads it trades pieces with peers, as BitTorrent needs, capped by
+  `TGDRIVE_TORRENT_UPLOAD_LIMIT`. It exits with the server
+  (`--stop-with-process`).
+- A magnet's download first fetches the torrent's details from peers;
+  aria2 then starts the torrent itself as a new download (`followedBy`).
+- Each torrent downloads whole into `TGDRIVE_TORRENT_DIR/<job id>`. Once
+  its size is known the free disk is checked (its size plus 256 MiB).
+- Then each file is stored with `Storage.upload` and deleted from disk. One
+  file becomes a file in the folder; several become a folder named after
+  the torrent (" (2)" if taken), with the torrent's folders inside.
+  Telegram failures are tried again up to 8 times per file. A retry after a
+  failure here goes on from the files not yet stored; after a failed
+  download, aria2 picks up what it already has.
+- Jobs live in memory. On start, folders named like jobs left in the
+  staging directory are deleted (nothing else there is touched).
 
 ---
 
@@ -1021,8 +1130,8 @@ runs against `LocalTransport` in a temporary folder.
 | `test_core.py` | Crypto round trips and tamper detection, chunking, upload/download, ranges, the chunk cache, snapshot and restore, packs |
 | `test_segments.py` | Format 2 chunks (64 KiB chunks of several segments, with a transport that takes ranges): segment tampering, range reads fetching only their segments, pieces released before a chunk has arrived, packed files fetched alone, chunk heads fetched ahead (read on into the whole chunk; old chunks fetched whole), whole files cached on disk (one shared fetch per chunk while played, read back after a restart, one file at a time), the disk cache's hard limit, eviction order and restart, old `.chunk` files waiting for a pack; files with format 1 chunks, rewriting them (one chunk, on read, a whole drive, paused, failed), old messages deleted only after the next snapshot, a reader holding a rewritten chunk's old message; packs rewritten whole (on read, by a job, shared with a locked drive's files, a file deleted meanwhile); the Telegram range stream against a fake Bot API; the reformat API |
 | `test_vault.py` | Vault setup, unlock and recovery; open vs password drives; legacy drive migration; bulk move/delete; Telegram `deleteMessages` batching (with a fake); thumbnail encoding; search ranking |
-| `test_services.py` | `Storage` API surface, resumable uploads (including a flaky transport), the shared `Sessions` and its idle expiry, `UploadQueue`, `LoginThrottle`, Range parsing, `BackupScheduler` (including a longer delay brought forward by an ordinary change) |
+| `test_services.py` | `Storage` API surface, resumable uploads (including a flaky transport), the shared `Sessions` and its idle expiry, `UploadQueue`, `LoginThrottle`, Range parsing, `BackupScheduler` (including a longer delay brought forward by an ordinary change, and a conflict), two servers sharing a channel (`SnapshotConflict`, restore and `--force` clearing it, `catch_up` taking a newer snapshot or keeping unsaved changes, the `unsaved` mark) |
 | `test_webdav.py` | WebDAV end to end: turning it on and off, new passwords, sign-in and throttling, files and folders (PUT, overwrite, ranges, COPY, MOVE, DELETE), locks, PROPPATCH, read-only access and its binding to the key |
 | `test_music.py` | The music library: settings (sealed, folders checked), which files count, the whole drive as a folder, grouping into albums, artists and genres (album artists across folders, compilations, folders as albums, split artists and album artists, names kept whole), search, sorting and paging, the index following renames, moves and deletes, reading tags on the server (MP3 and FLAC built in the test, a cover becoming the thumbnail, files that aren't songs, reading again), and the tag reader on its own (a long file read only at its ends, a cover larger than the first read), and listening history (the listen rule and its settings, time heard only growing and capped, history pages and order, removing a play, a deleted file's plays, days by the listener's clock, top songs, albums, artists and genres, play-count sorts) |
 | `test_subsonic.py` | The Subsonic API end to end: API keys (plain, as `p=`, `enc:`, wrong, revoked, another drive's, token sign-in refused, conflicting sign-ins), managing them (password to make and show, last use, sealed in the database), the password for apps and its cache, throttling, browsing by tags and by folder, `getAlbumList` paging, `search3` listing everything, XML replies, streaming with ranges, covers (thumbnail and the full one inside the song), scrobbles and now playing, stars and ratings, playlists, the play queue shared with the web player, similar songs, a drive with no library, deleting the drive |
-| `test_api.py` | The HTTP API end to end with FastAPI's `TestClient`: files and folders, locking, cookies and errors, drive passwords, rename, resumable upload, thumbnails, search, zip downloads (read back with `zipfile`, ZIP64 included), admin-password setup, static UI serving |
+| `test_api.py` | The HTTP API end to end with FastAPI's `TestClient`: files and folders, locking, cookies and errors, drive passwords, rename, resumable upload, thumbnails, search, zip downloads (read back with `zipfile`, ZIP64 included), admin-password setup, static UI serving, another server's snapshot (shown by `/api/snapshot`, loaded at the next startup, or kept out while changes here are unsaved) |

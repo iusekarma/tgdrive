@@ -44,6 +44,42 @@ class NoVault(StorageError):
     pass
 
 
+class SnapshotConflict(StorageError):
+    """The snapshot in the channel isn't the last one this server stored:
+    another server, sharing the channel, has stored one since."""
+
+    def __init__(self, mine: str, pinned: str | None):
+        self.mine, self.pinned = mine, pinned
+        super().__init__(
+            f"the snapshot in the channel ({pinned or 'none'}) is not the last one this server "
+            f"stored ({mine}): another server has written to it. Not replacing it. Run "
+            "`python -m app.cli restore --overwrite` to take that one, or "
+            "`python -m app.cli backup --force` to replace it with this database")
+
+
+def read_snapshot_mark(path: str | None) -> tuple[str | None, bool]:
+    """(the id of the last snapshot this database stored or was restored
+    from, whether it has changes since that aren't in a snapshot). The file
+    is the id on its first line, and `unsaved` on a second while there are."""
+    if not path:
+        return None, False
+    try:
+        with open(path) as f:
+            lines = f.read().split("\n")
+    except FileNotFoundError:
+        return None, False
+    return lines[0].strip() or None, "unsaved" in lines[1:]
+
+
+def write_snapshot_mark(path: str | None, sid: str | None, unsaved: bool = False) -> None:
+    if not path:
+        return
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write((sid or "") + "\n" + ("unsaved\n" if unsaved else ""))
+    os.replace(tmp, path)
+
+
 class TransportUnavailable(StorageError):
     """The transport gave up on a call. What was stored before it is kept."""
 
@@ -297,13 +333,23 @@ class Storage:
                  thumb_dir: str | None = None, thumb_cache_bytes: int | None = None,
                  blob_cache_bytes: int = 0, pack_dir: str | None = None,
                  pack_max_file: int = 0, pack_wait: float = 5.0, thumb_pack_wait: float = 60.0,
-                 reformat_on_read: bool = False, disk_cache: DiskCache | None = None):
+                 reformat_on_read: bool = False, disk_cache: DiskCache | None = None,
+                 snapshot_mark: str | None = None):
         if crypto.sealed_size(2, chunk_size) > transport.max_blob_size:
             raise ValueError("chunk_size too large for this transport")
         self.conn = conn
         self.transport = transport
         self.chunk_size = chunk_size
         self.backup_passphrase = backup_passphrase
+        #: File holding the id of the last snapshot stored from this
+        #: database. None: no check (tests, and a transport of its own).
+        self.snapshot_mark = snapshot_mark
+        #: Counts changes not yet in a snapshot; the mark says `unsaved`
+        #: while any are, so a restart knows not to restore over them.
+        self._unsaved = 0
+        self._unsaved_noted = read_snapshot_mark(snapshot_mark)[1]
+        #: The last conflict found, for the UI; None once a snapshot is stored.
+        self.conflict: SnapshotConflict | None = None
         self.thumb_dir = thumb_dir
         self.thumb_cache_bytes = thumb_cache_bytes
         self._thumb_total = 0
@@ -701,6 +747,15 @@ class Storage:
         rows = self.conn.execute(
             "SELECT id, name_enc FROM nodes WHERE drive_id = ? AND parent_id IS ?", (drive.id, parent_id))
         return {drive.keys.decrypt_name(r["id"], r["name_enc"]) for r in rows}
+
+    def free_name(self, drive: Drive, parent_id: str | None, name: str) -> str:
+        """`name`, or "name (2).ext" and so on if the folder already has it."""
+        taken = self._names_in(drive, parent_id)
+        stem, dot, ext = name.rpartition(".") if "." in name.lstrip(".") else (name, "", "")
+        n, out = 2, name
+        while out in taken:
+            out, n = f"{stem} ({n}){dot}{ext}", n + 1
+        return out
 
     @staticmethod
     def _check_name(name: str) -> None:
@@ -2483,7 +2538,39 @@ class Storage:
 
     # --- database backup ----------------------------------------------------
 
-    async def backup(self) -> int:
+    def note_unsaved(self) -> None:
+        """Call on every change a snapshot should carry (BackupScheduler does,
+        on each `mark_dirty`). The mark is written on the first only."""
+        self._unsaved += 1
+        if not self._unsaved_noted and self.snapshot_mark:
+            write_snapshot_mark(self.snapshot_mark, read_snapshot_mark(self.snapshot_mark)[0], unsaved=True)
+            self._unsaved_noted = True
+
+    @property
+    def has_unsaved(self) -> bool:
+        return self._unsaved_noted
+
+    async def snapshot_conflict(self) -> SnapshotConflict | None:
+        """The conflict `backup()` would refuse with, if any, also kept in
+        `conflict`. A database with no mark yet (from before marks, or copied
+        in by hand) has none: it takes the pinned snapshot as its own, as
+        servers did before."""
+        mine = read_snapshot_mark(self.snapshot_mark)[0]
+        if mine is None:
+            self.conflict = None
+            return None
+        pinned = await self.transport.snapshot_id()
+        self.conflict = None if pinned == mine else SnapshotConflict(mine, pinned)
+        return self.conflict
+
+    async def backup(self, force: bool = False) -> int:
+        """Stores a snapshot of the database. Refuses with SnapshotConflict
+        if another server has stored one since this one last did, unless
+        `force`."""
+        if not force:
+            conflict = await self.snapshot_conflict()
+            if conflict:
+                raise conflict
         # The snapshot leaves out files not yet in Telegram, so send them
         # first; if that fails, it is still consistent without them.
         try:
@@ -2493,18 +2580,46 @@ class Storage:
         # Messages retired before the snapshot is taken aren't in it; with
         # no await between the two, none can slip in unseen.
         retired_upto = self.conn.execute("SELECT MAX(id) FROM retired").fetchone()[0]
+        covered = self._unsaved   # changes noted from here on aren't in this snapshot
         blob = crypto.seal_snapshot(db.snapshot(self.conn), self.backup_passphrase)
         if len(blob) > self.transport.max_blob_size:
             raise StorageError("database snapshot is too large for a single message")
-        await self.transport.put_snapshot(blob)
+        sid = await self.transport.put_snapshot(blob)
+        self._unsaved_noted = self._unsaved != covered
+        write_snapshot_mark(self.snapshot_mark, sid, unsaved=self._unsaved_noted)
+        self.conflict = None
         if retired_upto is not None:
             await self._delete_retired(retired_upto)
         return len(blob)
 
 
 async def restore_database(transport: Transport, db_path: str,
-                           backup_passphrase: str | None = None, overwrite: bool = False) -> None:
+                           backup_passphrase: str | None = None, overwrite: bool = False,
+                           snapshot_mark: str | None = None) -> None:
+    # The id is read first: if another snapshot lands in between, the mark
+    # names the older one and the next backup refuses, rather than
+    # overwriting a snapshot this database has never seen.
+    sid = await transport.snapshot_id()
     blob = await transport.get_snapshot()
-    if blob is None:
+    if blob is None or sid is None:
         raise NoSnapshot("no snapshot found")
     db.restore(db_path, crypto.open_snapshot(blob, backup_passphrase), overwrite=overwrite)
+    write_snapshot_mark(snapshot_mark, sid)
+
+
+async def catch_up(transport: Transport, db_path: str, backup_passphrase: str | None,
+                   snapshot_mark: str) -> tuple[str, SnapshotConflict | None]:
+    """At startup, with a database already here: if another server has
+    stored a newer snapshot and this database has nothing that isn't in
+    its own last one, takes the newer one, as nothing here is lost.
+    Returns ("restored" | "conflict" | "current", the conflict if any)."""
+    mine, unsaved = read_snapshot_mark(snapshot_mark)
+    if mine is None:
+        return "current", None   # no mark yet: nothing to compare with
+    pinned = await transport.snapshot_id()
+    if pinned is None or pinned == mine:
+        return "current", None
+    if unsaved:
+        return "conflict", SnapshotConflict(mine, pinned)
+    await restore_database(transport, db_path, backup_passphrase, overwrite=True, snapshot_mark=snapshot_mark)
+    return "restored", None

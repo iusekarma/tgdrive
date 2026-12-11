@@ -6,6 +6,7 @@ import { PlayerBar } from "../music/PlayerBar";
 import { useSavedFlag } from "../saved";
 import { MasterPasswordDialog } from "./driveDialogs";
 import Sidebar from "./Sidebar";
+import SnapshotBanner from "./SnapshotBanner";
 import { ICON_BUTTON } from "./ui";
 
 const OpenDrawer = createContext<() => void>(() => undefined);
@@ -51,6 +52,7 @@ export default function Shell() {
   return (
     <OpenDrawer.Provider value={() => setDrawer(true)}>
       <div className="pb-[var(--player-over)] lg:flex lg:h-dvh lg:flex-col lg:overflow-hidden lg:pb-0">
+        <SnapshotBanner />
         <div className="lg:flex lg:min-h-0 lg:flex-1">
           <aside className={`hidden shrink-0 transition-[width] duration-200 lg:block ${rail ? "w-[60px]" : "w-64"}`}>
             <Sidebar rail={rail} onToggleRail={() => setRail(!rail)} onMasterPassword={() => setMasterPassword(true)} />

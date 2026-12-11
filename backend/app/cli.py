@@ -15,7 +15,7 @@
     python -m app.cli rm-drive DRIVE
     python -m app.cli webdav DRIVE [status|on|off] [--read-only]
                                                         (on also gives a new password)
-    python -m app.cli backup
+    python -m app.cli backup [--force]                  (--force: even if another server stored the one there)
     python -m app.cli restore [--overwrite]
 
 The master password is read from TGDRIVE_MASTER_PASSWORD if set, a drive
@@ -65,19 +65,35 @@ async def _open(store: Storage, vault: crypto.VaultKeys, name: str) -> Drive:
     return store.open_drive(vault, name)
 
 
+#: Commands that need no snapshot check up front: they don't change the
+#: database, or (backup) check for themselves.
+READ_ONLY = {"backup", "drives", "ls", "get"}
+
+
 async def run(args: argparse.Namespace) -> None:
     cfg = Config.from_env()
     transport = cfg.make_transport()
     try:
         if args.cmd == "restore":
             os.makedirs(os.path.dirname(os.path.abspath(cfg.db_path)), exist_ok=True)
-            await restore_database(transport, cfg.db_path, cfg.backup_passphrase, args.overwrite)
+            await restore_database(transport, cfg.db_path, cfg.backup_passphrase, args.overwrite,
+                                   cfg.snapshot_mark)
             print(f"restored {cfg.db_path}")
             return
 
         os.makedirs(os.path.dirname(os.path.abspath(cfg.db_path)), exist_ok=True)
         store = Storage(db.connect(cfg.db_path), transport,
-                        backup_passphrase=cfg.backup_passphrase, thumb_dir=cfg.thumb_dir)
+                        backup_passphrase=cfg.backup_passphrase, thumb_dir=cfg.thumb_dir,
+                        snapshot_mark=cfg.snapshot_mark)
+        # A command that changes the database would change it here and then
+        # fail to back it up: refuse before changing anything.
+        if args.cmd not in READ_ONLY and not (args.cmd == "webdav" and args.action == "status"):
+            conflict = await store.snapshot_conflict()
+            if conflict:
+                raise conflict
+            # Until the command's own backup succeeds, a server starting on
+            # this database must not restore over it.
+            store.note_unsaved()
 
         if args.cmd == "init":
             if store.vault_exists():
@@ -88,7 +104,7 @@ async def run(args: argparse.Namespace) -> None:
             await store.backup()
             return
         if args.cmd == "backup":
-            print(f"snapshot stored ({await store.backup()} bytes)")
+            print(f"snapshot stored ({await store.backup(force=args.force)} bytes)")
             return
         if args.cmd == "reset-master-password":
             vault = store.unlock_vault_with_recovery(_password("Master recovery key: ", "TGDRIVE_RECOVERY_KEY"))
@@ -190,7 +206,9 @@ def main() -> None:
     s = sub.add_parser("create-drive"); s.add_argument("name"); s.add_argument("--no-password", action="store_true")
     sub.add_parser("reset-password").add_argument("drive")
     s = sub.add_parser("drive-password"); s.add_argument("drive"); s.add_argument("--remove", action="store_true")
-    sub.add_parser("backup")
+    sub.add_parser("backup").add_argument(
+        "--force", action="store_true",
+        help="replace the snapshot in the channel even if another server stored it")
     sub.add_parser("restore").add_argument("--overwrite", action="store_true")
     sub.add_parser("ls").add_argument("drive")
     s = sub.add_parser("rename-drive"); s.add_argument("drive"); s.add_argument("new_name")

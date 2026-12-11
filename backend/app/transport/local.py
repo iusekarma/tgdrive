@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 
 from .base import BlobRef, Transport
 
@@ -35,11 +36,17 @@ class LocalTransport(Transport):
         except FileNotFoundError:
             pass
 
-    async def put_snapshot(self, data: bytes) -> None:
-        tmp = os.path.join(self.root, "snapshot.tmp")
+    def _replace(self, name: str, data: bytes) -> None:
+        tmp = os.path.join(self.root, name + ".tmp")
         with open(tmp, "wb") as f:
             f.write(data)
-        os.replace(tmp, os.path.join(self.root, "snapshot"))
+        os.replace(tmp, os.path.join(self.root, name))
+
+    async def put_snapshot(self, data: bytes) -> str:
+        sid = uuid.uuid4().hex
+        self._replace("snapshot", data)
+        self._replace("snapshot.id", sid.encode())
+        return sid
 
     async def get_snapshot(self) -> bytes | None:
         try:
@@ -47,3 +54,11 @@ class LocalTransport(Transport):
                 return f.read()
         except FileNotFoundError:
             return None
+
+    async def snapshot_id(self) -> str | None:
+        """A snapshot from before ids has the id "old"."""
+        try:
+            with open(os.path.join(self.root, "snapshot.id")) as f:
+                return f.read()
+        except FileNotFoundError:
+            return "old" if os.path.exists(os.path.join(self.root, "snapshot")) else None

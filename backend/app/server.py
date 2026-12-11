@@ -10,6 +10,7 @@ import logging
 import math
 import mimetypes
 import os
+import time
 from contextlib import asynccontextmanager
 from collections import Counter
 from dataclasses import asdict
@@ -43,9 +44,11 @@ from .sendfile import disposition, file_response
 from .sessions import LoginThrottle, Session, Sessions
 from .traffic import MeteredTransport, Traffic
 from .storage import (Conflict, Drive, Entry, Gone, NoSnapshot, NotFound, NoVault, Storage, StorageError,
-                      TransportUnavailable, UploadState, restore_database)
+                      TransportUnavailable, UploadState, catch_up, restore_database)
 from .transport import BlobRef
 from .uploadqueue import UploadQueue
+from .torrents import MAX_TORRENT_FILE, Aria2, TorrentError, Torrents, find_magnets
+from .urlimport import PasteError, UrlImports, parse_paste
 from .videosheets import FFmpeg, ServerSheets
 from .webdav import router as webdav_router
 from .zipstream import Member, ZipStream
@@ -174,6 +177,26 @@ class QueueSync(BaseModel):
 
 class QueueLeave(BaseModel):
     client: ClientId
+
+
+class ImportMode(BaseModel):
+    """How the file gets to Telegram: `disk` downloads it to the server's disk
+    first, at full speed; `stream` sends it on as it arrives; `auto` lets the
+    server choose."""
+    mode: Literal["auto", "disk", "stream"]
+
+
+class ImportLink(BaseModel):
+    """A new link or curl command for the same file."""
+    text: str = Field(min_length=1, max_length=1_000_000)
+
+
+class ImportStart(BaseModel):
+    """`text` holds links, or curl commands (as a browser's "Copy as cURL"
+    gives them), any number of each; the files go in the folder `parent_id`."""
+    text: str = Field(min_length=1, max_length=4_000_000)
+    parent_id: str | None = None
+    mode: Literal["auto", "disk", "stream"] = "auto"
 
 
 class SheetsInfo(BaseModel):
@@ -525,6 +548,29 @@ async def health():
     return {"ok": True}
 
 
+#: How long a check of the pinned snapshot is reused: every open tab asks.
+SNAPSHOT_CHECK_SECONDS = 30.0
+
+
+@router.get("/snapshot")
+async def snapshot_status(request: Request, _: Session = Depends(unlocked_vault)):
+    """Whether this server's database is still the one in the channel. When
+    another server has stored a snapshot since, `conflict` says so, and
+    `unsaved` whether this one has changes that would be lost by taking it."""
+    store: Storage = request.app.state.store
+    state = request.app.state
+    now = time.monotonic()
+    if now - getattr(state, "snapshot_checked", -SNAPSHOT_CHECK_SECONDS) >= SNAPSHOT_CHECK_SECONDS:
+        state.snapshot_checked = now
+        try:
+            await store.snapshot_conflict()
+        except Exception:
+            log.warning("could not check the snapshot in the channel", exc_info=True)
+    c = store.conflict
+    return {"conflict": c is not None, "unsaved": store.has_unsaved,
+            "mine": c.mine if c else None, "pinned": c.pinned if c else None}
+
+
 @router.get("/features")
 async def features(request: Request):
     """Switches the UI reads from the server's settings. `debug` (TGDRIVE_DEBUG)
@@ -668,6 +714,8 @@ async def rename_drive(name: str, body: DriveRename, request: Request, drive: Dr
     """Renames the drive. A drive with a password must be unlocked first."""
     store.rename_drive(drive, body.name)
     request.app.state.sessions.rename_drive(name, body.name)
+    request.app.state.imports.rename_drive(name, body.name)
+    request.app.state.torrents.rename_drive(name, body.name)
     _changed(request)
     return {"name": body.name}
 
@@ -862,7 +910,7 @@ async def start_upload(body: UploadStart, drive: Drive = Depends(unlocked_drive)
 
 
 @router.get("/drives/{name}/uploads")
-async def list_uploads(drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+async def list_uploads(request: Request, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
     """Unfinished uploads, such as those left by a closed tab. Each holds its
     name until resumed (by starting the same file again), cancelled, or idle
     for an hour. `active` means a request is sending to it right now."""
@@ -877,6 +925,7 @@ async def list_uploads(drive: Drive = Depends(unlocked_drive), store: Storage = 
             "active": state.lock.locked(),
         }
         for node_id, name, path, state in store.unfinished_uploads(drive)
+        if not request.app.state.imports.owns(node_id)   # the server is fetching these itself
     ]
 
 
@@ -921,14 +970,121 @@ async def sync_uploads(body: QueueSync, request: Request, session: Session = Dep
     """The upload line every device shares; see app/uploadqueue.py. A tab
     sends the next file only when nothing ahead of it in `order` is still
     going, and stops any of its items marked `cancel`."""
-    return request.app.state.uploads.sync(
+    line = request.app.state.uploads.sync(
         body.client, [i.model_dump() for i in body.items], body.removed, body.cancel, body.epoch, body.since)
+    # Files the server is fetching from links and torrents: few, so all of them each time.
+    torrents: Torrents = request.app.state.torrents
+    return {**line, "imports": request.app.state.imports.list() + torrents.list(), "torrents": torrents.available}
 
 
 @router.post("/uploads/leave", status_code=204)
 async def leave_uploads(body: QueueLeave, request: Request, session: Session = Depends(unlocked_vault)):
     """Sent by a closing tab, so the next device need not wait for it to time out."""
     request.app.state.uploads.leave(body.client)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/imports", status_code=201)
+async def start_imports(body: ImportStart, request: Request, name: str,
+                        drive: Drive = Depends(unlocked_drive)):
+    """The server downloads each link (or curl command) and stores the file,
+    named as the site names it, in the folder; a name already taken gets a
+    number. Magnet links are downloaded as torrents. Progress comes with
+    POST /uploads/sync, under `imports`. `skipped` says why any line was
+    left out."""
+    imports: UrlImports = request.app.state.imports
+    torrents: Torrents = request.app.state.torrents
+    magnets, rest = find_magnets(body.text)
+    sources, skipped = [], []
+    if rest.strip():
+        try:
+            sources, skipped = parse_paste(rest)
+        except PasteError as e:
+            raise HTTPException(400, str(e)) from None
+    if magnets and not torrents.available:
+        skipped.append("torrents need aria2c on the server (see TGDRIVE_TORRENTS)")
+        magnets = []
+    if not sources and not magnets:
+        raise HTTPException(400, skipped[0] if len(skipped) == 1 else "no links or curl commands found")
+    started = [imports.describe(j) for j in imports.add(drive, name, body.parent_id, sources, body.mode)]
+    started += [torrents.describe(j) for j in torrents.add_magnets(drive, name, body.parent_id, magnets)]
+    return {"imports": started, "skipped": skipped}
+
+
+@router.put("/drives/{name}/torrents", status_code=201)
+async def start_torrent(request: Request, name: str, filename: str = "torrent", parent: str | None = None,
+                        drive: Drive = Depends(unlocked_drive)):
+    """The body is a .torrent file. The server downloads what it describes
+    (without seeding it afterwards) and stores it in the folder `parent`."""
+    data = bytearray()
+    async for piece in request.stream():
+        data += piece
+        if len(data) > MAX_TORRENT_FILE:
+            raise HTTPException(413, "that .torrent file is too big")
+    torrents: Torrents = request.app.state.torrents
+    try:
+        job = torrents.add_file(drive, name, parent, bytes(data), filename)
+    except TorrentError as e:
+        raise HTTPException(400, str(e)) from None
+    return {"imports": [torrents.describe(job)], "skipped": []}
+
+
+def _jobs_for(request: Request, job_id: str):
+    """Which of the two keeps this download: links or torrents."""
+    torrents: Torrents = request.app.state.torrents
+    return torrents if torrents.has(job_id) else request.app.state.imports
+
+
+@router.post("/imports/{job_id}/cancel", status_code=204)
+async def cancel_import(job_id: str, request: Request, session: Session = Depends(unlocked_vault)):
+    await _jobs_for(request, job_id).cancel(job_id)
+    return Response(status_code=204)
+
+
+@router.post("/imports/{job_id}/retry", status_code=204)
+async def retry_import(job_id: str, request: Request, session: Session = Depends(unlocked_vault)):
+    """Tries a failed or cancelled download again, from what is stored if any of it still is."""
+    _jobs_for(request, job_id).retry(job_id)
+    return Response(status_code=204)
+
+
+@router.post("/imports/{job_id}/mode", status_code=204)
+async def set_import_mode(job_id: str, body: ImportMode, request: Request,
+                          session: Session = Depends(unlocked_vault)):
+    """Changes how a download from a link gets to Telegram. One that is
+    running starts over the new way, from what is already stored."""
+    imports: UrlImports = request.app.state.imports
+    imports.set_mode(job_id, body.mode)
+    return Response(status_code=204)
+
+
+@router.post("/imports/{job_id}/link", status_code=204)
+async def relink_import(job_id: str, body: ImportLink, request: Request,
+                        session: Session = Depends(unlocked_vault)):
+    """Goes on with a new link for the same file, from what is already on
+    the server's disk and in Telegram: for a link that expired."""
+    try:
+        sources, _ = parse_paste(body.text)
+    except PasteError as e:
+        raise HTTPException(400, str(e)) from None
+    if len(sources) != 1:
+        raise HTTPException(400, "give one link or curl command")
+    imports: UrlImports = request.app.state.imports
+    imports.relink(job_id, sources[0])
+    return Response(status_code=204)
+
+
+@router.delete("/imports/{job_id}", status_code=204)
+async def dismiss_import(job_id: str, request: Request, session: Session = Depends(unlocked_vault)):
+    await _jobs_for(request, job_id).dismiss(job_id)
+    return Response(status_code=204)
+
+
+@router.delete("/imports", status_code=204)
+async def dismiss_imports(request: Request, session: Session = Depends(unlocked_vault)):
+    """Forgets every download that has stopped."""
+    await request.app.state.imports.dismiss()
+    await request.app.state.torrents.dismiss()
     return Response(status_code=204)
 
 
@@ -2391,6 +2547,25 @@ def _serve_ui(app: FastAPI, static_dir: str) -> None:
 
 # --- app ---------------------------------------------------------------------
 
+def conflict_banner(conflict, unsaved: bool) -> str:
+    """The console's account of a snapshot conflict: what happened, and the
+    two ways out."""
+    rule = "=" * 72
+    if unsaved:
+        what = ("This server has changes that aren't in any snapshot, so it did not\n"
+                "load the other one. Its changes stay here until you choose:")
+    else:
+        what = ("Nothing here is unsaved: restart this server to load the newer one.\n"
+                "Or choose now:")
+    return (f"\n{rule}\nSNAPSHOT CONFLICT: another server has stored a snapshot in the channel\n"
+            f"(snapshot {conflict.pinned or 'none'}) since this one stored its last ({conflict.mine}).\n"
+            f"{what}\n"
+            "  python -m app.cli restore --overwrite   take the channel's (loses changes here)\n"
+            "  python -m app.cli backup --force        replace it with this database\n"
+            "Stop this server before either. Until then nothing here is backed up.\n"
+            f"{rule}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     cfg: Config = app.state.cfg
@@ -2402,10 +2577,21 @@ async def lifespan(app: FastAPI):
         # Carrying on with an empty database would later replace the good
         # snapshot in the channel with an empty one.
         try:
-            await restore_database(transport, cfg.db_path, cfg.backup_passphrase)
+            await restore_database(transport, cfg.db_path, cfg.backup_passphrase,
+                                   snapshot_mark=cfg.snapshot_mark)
             log.info("database restored from the channel snapshot")
         except NoSnapshot:
             log.info("no snapshot in the channel; starting with an empty database")
+    else:
+        # Another server may have stored a newer snapshot since this one
+        # stopped. Taken only if nothing here would be lost.
+        try:
+            outcome, _ = await catch_up(transport, cfg.db_path, cfg.backup_passphrase, cfg.snapshot_mark)
+            if outcome == "restored":
+                log.warning("another server stored a newer snapshot; this database had nothing unsaved, "
+                            "so it was replaced with that one")
+        except Exception:
+            log.warning("could not compare with the snapshot in the channel", exc_info=True)
 
     store = Storage(db.connect(cfg.db_path), transport, chunk_size=cfg.chunk_size,
                     backup_passphrase=cfg.backup_passphrase, thumb_dir=cfg.thumb_dir,
@@ -2414,7 +2600,15 @@ async def lifespan(app: FastAPI):
                     pack_dir=cfg.pack_dir, pack_max_file=cfg.pack_max_file, pack_wait=cfg.pack_wait,
                     thumb_pack_wait=cfg.thumb_pack_wait, reformat_on_read=cfg.reformat_on_read,
                     disk_cache=(DiskCache(cfg.music_cache_dir, cfg.music_cache_mb * 1024 * 1024)
-                                if cfg.music_cache_dir and cfg.music_cache_mb > 0 else None))
+                                if cfg.music_cache_dir and cfg.music_cache_mb > 0 else None),
+                    snapshot_mark=cfg.snapshot_mark)
+    try:
+        conflict = await store.snapshot_conflict()
+    except Exception:
+        conflict = None   # the channel is unreachable: backup() checks again
+        log.warning("could not check the snapshot in the channel", exc_info=True)
+    if conflict:
+        log.error(conflict_banner(conflict, store.has_unsaved))
     removed = await store.cleanup_incomplete()
     if removed:
         log.info("removed %d interrupted upload(s)", removed)
@@ -2427,7 +2621,7 @@ async def lifespan(app: FastAPI):
         log.info("%d cached thumbnail(s) are waiting to be sent to the channel", queued)
     if not store.vault_exists():
         log.warning("tgdrive is not set up yet: open the web UI or run `python -m app.cli init`")
-    backup = BackupScheduler(store.backup, debounce=cfg.backup_debounce)
+    backup = BackupScheduler(store.backup, debounce=cfg.backup_debounce, on_change=store.note_unsaved)
     backup.start()
     store.on_change = backup.mark_dirty
     if store.retired_count():
@@ -2474,10 +2668,24 @@ async def lifespan(app: FastAPI):
         elif cfg.ffmpeg == "on":
             log.warning("TGDRIVE_FFMPEG is on, but ffmpeg and ffprobe aren't installed: "
                         "video previews come from browsers only")
+
+    def imported(drive: Drive, entry: Entry) -> None:
+        backup.mark_dirty()
+        if app.state.server_sheets is not None:
+            app.state.server_sheets.after_upload(drive, entry)
+    app.state.imports = UrlImports(store, on_done=imported, spool_dir=cfg.download_dir)
+    aria2 = None if cfg.torrents == "off" else Aria2.find(cfg.torrent_dir, cfg.torrent_upload_limit)
+    if aria2 is not None:
+        log.info("torrents are downloaded with %s", aria2.binary)
+    elif cfg.torrents == "on":
+        log.warning("TGDRIVE_TORRENTS is on, but aria2c isn't installed: torrents are turned off")
+    app.state.torrents = Torrents(store, aria2, cfg.torrent_dir, on_done=imported)
     try:
         yield
     finally:
         expiry.cancel()
+        await app.state.imports.stop()
+        await app.state.torrents.stop()
         if app.state.server_sheets is not None:
             await app.state.server_sheets.stop()
         await app.state.scanner.stop()

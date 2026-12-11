@@ -51,6 +51,7 @@ import { Dock, Page, scrollToTop, Toast, Topbar } from "../components/shell";
 import { SortMenu } from "../components/SortMenu";
 import { Viewer } from "../components/viewer";
 import { Button, ErrorNote, ICON_BUTTON, useSavedView, ViewToggle } from "../components/ui";
+import { LinksDialog } from "../components/LinksDialog";
 import { pickedFromInput, readDropped, useUploads, type Picked } from "../components/uploads";
 import { category, countCategories, type Category } from "../filters";
 import { refreshSoon } from "../refresh";
@@ -70,6 +71,7 @@ import {
 
 type Open =
   | { type: "newFolder" }
+  | { type: "links" }
   | { type: "rename"; entry: Entry }
   | { type: "bulkRename"; items: RenameItem[]; others: Map<string | null, Set<string>> }
   | { type: "move"; entries: Entry[] }
@@ -959,6 +961,7 @@ export default function BrowserPage() {
   const adds = {
     onUpload: () => fileInput.current?.click(),
     onUploadFolder: () => folderInput.current?.click(),
+    onImport: () => setOpen({ type: "links" }),
     onNewFolder: () => setOpen({ type: "newFolder" }),
   };
   const listingProps: ListingProps = {
@@ -1364,6 +1367,15 @@ export default function BrowserPage() {
         </div>
       )}
 
+      {open?.type === "links" && (
+        <LinksDialog
+          here={here}
+          torrents={uploads.torrents}
+          onClose={close}
+          onSubmit={(text) => uploads.importLinks(drive, parent, text)}
+          onTorrent={(file) => uploads.addTorrent(drive, parent, file)}
+        />
+      )}
       {open?.type === "newFolder" && (
         <NameDialog
           title="New folder"

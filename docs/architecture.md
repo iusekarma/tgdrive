@@ -60,7 +60,7 @@ flowchart TB
     A["HTTP layer — server.py<br/>validation (pydantic), cookies, auth dependencies,<br/>error → status mapping, streaming responses"]
     B["Domain layer — storage.py<br/>vault, drives, nodes, chunking, resumable uploads,<br/>deletion, thumbnails, backup"]
     C["Primitives — crypto.py · db.py · thumbs.py · httprange.py"]
-    D["Transport — transport/base.py<br/>put · get · delete · put_snapshot · get_snapshot"]
+    D["Transport — transport/base.py<br/>put · get · delete · put_snapshot · get_snapshot · snapshot_id"]
     E["TelegramTransport (Bot API)   |   LocalTransport (a folder)"]
     A --> B --> C
     B --> D --> E
