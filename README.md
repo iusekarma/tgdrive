@@ -10,7 +10,7 @@ have a password of its own.
 ![A folder of photos in tgdrive](docs/screenshots/photos-grid.webp)
 
 - End-to-end encrypted: Telegram only ever sees encrypted chunks
-- Web UI with folders (upload whole folders), uploads that resume after a dropped connection, search, thumbnails for images, videos, comics, PDFs and audio (cover art), a full-window viewer (images, video including MPEG-TS, with a choice of audio and subtitle tracks, audio, PDF, text, zip contents, CBZ comics read a page at a time), range downloads (video seeking), and folders or several files downloaded as one zip
+- Web UI with folders (upload whole folders), uploads that resume after a dropped connection, files downloaded by the server from pasted links, curl commands and torrents (magnet links or .torrent files, not seeded), search, thumbnails for images, videos, comics, PDFs and audio (cover art), a full-window viewer (images, video including MPEG-TS, with a choice of audio and subtitle tracks, audio, PDF, text, zip contents, CBZ comics read a page at a time), range downloads (video seeking), and folders or several files downloaded as one zip
 - A music library per drive: songs from the folders you choose, sorted into albums, artists and genres from their own tags (read on the server, covers included), with a player that keeps playing while you browse, a queue that carries on across devices, shuffle and repeat, favourites, ratings, playlists (with M3U import and export) and smart playlists made from rules (a genre, years, how often and how lately you listened…), lyrics (synced from an .lrc file or the song's tags), past queues, a listening history with a year's calendar and stats (most played songs, albums, artists and genres, time listened per day), Your year, and mixes made from what you listen to (Recommended, Top Recents, Lost Partners, Discover and more, in the style of Namida)
 - Bring your listening history, queues, favourites and playlists over from a Namida backup
 - Several drives, each optionally protected by its own password
@@ -340,7 +340,19 @@ bring `backend/.env`:
 3. tgdrive restores the database from the channel on first start. Log in with
    your existing master password.
 
-Don't run two servers against the same channel at the same time.
+Don't run two servers against the same channel at the same time. To move
+between two machines (say, a home server and Colab), stop one cleanly
+before starting the other: it stores a final snapshot as it stops. When a
+server starts with a database already there and finds a newer snapshot in
+the channel, it loads that one, provided its own database has no change
+that isn't in a snapshot.
+
+If it does have such changes, or the two run at once, the one with the
+older database won't replace the other's snapshot. It logs a `SNAPSHOT
+CONFLICT`, the web UI shows a "Not backed up" banner, and its changes stay
+in its own database. Stop it, then either take the newer snapshot
+(`python -m app.cli restore --overwrite`) or, if this server's database is
+the one to keep, replace it (`python -m app.cli backup --force`).
 
 ## Updating
 
@@ -377,7 +389,7 @@ It asks for the master password, or reads it from `TGDRIVE_MASTER_PASSWORD`.
 | `reset-master-password` | Set a new master password using the recovery key |
 | `drive-password DRIVE [--remove]` | Add, change or remove a drive's password |
 | `reset-password DRIVE` | Set a new drive password using its recovery key |
-| `backup` | Upload a database backup to the channel now |
+| `backup [--force]` | Upload a database backup to the channel now. `--force` replaces one another server stored |
 | `restore [--overwrite]` | Rebuild the database from the channel backup |
 
 ## Running without Docker
@@ -429,6 +441,10 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_REFORMAT_ON_READ` | `true` | Files uploaded before chunks were sealed in segments are rewritten in the new format, chunk by chunk, as they are read. Costs one upload per chunk read; `false` leaves them until you choose **Storage format** in a drive's menu |
 | `TGDRIVE_FFMPEG` | `auto` | Video previews (the frames shown when scrubbing a video's tile or seek bar) made on the server with ffmpeg, for any video, including those browsers can't play (HEVC, AVI, MPEG-TS...). `auto` turns it on when `ffmpeg` and `ffprobe` are installed. In Docker, set `TGDRIVE_FFMPEG=true` in the `.env` next to `compose.yaml` and rebuild, which puts ffmpeg in the image (a few hundred MB larger) |
 | `TGDRIVE_FFMPEG_AFTER_UPLOAD` | `true` | With server previews on, a new video that has no preview two minutes after its upload (no browser could make one, or it came over WebDAV) gets one from the server |
+| `TGDRIVE_DOWNLOAD_DIR` | `$TGDRIVE_CACHE_DIR/downloads` | Big files fetched from links download here at full speed while they are stored in Telegram, so a link that expires soon is needed for less time. Needs the file's size free; deleted once stored |
+| `TGDRIVE_TORRENTS` | `auto` | Torrents (magnet links and .torrent files, from **Add from links**) downloaded on the server with aria2c, then stored; nothing is seeded once a torrent is complete. `auto` turns it on when `aria2c` is installed. In Docker, set `TGDRIVE_TORRENTS=true` in the `.env` next to `compose.yaml` and rebuild, which puts aria2 in the image |
+| `TGDRIVE_TORRENT_DIR` | `$TGDRIVE_CACHE_DIR/torrents` | Where torrents download before they are stored. Each needs its full size free here while it downloads; files are deleted as they are stored |
+| `TGDRIVE_TORRENT_UPLOAD_LIMIT` | `0` | What aria2c may send to peers while downloading (BitTorrent swarms trade pieces): `0` for no cap, or e.g. `50K`. A low cap can slow downloads |
 | `TGDRIVE_TRANSPORT` | `telegram` | `local` stores chunks on disk instead, for trying tgdrive without Telegram |
 | `TGDRIVE_LOCAL_DIR` | `./data/blobs` | Where chunks go with `TGDRIVE_TRANSPORT=local` |
 | `TGDRIVE_DB` | `./data/tgdrive.db` | Database path (fixed to `/data` in Docker) |

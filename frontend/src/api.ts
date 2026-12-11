@@ -469,13 +469,52 @@ export type QueuedUpload = {
   error?: string | null;
   cancel: boolean;
 };
-/** What changed since `since`; `order` (keys, front of the line first) only if it changed. */
+/** A file the server is fetching from a link. `sent` is what it has downloaded and
+ * `stored` what is safe in Telegram; `size` is null while the site hasn't said. Times are ms since the epoch. */
+export type LinkImport = {
+  id: string;
+  /** A torrent: `url` is its magnet link, and `note` says how the swarm is doing. */
+  kind?: "torrent";
+  drive: string;
+  parent_id: string | null;
+  name: string;
+  url: string;
+  status: "queued" | "uploading" | "finishing" | "retrying" | "done" | "error" | "cancelled";
+  size: number | null;
+  sent: number;
+  stored: number;
+  speed: number | null;
+  note: string | null;
+  until: number | null;
+  wait: (Omit<UploadWait, "retry_in"> & { until: number }) | null;
+  error: string | null;
+  /** The file's id once stored. */
+  entry: string | null;
+  /** Links only: how it gets to Telegram, as asked (`mode`), and as the server is doing it (`using`) and why. */
+  mode?: ImportMode;
+  using?: "disk" | "stream" | null;
+  reason?: string | null;
+  /** Bytes of it on the server's disk, and whether that is all of it. */
+  on_disk?: number;
+  complete_on_disk?: boolean;
+  /** The link stopped working while what came is still being stored: a new link continues it. */
+  link_error?: string | null;
+};
+
+/** "disk": downloaded to the server's disk at full speed while it's stored; "stream": sent on as it arrives. */
+export type ImportMode = "auto" | "disk" | "stream";
+
+/** What changed since `since`; `order` (keys, front of the line first) only if it changed.
+ * `imports` is every download the server is doing from links, whole each time. */
 export type UploadLine = {
   epoch: string;
   rev: number;
   resend: boolean;
   items: QueuedUpload[];
   order: string[] | null;
+  imports: LinkImport[];
+  /** Whether the server can download torrents (it has aria2c). */
+  torrents: boolean;
 };
 
 /** status 0 = server unreachable, -1 = cancelled by the user.
@@ -562,6 +601,11 @@ export const api = {
   /** Switches from the server's settings: `debug` is TGDRIVE_DEBUG, and
    * `ffmpeg` says the server makes video previews (TGDRIVE_FFMPEG). */
   features: () => request<{ debug: boolean; ffmpeg: boolean }>("GET", "/features"),
+  /** Whether another server sharing the channel has stored a snapshot since
+   * this one did (`conflict`), and whether this one has changes not in any
+   * snapshot (`unsaved`). */
+  snapshot: () =>
+    request<{ conflict: boolean; unsaved: boolean; mine: string | null; pinned: string | null }>("GET", "/snapshot"),
   setupVault: (password: string, adminPassword: string) =>
     request<{ recovery_key: string }>("POST", "/vault/setup", { password, admin_password: adminPassword || null }),
   unlockVault: (password: string) => request<unknown>("POST", "/vault/unlock", { password }),
@@ -650,6 +694,25 @@ export const api = {
     epoch: string | null;
     since: number;
   }) => request<UploadLine>("POST", "/uploads/sync", body),
+  /** Links or curl commands, any number; the server downloads each into the folder. `skipped` says why any line was left out. */
+  importLinks: (drive: string, parent: string | null, text: string) =>
+    request<{ imports: LinkImport[]; skipped: string[] }>("POST", `${drivePath(drive)}/imports`, { text, parent_id: parent }),
+  /** The server downloads what a .torrent file describes, without seeding it afterwards. */
+  addTorrent: (drive: string, parent: string | null, file: File) =>
+    request<{ imports: LinkImport[]; skipped: string[] }>(
+      "PUT",
+      `${drivePath(drive)}/torrents${query({ filename: file.name, parent })}`,
+      file,
+    ),
+  /** Changes how a download from a link gets to Telegram; a running one starts over from what's stored. */
+  setImportMode: (id: string, mode: ImportMode) => request<void>("POST", `/imports/${id}/mode`, { mode }),
+  /** A new link or curl command for the same file, going on from what's already on the server. */
+  relinkImport: (id: string, text: string) => request<void>("POST", `/imports/${id}/link`, { text }),
+  cancelImport: (id: string) => request<void>("POST", `/imports/${id}/cancel`),
+  retryImport: (id: string) => request<void>("POST", `/imports/${id}/retry`),
+  dismissImport: (id: string) => request<void>("DELETE", `/imports/${id}`),
+  /** Forgets every download from a link that has stopped. */
+  dismissImports: () => request<void>("DELETE", "/imports"),
   /** For a closing tab, so other devices needn't wait for it to time out. */
   leaveUploads: (client: string) =>
     navigator.sendBeacon("/api/uploads/leave", new Blob([JSON.stringify({ client })], { type: "application/json" })),

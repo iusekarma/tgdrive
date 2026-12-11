@@ -7,6 +7,7 @@ import zipfile
 from io import BytesIO
 from unittest import mock
 
+import httpx
 from PIL import Image
 
 try:
@@ -192,6 +193,51 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(r["order"], ["tab-two-2:1"])
         c.cookies.clear()
         self.assertEqual(c.post("/api/uploads/sync", json={"client": "tab-one-1"}).status_code, 401)
+
+    def test_imports_from_links(self):
+        c = self.c
+        data = os.urandom(3000)
+
+        def site(request):
+            return httpx.Response(200, stream=httpx.ByteStream(data), headers={"Content-Disposition": 'attachment; filename="got.bin"'})
+        imports = self._client.app.state.imports
+        imports._client = lambda verify: httpx.AsyncClient(transport=httpx.MockTransport(site))
+
+        r = c.post("/api/drives/main/imports", json={"text": "nothing to see"})
+        self.assertEqual(r.status_code, 400)
+        r = c.post("/api/drives/main/imports", json={"text": "curl -F a=b https://e.example"})
+        self.assertEqual(r.json()["detail"], "curl commands that upload a form or a file can't be used")
+        r = c.post("/api/drives/main/imports", json={"text": "https://e.example/x\nnot a link"})
+        self.assertEqual(r.status_code, 201, r.text)
+        self.assertEqual(len(r.json()["skipped"]), 1)
+        job = r.json()["imports"][0]
+        for _ in range(100):
+            [job] = c.post("/api/uploads/sync", json={"client": "tab-one-1"}).json()["imports"]
+            if job["status"] == "done":
+                break
+            time.sleep(0.02)
+        self.assertEqual((job["status"], job["name"]), ("done", "got.bin"), job)
+        self.assertEqual(c.get(f"/api/drives/main/files/{job['entry']}").content, data)
+        self.assertEqual(job["mode"], "auto")
+        self.assertEqual(job["using"], "stream")   # no download folder in these tests
+        r = c.post(f"/api/imports/{job['id']}/mode", json={"mode": "disk"})
+        self.assertEqual(r.status_code, 400)   # it finished
+        self.assertEqual(c.post(f"/api/imports/{job['id']}/mode", json={"mode": "fast"}).status_code, 422)
+        r = c.post(f"/api/imports/{job['id']}/link", json={"text": "https://a.example/1 https://a.example/2"})
+        self.assertEqual(r.json()["detail"], "give one link or curl command")
+        self.assertEqual(c.delete("/api/imports").status_code, 204)
+        self.assertEqual(c.post("/api/uploads/sync", json={"client": "tab-one-1"}).json()["imports"], [])
+        self.assertEqual(c.post(f"/api/imports/{job['id']}/retry").status_code, 404)
+
+    def test_torrents_need_aria2c(self):
+        c = self.c
+        self.assertFalse(c.post("/api/uploads/sync", json={"client": "tab-one-1"}).json()["torrents"])
+        r = c.put("/api/drives/main/torrents", params={"filename": "x.torrent"}, content=b"d4:infod...")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("aria2c", r.json()["detail"])
+        r = c.post("/api/drives/main/imports", json={"text": "magnet:?xt=urn:btih:abc"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("aria2c", r.json()["detail"])
 
     def test_open_drives_and_drive_passwords(self):
         c = self.c
@@ -553,6 +599,96 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(c.get("/api/drives/main/zips/nope").status_code, 404)
         c.post("/api/drives/main/lock")
         self.assertEqual(c.post("/api/drives/main/zips", json={"ids": [trip]}).status_code, 401)
+
+
+class SharedChannelApiTest(unittest.TestCase):
+    """Another server stores a snapshot: shown in /api/snapshot, and taken
+    at the next startup when nothing here is unsaved."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cfg = Config(
+            db_path=os.path.join(self.tmp.name, "db", "t.db"), transport="local",
+            bot_token=None, chat_id=None, local_dir=os.path.join(self.tmp.name, "blobs"),
+            backup_passphrase=None, chunk_size=1024, backup_debounce=0.05,
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def start(self):
+        client = TestClient(create_app(self.cfg))
+        return client, client.__enter__()
+
+    def other_server_adds(self, drive: str):
+        """What a second server on the channel does: start from its snapshot, change, store."""
+        import asyncio
+
+        from app import db
+        from app.storage import Storage, restore_database
+        from app.transport.local import LocalTransport
+
+        async def run():
+            transport = LocalTransport(self.cfg.local_dir)
+            path = os.path.join(self.tmp.name, "other.db")
+            await restore_database(transport, path, overwrite=True, snapshot_mark=path + ".snapshot-id")
+            store = Storage(db.connect(path), transport, chunk_size=1024, snapshot_mark=path + ".snapshot-id")
+            vault = await store.unlock_vault("master-pw")
+            await store.create_drive(vault, drive, None)
+            await store.backup()
+            store.conn.close()
+        asyncio.run(run())
+
+    def wait_for_snapshot(self):
+        from app.storage import read_snapshot_mark
+        for _ in range(200):
+            sid, unsaved = read_snapshot_mark(self.cfg.snapshot_mark)
+            if sid and not unsaved:
+                return
+            time.sleep(0.02)
+        self.fail("no snapshot stored")
+
+    def test_conflict_shown_then_restored_at_startup(self):
+        client, c = self.start()
+        self.assertEqual(c.post("/api/vault/setup", json={"password": "master-pw"}).status_code, 201)
+        self.assertEqual(c.post("/api/drives", json={"name": "main", "password": None}).status_code, 201)
+        self.wait_for_snapshot()
+        self.assertEqual(c.get("/api/snapshot").json(),
+                         {"conflict": False, "unsaved": False, "mine": None, "pinned": None})
+
+        self.other_server_adds("other")
+        client.app.state.snapshot_checked = -1e9          # past the cached check
+        status = c.get("/api/snapshot").json()
+        self.assertTrue(status["conflict"])
+        self.assertFalse(status["unsaved"])
+        client.__exit__(None, None, None)                 # nothing to save: no snapshot on the way out
+
+        client, c = self.start()                          # takes the other server's snapshot
+        try:
+            self.assertEqual(c.post("/api/vault/unlock", json={"password": "master-pw"}).status_code, 200)
+            self.assertEqual(sorted(d["name"] for d in c.get("/api/drives").json()), ["main", "other"])
+            self.assertFalse(c.get("/api/snapshot").json()["conflict"])
+        finally:
+            client.__exit__(None, None, None)
+
+    def test_unsaved_changes_are_not_restored_over(self):
+        client, c = self.start()
+        c.post("/api/vault/setup", json={"password": "master-pw"})
+        self.wait_for_snapshot()
+        self.other_server_adds("other")
+        client.app.state.backup.debounce = 3600           # this change stays unsaved
+        self.assertEqual(c.post("/api/drives", json={"name": "mine", "password": None}).status_code, 201)
+        self.assertTrue(c.get("/api/snapshot").json()["unsaved"])
+        client.__exit__(None, None, None)                 # its last snapshot is refused
+
+        client, c = self.start()
+        try:
+            c.post("/api/vault/unlock", json={"password": "master-pw"})
+            self.assertEqual([d["name"] for d in c.get("/api/drives").json()], ["mine"])
+            client.app.state.snapshot_checked = -1e9
+            self.assertEqual(c.get("/api/snapshot").json()["conflict"], True)
+        finally:
+            client.__exit__(None, None, None)
 
 
 class SetupTest(unittest.TestCase):

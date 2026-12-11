@@ -106,8 +106,9 @@ class MeteredTransport:
             m.sent += 1
         return ref
 
-    async def put_snapshot(self, data: bytes) -> None:
-        await self._inner.put_snapshot(data)
+    async def put_snapshot(self, data: bytes) -> str:
+        sid = await self._inner.put_snapshot(data)
         for m in self.traffic.meters(None):
             m.up += len(data)
             m.sent += 1
+        return sid

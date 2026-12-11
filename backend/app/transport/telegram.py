@@ -218,7 +218,7 @@ class TelegramTransport(Transport):
             return msg
         return None
 
-    async def put_snapshot(self, data: bytes) -> None:
+    async def put_snapshot(self, data: bytes) -> str:
         old = await self._pinned_snapshot()
         msg = await self._send(data, caption=SNAPSHOT_CAPTION)
         await self._call("pinChatMessage", data={
@@ -231,6 +231,11 @@ class TelegramTransport(Transport):
                 await self._call("deleteMessage", data={"chat_id": self.chat_id, "message_id": old["message_id"]})
             except TelegramError:
                 pass  # the new snapshot is pinned; a stale one left behind is harmless
+        return str(msg["message_id"])
+
+    async def snapshot_id(self) -> str | None:
+        msg = await self._pinned_snapshot()
+        return str(msg["message_id"]) if msg else None
 
     async def get_snapshot(self) -> bytes | None:
         msg = await self._pinned_snapshot()

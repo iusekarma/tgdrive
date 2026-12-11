@@ -67,11 +67,18 @@ class Transport(ABC):
             await self.delete(ref)
 
     @abstractmethod
-    async def put_snapshot(self, data: bytes) -> None:
-        """Store the database snapshot where a fresh install can find it."""
+    async def put_snapshot(self, data: bytes) -> str:
+        """Store the database snapshot where a fresh install can find it.
+        Returns its id: what `snapshot_id()` gives until another replaces it."""
 
     @abstractmethod
     async def get_snapshot(self) -> bytes | None: ...
+
+    @abstractmethod
+    async def snapshot_id(self) -> str | None:
+        """Which snapshot is stored now, or None if there is none. A server
+        compares it with the id of the last one it stored, to see whether
+        another server has stored one since."""
 
     async def close(self) -> None:
         pass

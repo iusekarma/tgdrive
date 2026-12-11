@@ -1,14 +1,36 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronDown, ChevronRight, ChevronUp, CircleAlert, CirclePause, RotateCw, Upload, WifiOff, X } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  CircleAlert,
+  CirclePause,
+  Link2,
+  RotateCw,
+  Upload,
+  WifiOff,
+  X,
+} from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
-import { api, ApiError, sendUpload, type Entry, type QueuedUpload, type UploadStatus, type UploadWait } from "../api";
+import {
+  api,
+  ApiError,
+  sendUpload,
+  type Entry,
+  type LinkImport,
+  type QueuedUpload,
+  type UploadStatus,
+  type UploadWait,
+} from "../api";
 import { formatDuration, formatSize } from "../format";
 import { infoKey } from "../fileinfo";
 import { refreshSoon } from "../refresh";
 import { useSavedFlag } from "../saved";
 import { sendSheets } from "../sheets";
 import { sendDetails } from "../thumbs";
+import { ModeDialog, RelinkDialog, usingLabel } from "./linkDialogs";
 import { Button, Dialog, DialogActions, ICON_BUTTON } from "./ui";
 
 /** "interrupted": left unfinished on the server (e.g. by a closed tab) until its file is chosen again. */
@@ -43,6 +65,19 @@ type Item = {
   error?: string;
   /** The server's id for it once started. */
   upload?: string;
+  /** Fetched by the server from a link: `sized` once the site has said how big it is. */
+  link?: {
+    id: string;
+    url: string;
+    sized: boolean;
+    torrent: boolean;
+    /** How it gets to Telegram, as the server is doing it. */
+    using: LinkImport["using"];
+    onDisk: number;
+    completeOnDisk: boolean;
+    /** The link stopped working while what came is being stored. */
+    linkError: string | null;
+  };
 };
 
 /** A file to upload, and the folders (top first) to put it in, below the folder it was dropped on. */
@@ -95,6 +130,12 @@ type Uploads = {
   renameDrive: (from: string, to: string) => void;
   /** Shows the drive's unfinished uploads that this tab isn't already sending. */
   adopt: (drive: string) => void;
+  /** Has the server download links or curl commands into the folder. Returns why any line was left out. */
+  importLinks: (drive: string, parent: string | null, text: string) => Promise<string[]>;
+  /** Has the server download a .torrent file's contents into the folder. */
+  addTorrent: (drive: string, parent: string | null, file: File) => Promise<void>;
+  /** Whether the server can download torrents. */
+  torrents: boolean;
 };
 
 const Context = createContext<Uploads | null>(null);
@@ -323,6 +364,17 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   /** What other tabs had already moved when first seen, so the overall speed counts only what moved since. */
   const firstMoved = useRef(new Map<string, number>());
   const syncing = useRef({ epoch: null as string | null, since: 0, busy: false, again: false });
+  /** Downloads the server is doing from links, from every device. */
+  const [imports, setImports] = useState<LinkImport[]>([]);
+  const [torrents, setTorrents] = useState(false);
+  /** The download whose dialog is open: how it gets to Telegram, or a new link for it. */
+  const [linkDialog, setLinkDialog] = useState<{ id: string; kind: "mode" | "relink" } | null>(null);
+  const importsRef = useRef(imports);
+  importsRef.current = imports;
+  /** Each download's status when last seen, to refresh its folder once it's stored. */
+  const importStatus = useRef(new Map<string, LinkImport["status"]>());
+  /** What each had downloaded when first seen, so the overall speed counts only what moved since. */
+  const importMoved = useRef(new Map<string, number>());
   const pumpRef = useRef(() => {});
   const cancelRef = useRef((_id: number) => {});
   const [syncWanted, setSyncWanted] = useState(0);
@@ -582,6 +634,16 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       }
       lineRef.current = { order, others };
       setLine(lineRef.current);
+      const links = r.imports ?? [];
+      for (const job of links) {
+        const before = importStatus.current.get(job.id);
+        if (job.status === "done" && before !== undefined && before !== "done") refreshSoon(queryClient, job.drive);
+        importStatus.current.set(job.id, job.status);
+        if (!importMoved.current.has(job.id)) importMoved.current.set(job.id, job.sent);
+      }
+      importsRef.current = links;
+      setImports(links);
+      setTorrents(r.torrents === true);
       for (const id of stop) {
         const item = itemsRef.current.find((i) => i.id === id);
         if (item && ACTIVE.includes(item.status)) cancelRef.current(id);
@@ -596,7 +658,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         void syncNow();
       }
     }
-  }, []);
+  }, [queryClient]);
 
   useEffect(() => {
     if (!unlocked) {
@@ -605,6 +667,9 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       setLine(EMPTY_LINE);
       reported.current.clear();
       firstMoved.current.clear();
+      setImports([]); // they show file names
+      importStatus.current.clear();
+      importMoved.current.clear();
       syncing.current.epoch = null;
       syncing.current.since = 0;
       return;
@@ -615,7 +680,10 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       await syncNow();
       if (stopped) return;
       const going = (s: { status: string }) => ACTIVE.includes(s.status as Status);
-      const busy = itemsRef.current.some(going) || [...lineRef.current.others.values()].some(going);
+      const busy =
+        itemsRef.current.some(going) ||
+        [...lineRef.current.others.values()].some(going) ||
+        importsRef.current.some(going);
       timer = window.setTimeout(() => void tick(), busy ? SYNC_BUSY_MS : SYNC_IDLE_MS);
     };
     void tick();
@@ -691,6 +759,31 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     if (rest.length > 0 || prompt.emptyFolders.length > 0) add(prompt.drive, prompt.parent, rest, prompt.emptyFolders);
   }
 
+  /** Downloads the server has just started: shown at once, rather than at the next sync. Returns what was left out. */
+  const started = useCallback(
+    (r: { imports: LinkImport[]; skipped: string[] }) => {
+      for (const job of r.imports) {
+        importStatus.current.set(job.id, job.status);
+        importMoved.current.set(job.id, 0);
+      }
+      const added = new Set(r.imports.map((job) => job.id));
+      setImports((list) => [...list.filter((job) => !added.has(job.id)), ...r.imports]);
+      requestSync();
+      return r.skipped;
+    },
+    [requestSync],
+  );
+  const importLinks = useCallback(
+    async (drive: string, parent: string | null, text: string) => started(await api.importLinks(drive, parent, text)),
+    [started],
+  );
+  const addTorrent = useCallback(
+    async (drive: string, parent: string | null, file: File) => {
+      started(await api.addTorrent(drive, parent, file));
+    },
+    [started],
+  );
+
   const renameDrive = useCallback((from: string, to: string) => {
     setPrompts((list) => list.map((p) => (p.drive === from ? { ...p, drive: to } : p)));
     const jobs = [...queue.current, ...failed.current.values()];
@@ -759,7 +852,22 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     requestSync();
   }
 
+  /** A download from a link, done by the server. */
+  function cancelImport(id: string) {
+    void api.cancelImport(id).finally(requestSync);
+  }
+
+  function retryImport(id: string) {
+    void api.retryImport(id).finally(requestSync);
+  }
+
+  function dismissImport(id: string) {
+    setImports((list) => list.filter((job) => job.id !== id));
+    void api.dismissImport(id).finally(requestSync);
+  }
+
   function cancelAll() {
+    for (const job of importsRef.current) if (ACTIVE.includes(job.status)) cancelImport(job.id);
     for (const job of [...queue.current]) cancel(job.id);
     if (current.current) cancel(current.current.job.id);
     for (const [key, u] of lineRef.current.others) if (ACTIVE.includes(u.status)) cancelOther(key);
@@ -807,6 +915,10 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   function dismissAll() {
     for (const id of [...failed.current.keys(), ...leftovers.current.keys()]) discard(id);
     for (const [key, u] of lineRef.current.others) if (!ACTIVE.includes(u.status)) hidden.current.add(key);
+    if (importsRef.current.some((job) => !ACTIVE.includes(job.status))) {
+      setImports((list) => list.filter((job) => ACTIVE.includes(job.status)));
+      void api.dismissImports().finally(requestSync);
+    }
     setItems([]);
     setClock({ spent: 0, since: null });
   }
@@ -829,6 +941,9 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     }
   }
   for (const item of items) if (!placed.has(item.id)) rows.push({ key: keyOf(item.id), item, other: false });
+  for (const job of imports) {
+    rows.push({ key: `link:${job.id}`, item: fromImport(job, importMoved.current.get(job.id) ?? 0), other: false });
+  }
   // Finished rows sink below the rest, so what's still going stays in view at the top.
   const finished = (row: (typeof rows)[number]) => row.item.status === "done" || row.item.status === "cancelled";
   rows.sort((a, b) => Number(finished(a)) - Number(finished(b)));
@@ -868,19 +983,27 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
 
   const [minimized, setMinimized] = useSavedFlag(MINIMIZED_KEY);
 
-  const rowFor = ({ key, item, other }: (typeof rows)[number]) => (
-    <UploadRow
-      key={key}
-      item={item}
-      other={other}
-      onCancel={() => (other ? cancelOther(key) : cancel(item.id))}
-      onRetry={() => retry(item.id)}
-      onResume={(file) => resume(item.id, file)}
-      onDiscard={() => discard(item.id)}
-    />
-  );
+  const rowFor = ({ key, item, other }: (typeof rows)[number]) => {
+    const link = item.link?.id;
+    return (
+      <UploadRow
+        key={key}
+        item={item}
+        other={other}
+        onCancel={() => (link ? cancelImport(link) : other ? cancelOther(key) : cancel(item.id))}
+        onRetry={() => (link ? retryImport(link) : retry(item.id))}
+        onResume={(file) => resume(item.id, file)}
+        onDiscard={() => (link ? dismissImport(link) : discard(item.id))}
+        onMode={() => link && setLinkDialog({ id: link, kind: "mode" })}
+        onRelink={() => link && setLinkDialog({ id: link, kind: "relink" })}
+      />
+    );
+  };
 
-  const value = useMemo(() => ({ enqueue, renameDrive, adopt }), [enqueue, renameDrive, adopt]);
+  const value = useMemo(
+    () => ({ enqueue, renameDrive, adopt, importLinks, addTorrent, torrents }),
+    [enqueue, renameDrive, adopt, importLinks, addTorrent, torrents],
+  );
 
   return (
     <Context.Provider value={value}>
@@ -910,6 +1033,20 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
           </div>
         </section>
       )}
+      {(() => {
+        // Read from the latest sync, so what it says the server chose stays current while it's open.
+        const job = linkDialog && imports.find((j) => j.id === linkDialog.id);
+        if (!linkDialog || !job) return null;
+        const done = () => {
+          setLinkDialog(null);
+          requestSync();
+        };
+        return linkDialog.kind === "mode" ? (
+          <ModeDialog job={job} onClose={done} />
+        ) : (
+          <RelinkDialog job={job} onClose={done} />
+        );
+      })()}
       {prompts.length > 0 && (
         <SkipDialog
           key={prompts[0].id}
@@ -1021,6 +1158,34 @@ function fromLine(u: QueuedUpload, movedBefore: number): Item {
     wait: u.wait ?? undefined,
     error: u.error ?? undefined,
     upload: u.upload ?? undefined,
+  };
+}
+
+/** A download from a link as a row. Until the site says how big it is, its size is what has come so far. */
+function fromImport(job: LinkImport, movedBefore: number): Item {
+  return {
+    id: 0,
+    name: job.name,
+    size: job.size ?? job.sent,
+    sent: job.sent,
+    stored: job.stored,
+    moved: Math.max(0, job.sent - movedBefore),
+    speed: job.speed,
+    status: job.status,
+    note: job.note ?? undefined,
+    until: job.until ?? undefined,
+    wait: job.wait ? { ...job.wait, retry_in: 0 } : undefined,
+    error: job.error ?? undefined,
+    link: {
+      id: job.id,
+      url: job.url,
+      sized: job.size !== null,
+      torrent: job.kind === "torrent",
+      using: job.using ?? null,
+      onDisk: job.on_disk ?? 0,
+      completeOnDisk: job.complete_on_disk ?? false,
+      linkError: job.link_error ?? null,
+    },
   };
 }
 
@@ -1210,6 +1375,8 @@ function UploadRow({
   onRetry,
   onResume,
   onDiscard,
+  onMode,
+  onRelink,
 }: {
   item: Item;
   /** Sent by another tab, maybe on another device: it can be cancelled from here, nothing more. */
@@ -1218,6 +1385,9 @@ function UploadRow({
   onRetry: () => void;
   onResume: (file: File) => string | null;
   onDiscard: () => void;
+  /** A download from a link: change how it gets to Telegram, or give it a new link. */
+  onMode: () => void;
+  onRelink: () => void;
 }) {
   const now = useNow(item.until !== undefined || item.wait !== undefined);
   const picker = useRef<HTMLInputElement>(null);
@@ -1234,6 +1404,27 @@ function UploadRow({
       case "uploading":
       case "finishing": {
         if (item.wait) return waitText(item.wait, secondsTo(item.wait.until));
+        if (item.link && !item.link.sized) {
+          if (item.link.torrent) return item.note ?? "Starting";
+          return [`${formatSize(item.sent)} downloaded`, speed].filter(Boolean).join(" · ");
+        }
+        const link = item.link;
+        if (link?.linkError) {
+          return `The link stopped working, so only what came is being stored: ${formatSize(item.stored)} of ${formatSize(item.size)}. Give a new link for the rest.`;
+        }
+        if (link && !link.torrent && link.using === "disk") {
+          const stored = `stored ${formatSize(item.stored)}`;
+          if (link.completeOnDisk) return `All of it is on the server · storing in Telegram: ${formatSize(item.stored)} of ${formatSize(item.size)}`;
+          const left = item.speed ? formatDuration((item.size - item.sent) / item.speed) + " left to download" : null;
+          return [`Downloaded ${formatSize(item.sent)} of ${formatSize(item.size)}`, speed, left, stored, item.note]
+            .filter(Boolean)
+            .join(" · ");
+        }
+        if (item.link?.torrent && item.status === "uploading") {
+          const left = item.speed ? formatDuration((item.size - item.sent) / item.speed) + " left" : null;
+          const amount = `${formatSize(item.sent)} of ${formatSize(item.size)}`;
+          return [amount, speed, left, item.note].filter(Boolean).join(" · ");
+        }
         const finishing = item.status === "finishing";
         const done = finishing ? item.stored : item.sent;
         const left = item.speed ? formatDuration((item.size - item.stored) / item.speed) + " left" : null;
@@ -1267,21 +1458,56 @@ function UploadRow({
     if (file) setMismatch(onResume(file));
   }
 
-  const trouble = item.status === "retrying" || item.status === "offline" || !!item.wait || !!mismatch;
-  const showBar = ["uploading", "finishing", "retrying", "offline", "interrupted"].includes(item.status);
+  const trouble =
+    item.status === "retrying" ||
+    item.status === "offline" ||
+    !!item.wait ||
+    !!mismatch ||
+    !!item.link?.linkError ||
+    (!!item.link?.onDisk && !!item.note);
+  // Downloads from links say how they reach Telegram, with a way to change it, until they're stored.
+  const showMode = !!item.link && !item.link.torrent && item.status !== "done" && item.status !== "cancelled";
+  const canRelink = !!item.link && !item.link.torrent && (item.status === "error" || !!item.link.linkError);
+  const showBar =
+    ["uploading", "finishing", "retrying", "offline", "interrupted"].includes(item.status) &&
+    (!item.link || item.link.sized);
   return (
     <li className="px-4 py-2.5">
       <div className="flex items-center gap-2">
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[13px]">{item.name}</p>
+          <p className="truncate text-[13px]" title={item.link?.url}>
+            {item.name}
+          </p>
           <p
             className={`text-xs ${item.status === "error" ? "text-danger" : trouble ? "text-brass" : "text-muted"}`}
             aria-live={trouble ? "polite" : undefined}
           >
             {detail()}
             {other && <span className="text-muted"> · Another tab or device</span>}
+            {item.link && <span className="text-muted"> · {item.link.torrent ? "Torrent" : "From a link"}</span>}
           </p>
+          {showMode && (
+            <button
+              type="button"
+              onClick={onMode}
+              className="mt-0.5 text-xs text-muted underline-offset-2 hover:text-ink hover:underline"
+              title="How it gets to Telegram"
+            >
+              {usingLabel(item.link?.using ?? null)} · <span className="text-accent">Change</span>
+            </button>
+          )}
         </div>
+        {canRelink && (
+          <button
+            type="button"
+            onClick={onRelink}
+            aria-label={`Give a new link for ${item.name}`}
+            title="New link"
+            className={ICON_BUTTON}
+          >
+            <Link2 size={16} />
+          </button>
+        )}
         {item.status === "done" && <Check size={16} className="shrink-0 text-accent" aria-label="Uploaded" />}
         {item.status === "offline" && <WifiOff size={16} className="shrink-0 text-brass" aria-hidden="true" />}
         {item.status === "error" && (

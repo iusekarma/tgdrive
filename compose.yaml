@@ -6,6 +6,8 @@ services:
         # Set TGDRIVE_FFMPEG=true in .env next to this file to put ffmpeg in
         # the image: the server then makes video previews itself.
         FFMPEG: ${TGDRIVE_FFMPEG:-false}
+        # TGDRIVE_TORRENTS=true puts aria2c in the image, for torrents.
+        ARIA2: ${TGDRIVE_TORRENTS:-false}
     image: tgdrive:latest
     container_name: tgdrive
     restart: unless-stopped

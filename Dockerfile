@@ -16,9 +16,16 @@ FROM python:3.12-slim
 # left out unless asked for: TGDRIVE_FFMPEG=true in the .env next to
 # compose.yaml, or --build-arg FFMPEG=true.
 ARG FFMPEG=false
-RUN if [ "$FFMPEG" = "true" ]; then \
+# aria2, for torrents downloaded by the server (see TGDRIVE_TORRENTS): a few
+# MB. TGDRIVE_TORRENTS=true in the .env next to compose.yaml, or
+# --build-arg ARIA2=true.
+ARG ARIA2=false
+RUN packages=""; \
+    if [ "$FFMPEG" = "true" ]; then packages="$packages ffmpeg"; fi; \
+    if [ "$ARIA2" = "true" ]; then packages="$packages aria2"; fi; \
+    if [ -n "$packages" ]; then \
         apt-get update \
-        && apt-get install -y --no-install-recommends ffmpeg \
+        && apt-get install -y --no-install-recommends $packages \
         && rm -rf /var/lib/apt/lists/*; \
     fi
 

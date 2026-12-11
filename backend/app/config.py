@@ -34,6 +34,17 @@ class Config:
     debug: bool = False                 # show storage internals in the UI, for testing
     ffmpeg: str = "off"                 # video previews made on the server: "auto" (if installed), "on" or "off"
     ffmpeg_after_upload: bool = True    # and for new videos no browser made them of
+    torrents: str = "off"               # torrents downloaded with aria2c: "auto" (if installed), "on" or "off"
+    torrent_dir: str = "./cache/torrents"   # where torrents download before they are stored
+    torrent_upload_limit: str = "0"     # what aria2c may send to peers while downloading ("0": no cap, "50K")
+    download_dir: str | None = None     # big downloads from links land here first; None: always straight to Telegram
+
+    @property
+    def snapshot_mark(self) -> str:
+        """The id of the last snapshot this database stored or came from, to
+        notice another server writing to the same channel. Next to the
+        database, as it belongs to it."""
+        return os.path.abspath(self.db_path) + ".snapshot-id"
 
     @property
     def pack_dir(self) -> str:
@@ -73,9 +84,14 @@ class Config:
             thumb_pack_wait=float(os.environ.get("TGDRIVE_THUMB_PACK_WAIT_SECONDS", "60")),
             reformat_on_read=os.environ.get("TGDRIVE_REFORMAT_ON_READ", "true").lower() in ("1", "true", "yes"),
             debug=os.environ.get("TGDRIVE_DEBUG", "false").lower() in ("1", "true", "yes"),
-            ffmpeg={"1": "on", "true": "on", "yes": "on", "on": "on", "0": "off", "false": "off", "no": "off",
-                    "off": "off"}.get(os.environ.get("TGDRIVE_FFMPEG", "auto").lower(), "auto"),
+            ffmpeg=_switch(os.environ.get("TGDRIVE_FFMPEG", "auto")),
             ffmpeg_after_upload=os.environ.get("TGDRIVE_FFMPEG_AFTER_UPLOAD", "true").lower() in ("1", "true", "yes"),
+            torrents=_switch(os.environ.get("TGDRIVE_TORRENTS", "auto")),
+            torrent_dir=os.environ.get("TGDRIVE_TORRENT_DIR")
+            or os.path.join(os.environ.get("TGDRIVE_CACHE_DIR", "./cache"), "torrents"),
+            torrent_upload_limit=os.environ.get("TGDRIVE_TORRENT_UPLOAD_LIMIT", "0").strip() or "0",
+            download_dir=os.environ.get("TGDRIVE_DOWNLOAD_DIR")
+            or os.path.join(os.environ.get("TGDRIVE_CACHE_DIR", "./cache"), "downloads"),
         )
 
     def make_transport(self):
@@ -86,3 +102,9 @@ class Config:
             raise SystemExit("TG_BOT_TOKEN and TG_CHAT_ID must be set")
         from .transport.telegram import TelegramTransport
         return TelegramTransport(self.bot_token, self.chat_id)
+
+
+def _switch(value: str) -> str:
+    """"on", "off" or "auto", from the ways people write them."""
+    return {"1": "on", "true": "on", "yes": "on", "on": "on", "0": "off", "false": "off", "no": "off",
+            "off": "off"}.get(value.lower(), "auto")

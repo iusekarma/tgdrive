@@ -5,6 +5,8 @@ import asyncio
 import logging
 from typing import Awaitable, Callable
 
+from .storage import SnapshotConflict
+
 log = logging.getLogger("tgdrive.backup")
 
 
@@ -15,10 +17,16 @@ class BackupScheduler:
     song). The snapshot is taken when the earliest of those comes due, and
     covers every change made before it."""
 
-    def __init__(self, backup: Callable[[], Awaitable], debounce: float = 30.0, retry: float = 60.0):
+    def __init__(self, backup: Callable[[], Awaitable], debounce: float = 30.0, retry: float = 60.0,
+                 conflict_retry: float = 300.0, on_change: Callable[[], None] = lambda: None):
         self._backup = backup
+        #: Called on every change asked to be saved, retries aside
+        #: (`Storage.note_unsaved`, so a restart knows there are some).
+        self._on_change = on_change
         self.debounce = debounce
         self.retry = retry
+        #: Another server's snapshot stays until someone acts, so look less often.
+        self.conflict_retry = conflict_retry
         self._wake = asyncio.Event()
         self._due: float | None = None
         self._task: asyncio.Task | None = None
@@ -28,6 +36,10 @@ class BackupScheduler:
         return self._due is not None
 
     def mark_dirty(self, delay: float | None = None) -> None:
+        self._on_change()
+        self._schedule(delay)
+
+    def _schedule(self, delay: float | None) -> None:
         due = asyncio.get_running_loop().time() + (self.debounce if delay is None else delay)
         if self._due is None or due < self._due:
             self._due = due
@@ -60,9 +72,12 @@ class BackupScheduler:
             except asyncio.CancelledError:
                 self._due = loop.time()
                 raise
+            except SnapshotConflict as e:
+                log.error("snapshot not stored: %s", e)
+                self._schedule(self.conflict_retry)
             except Exception:
                 log.exception("snapshot failed; will retry")
-                self.mark_dirty(self.retry)
+                self._schedule(self.retry)
 
     async def stop(self) -> None:
         """Stop the loop and flush any change that has not been snapshotted."""
@@ -76,5 +91,7 @@ class BackupScheduler:
             try:
                 await self._backup()
                 self._due = None
+            except SnapshotConflict as e:
+                log.error("final snapshot not stored: %s", e)
             except Exception:
                 log.exception("final snapshot failed")

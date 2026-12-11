@@ -117,7 +117,10 @@ From the `lg` breakpoint up the panel scrolls inside the window; below it the
 window scrolls and the sidebar is a drawer (a modal `<dialog>`). `Page` is the
 scrolling part, `Topbar` sticks to its top, and `Dock` floats over its foot,
 sharing its height as `--dock` so the uploads panel sits above it. `Toast` is one
-message in the dock. The master password dialog lives here too. Below the
+message in the dock. The master password dialog lives here too. Above it all,
+`SnapshotBanner` polls `GET /api/snapshot` every minute and, while another
+server has stored a newer snapshot, shows "Not backed up" with what to run.
+Below the
 panel is the music `PlayerBar`, while something is queued: in the layout
 from `lg` up, fixed over the foot of the window below it. It sets
 `data-player` on `<html>`, which sets `--player` (its height, for what is

@@ -6,6 +6,7 @@ import {
   FolderPlus,
   FolderUp,
   Layers,
+  Link as LinkIcon,
   Pencil,
   PencilRuler,
   Plus,
@@ -170,11 +171,12 @@ export function SearchBox({
   );
 }
 
-type Adds = { onUpload: () => void; onUploadFolder: () => void; onNewFolder: () => void };
+type Adds = { onUpload: () => void; onUploadFolder: () => void; onImport: () => void; onNewFolder: () => void };
 
 const ADDS: { key: keyof Adds; label: string; hint: string; Icon: LucideIcon }[] = [
   { key: "onUpload", label: "Upload files", hint: "or drop them anywhere", Icon: Upload },
   { key: "onUploadFolder", label: "Upload folder", hint: "with everything inside", Icon: FolderUp },
+  { key: "onImport", label: "Add from links", hint: "links, curl or torrents", Icon: LinkIcon },
   { key: "onNewFolder", label: "New folder", hint: "in this folder", Icon: FolderPlus },
 ];
 
@@ -195,7 +197,7 @@ export function AddCards({ onVisible, ...adds }: Adds & { onVisible: (visible: b
     };
   }, []);
   return (
-    <div ref={ref} className="mt-5 hidden grid-cols-3 gap-3 @2xl:grid">
+    <div ref={ref} className="mt-5 hidden grid-cols-2 gap-3 @2xl:grid @5xl:grid-cols-4">
       {ADDS.map(({ key, label, hint, Icon }) => (
         <button
           key={key}
