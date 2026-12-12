@@ -1,7 +1,7 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
-  Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, GalleryThumbnails, Download, File as FileIcon, FileArchive, FileText, Film, Folder, Image as ImageIcon, Images, Info, List,
-  Lock, Music, Play, RectangleVertical, Rows2, Scaling, StretchHorizontal, X, type LucideIcon,
+  BookImage, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, GalleryThumbnails, Download, File as FileIcon, FileArchive, FileText, Film, Folder, Image as ImageIcon, Images, Info, List,
+  Lock, Maximize, Minimize, Music, Play, RectangleVertical, Rows2, Scaling, StretchHorizontal, X, type LucideIcon,
 } from "lucide-react";
 import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
@@ -637,7 +637,11 @@ function ZipFile({ drive, archive, item, back }: { drive: string; archive: Entry
 // --- reading a zip: comics, and photos and videos in an archive ---------------
 
 /** Pages read ahead, so turning is instant. */
-const READ_AHEAD = 2;
+const READ_AHEAD = 3;
+/** In two-page view: the next two spreads. */
+const SPREAD_AHEAD = 4;
+/** In two-page view, whether the first page is paired too, rather than shown alone as a cover. */
+const COVER_PAIRED_KEY = "tgdrive.coverPaired";
 const PAGE_KEY = (id: string) => `tgdrive.page.${id}`;
 const MODE_KEY = "tgdrive.readMode";
 /** Deflated videos have to be unpacked whole; past this size only when asked. */
@@ -646,9 +650,10 @@ const AUTO_UNPACK = 256 * 1024 * 1024;
 /** Turns a page (-1 or 1); false at either end, so the viewer moves on to the next file. */
 type Pager = (dir: -1 | 1) => boolean;
 
-type ReadMode = "pages" | "scroll" | "strip";
+type ReadMode = "pages" | "spread" | "scroll" | "strip";
 const MODES: { mode: ReadMode; label: string; Icon: typeof RectangleVertical }[] = [
   { mode: "pages", label: "One page at a time", Icon: RectangleVertical },
+  { mode: "spread", label: "Two pages side by side", Icon: BookOpen },
   { mode: "scroll", label: "Scroll down, with gaps", Icon: StretchHorizontal },
   { mode: "strip", label: "Scroll down, no gaps", Icon: Rows2 },
 ];
@@ -841,11 +846,13 @@ function ZipImage({
   archive,
   item,
   onSize,
+  className = "",
 }: {
   drive: string;
   archive: Entry;
   item: ZipEntry;
   onSize: (dims: Dims) => void;
+  className?: string;
 }) {
   const page = useQuery(pageQuery(drive, archive, item));
   const src = useObjectUrl(page.data);
@@ -855,11 +862,55 @@ function ZipImage({
     <img
       src={src}
       alt={baseName(item.path)}
-      className="block h-full w-full object-contain"
+      className={`block h-full w-full object-contain ${className}`}
       draggable={false}
       onLoad={(e) => onSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
     />
   );
+}
+
+/** Where a stored video's data starts in the zip, from its local header. */
+const zipStartQuery = (drive: string, archive: Entry, item: ZipEntry) => ({
+  queryKey: ["zipStart", drive, archive.id, item.path],
+  queryFn: ({ signal }: { signal: AbortSignal }) => zipEntryStart(api.fileUrl(drive, archive.id), item, signal),
+  staleTime: Infinity,
+  retry: 1,
+});
+
+/** Fetches the pages (not videos) ahead, and learns each one's shape once it
+ * is in, so two-page view can pair them before they are shown. */
+function readAhead(
+  queryClient: QueryClient,
+  drive: string,
+  archive: Entry,
+  ahead: ZipEntry[],
+  dims: Record<string, Dims>,
+  onSize: (path: string) => (dims: Dims) => void,
+) {
+  for (const e of ahead) {
+    if (isZipVideo(e)) continue;
+    void queryClient
+      .fetchQuery(pageQuery(drive, archive, e))
+      .then(async (blob) => {
+        if (dims[e.path]) return;
+        const bitmap = await createImageBitmap(blob);
+        onSize(e.path)({ w: bitmap.width, h: bitmap.height });
+        bitmap.close();
+      })
+      .catch(() => undefined);
+  }
+}
+
+/** Reads the start of the next video in a zip, so it plays at once. Only a
+ * stored one: a deflated one would have to be unpacked whole. */
+async function warmZipVideo(queryClient: QueryClient, drive: string, archive: Entry, item: ZipEntry) {
+  if (item.encrypted || item.method !== 0) return;
+  try {
+    const start = await queryClient.fetchQuery(zipStartQuery(drive, archive, item));
+    warmVideo(api.fileSliceUrl(drive, archive.id, start, item.size, baseName(item.path)), item.size, VIDEO_AHEAD);
+  } catch {
+    // It is read again when opened.
+  }
 }
 
 /** A video inside a zip. Stored ones (usual for video, which doesn't compress)
@@ -882,13 +933,7 @@ function ZipVideo({
   const name = baseName(item.path);
   const readableHere = !item.encrypted && (item.method === 0 || item.method === 8);
   const stored = readableHere && item.method === 0;
-  const start = useQuery({
-    queryKey: ["zipStart", drive, archive.id, item.path],
-    queryFn: ({ signal }) => zipEntryStart(url, item, signal),
-    enabled: stored,
-    staleTime: Infinity,
-    retry: 1,
-  });
+  const start = useQuery({ ...zipStartQuery(drive, archive, item), enabled: stored });
 
   const [unpack, setUnpack] = useState(autoPlay && item.compressed <= AUTO_UNPACK);
   const [loaded, setLoaded] = useState(0);
@@ -977,9 +1022,10 @@ function SinglePage({
   useEffect(() => {
     // Read ahead only once this page is in, so it never waits behind the next ones.
     if (!video && !image.data) return;
-    for (const e of items.slice(current + 1, current + 1 + READ_AHEAD)) {
-      if (!isZipVideo(e)) void queryClient.prefetchQuery(pageQuery(drive, archive, e));
-    }
+    readAhead(queryClient, drive, archive, items.slice(current + 1, current + 1 + READ_AHEAD), dims, onSize);
+    // Of videos, only the very next one: just its start, and only one is kept warm.
+    const next = items[current + 1];
+    if (next && isZipVideo(next)) void warmZipVideo(queryClient, drive, archive, next);
   }, [image.data, video, current, items]);
 
   // A new page starts at its top left.
@@ -1046,6 +1092,110 @@ function SinglePage({
           Loading page…
         </span>
       )}
+    </div>
+  );
+}
+
+/** Whether a page is a spread already (two pages scanned as one): it is shown alone. */
+const wide = (d: Dims | undefined) => d !== undefined && d.w > d.h;
+
+/** The pages shown together in two-page view, in order. A page stands alone
+ * if it is the cover (unless `coverPaired`), wide, a video, or the last one left. */
+function spreads(items: ZipEntry[], dims: Record<string, Dims>, coverPaired: boolean): number[][] {
+  const alone = (k: number) => isZipVideo(items[k]) || wide(dims[items[k].path]);
+  const out: number[][] = [];
+  let i = 0;
+  if (!coverPaired && items.length > 0) {
+    out.push([0]);
+    i = 1;
+  }
+  while (i < items.length) {
+    if (alone(i) || i + 1 >= items.length || alone(i + 1)) {
+      out.push([i]);
+      i += 1;
+    } else {
+      out.push([i, i + 1]);
+      i += 2;
+    }
+  }
+  return out;
+}
+
+/** Two pages side by side, sized as one picture, meeting at the spine. */
+function SpreadPages({
+  drive,
+  archive,
+  items,
+  pair,
+  turn,
+  sizing,
+  dims,
+  onSize,
+}: {
+  drive: string;
+  archive: Entry;
+  items: ZipEntry[];
+  pair: number[];
+  turn: Pager;
+  sizing: Sizing;
+  dims: Record<string, Dims>;
+  onSize: (path: string) => (dims: Dims) => void;
+}) {
+  const queryClient = useQueryClient();
+  const pages = pair.map((k) => items[k]);
+  const loaded = useQueries({ queries: pages.map((e) => pageQuery(drive, archive, e)) });
+  const ready = loaded.every((q) => q.data);
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    // As with one page: read ahead only once these are in.
+    if (!ready) return;
+    const after = pair[pair.length - 1] + 1;
+    readAhead(queryClient, drive, archive, items.slice(after, after + SPREAD_AHEAD), dims, onSize);
+    const next = items[after];
+    if (next && isZipVideo(next)) void warmZipVideo(queryClient, drive, archive, next);
+  }, [ready, pair[0], items]);
+
+  useLayoutEffect(() => {
+    box.current?.scrollTo(0, 0);
+  }, [pair[0]]);
+
+  const ds = pages.map((e) => dims[e.path]);
+  const other = Object.values(dims).find((d) => !wide(d));
+  const ratios = ds.map((d) => (d ? d.w / d.h : other ? other.w / other.h : 0.7));
+  const ratio = ratios.reduce((a, b) => a + b, 0);
+  // Its natural width: both pages at the taller one's height.
+  const tallest = Math.max(...ds.map((d) => d?.h ?? 0));
+  const natural = ds.every(Boolean) ? ds.reduce((w, d) => w + (d!.w * tallest) / d!.h, 0) : undefined;
+
+  return (
+    <div
+      ref={box}
+      tabIndex={-1}
+      style={{ containerType: "size" }}
+      className="relative flex h-full w-full cursor-pointer overflow-auto outline-none"
+      onClick={(e) => {
+        const at = e.currentTarget.getBoundingClientRect();
+        turn(e.clientX < at.left + at.width / 2 ? -1 : 1);
+      }}
+    >
+      <div
+        style={{ width: pageWidth(sizing, ratio, natural), aspectRatio: ratio }}
+        className="m-auto flex shrink-0 items-center"
+      >
+        {pages.map((item, j) => (
+          // Keyed by side, not page: a side keeps its page on screen until the next one is in.
+          <div key={j} style={{ flex: `${ratios[j]} 1 0` }} className="flex h-full min-w-0 items-center justify-center">
+            <ZipImage
+              drive={drive}
+              archive={archive}
+              item={item}
+              onSize={onSize(item.path)}
+              className={j === 0 ? "object-right" : "object-left"}
+            />
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -1175,6 +1325,7 @@ function ZipReader({
   pager,
   idle,
   extra,
+  comic = false,
 }: {
   drive: string;
   archive: Entry;
@@ -1185,10 +1336,39 @@ function ZipReader({
   idle: boolean;
   /** Shown at the start of the controls. */
   extra?: ReactNode;
+  /** A comic: two pages side by side can be chosen. */
+  comic?: boolean;
 }) {
-  const [mode, setMode] = useReadMode();
-  const vertical = mode !== "pages";
+  const [saved, setMode] = useReadMode();
+  const mode = saved === "spread" && !comic ? "pages" : saved;
+  const vertical = mode === "scroll" || mode === "strip";
   const [sizing, setSizing] = useSizing(vertical ? "scroll" : "pages");
+  const [coverPaired, setCoverPaired] = useSavedFlag(COVER_PAIRED_KEY);
+
+  // Full screen: the reader alone, without the viewer around it.
+  const root = useRef<HTMLDivElement>(null);
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    const onChange = () => setFull(document.fullscreenElement === root.current);
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, []);
+  const canFull = document.fullscreenEnabled;
+  const fullscreen = () => {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void root.current?.requestFullscreen().catch(() => undefined);
+  };
+  // "f", as in the video player, which handles it itself when a video is focused.
+  useEffect(() => {
+    if (!canFull) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "f" || e.ctrlKey || e.metaKey || e.altKey || (e.target && typing(e.target))) return;
+      e.preventDefault();
+      fullscreen();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [canFull]);
   // Each page's natural size, once seen: it shapes the page in either mode.
   const [dims, setDims] = useState<Record<string, Dims>>({});
   const onSize = useCallback(
@@ -1207,6 +1387,15 @@ function ZipReader({
     }
   });
   const current = Math.min(page, items.length - 1);
+  // In two-page view: the spreads, and which one the current page is in.
+  const groups = useMemo(
+    () => (mode === "spread" ? spreads(items, dims, coverPaired) : null),
+    [mode, items, dims, coverPaired],
+  );
+  const at = groups ? groups.findIndex((g) => g.includes(current)) : -1;
+  const shown = groups ? groups[at] : [current];
+  const first = groups ? at <= 0 : current === 0;
+  const last = groups ? at === groups.length - 1 : current === items.length - 1;
   const scroller = useRef<HTMLDivElement>(null);
   const boxes = useRef<(HTMLDivElement | null)[]>([]);
 
@@ -1242,7 +1431,7 @@ function ZipReader({
     return () => clearTimeout(timer);
   }, [edge]);
   const turn = (dir: -1 | 1) => {
-    const to = current + dir;
+    const to = groups ? (groups[at + dir]?.[0] ?? -1) : current + dir;
     if (to < 0 || to >= items.length) {
       if (items.length > 0) setEdge(dir);
       return true;
@@ -1259,7 +1448,7 @@ function ZipReader({
   });
 
   return (
-    <div className="relative h-full w-full">
+    <div ref={root} className={`relative h-full w-full ${full ? "bg-black" : ""}`}>
       {vertical ? (
         <ScrollPages
           drive={drive}
@@ -1274,12 +1463,23 @@ function ZipReader({
           dims={dims}
           onSize={onSize}
         />
+      ) : shown.length === 2 ? (
+        <SpreadPages
+          drive={drive}
+          archive={archive}
+          items={items}
+          pair={shown}
+          turn={turn}
+          sizing={sizing}
+          dims={dims}
+          onSize={onSize}
+        />
       ) : (
         <SinglePage
           drive={drive}
           archive={archive}
           items={items}
-          current={current}
+          current={shown[0]}
           turn={turn}
           sizing={sizing}
           dims={dims}
@@ -1294,7 +1494,7 @@ function ZipReader({
             title={items[current]?.path}
             className={`truncate px-1 text-center text-xs text-white/60 ${idle ? "" : "pointer-events-auto"}`}
           >
-            {items[current] ? baseName(items[current].path) : ""}
+            {shown.map((k) => (items[k] ? baseName(items[k].path) : "")).join("  ·  ")}
           </p>
           <div
             data-control
@@ -1304,7 +1504,7 @@ function ZipReader({
             <button
               type="button"
               onClick={() => turn(-1)}
-              disabled={current === 0}
+              disabled={first}
               aria-label="Previous page"
               className={`${DARK_BUTTON} hidden disabled:opacity-30 sm:inline-flex`}
             >
@@ -1319,13 +1519,13 @@ function ZipReader({
               aria-label="Page"
               className="min-w-0 flex-1 accent-[var(--accent)]"
             />
-            <span className="w-20 shrink-0 text-center tabular-nums">
-              {current + 1} / {items.length}
+            <span className={`${shown.length === 2 ? "w-28" : "w-20"} shrink-0 text-center tabular-nums`}>
+              {shown.length === 2 ? `${shown[0] + 1}–${shown[1] + 1}` : shown[0] + 1} / {items.length}
             </span>
             <button
               type="button"
               onClick={() => turn(1)}
-              disabled={current === items.length - 1}
+              disabled={last}
               aria-label="Next page"
               className={`${DARK_BUTTON} hidden disabled:opacity-30 sm:inline-flex`}
             >
@@ -1333,7 +1533,7 @@ function ZipReader({
             </button>
             <div role="group" aria-label="Reading mode" className="flex shrink-0 border-l border-white/15 pl-1 sm:pl-2">
               <SizingMenu sizing={sizing} onChange={setSizing} />
-              {MODES.map(({ mode: m, label, Icon }) => (
+              {MODES.filter(({ mode: m }) => comic || m !== "spread").map(({ mode: m, label, Icon }) => (
                 <button
                   key={m}
                   type="button"
@@ -1346,6 +1546,29 @@ function ZipReader({
                   <Icon size={18} />
                 </button>
               ))}
+              {mode === "spread" && (
+                <button
+                  type="button"
+                  onClick={() => setCoverPaired(!coverPaired)}
+                  aria-pressed={!coverPaired}
+                  aria-label="First page alone, as a cover"
+                  title="First page alone, as a cover"
+                  className={`${DARK_BUTTON} ${coverPaired ? "" : "bg-white/15 text-white"}`}
+                >
+                  <BookImage size={18} />
+                </button>
+              )}
+              {canFull && (
+                <button
+                  type="button"
+                  onClick={fullscreen}
+                  aria-label={full ? "Exit full screen" : "Full screen"}
+                  title={full ? "Exit full screen (f)" : "Full screen (f)"}
+                  className={DARK_BUTTON}
+                >
+                  {full ? <Minimize size={18} /> : <Maximize size={18} />}
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -1385,7 +1608,7 @@ function ComicPreview({
   if (listing.isPending) return <Loading label="Reading the comic's index…" />;
   if (listing.error) return <p className="text-sm text-white/75">{listing.error.message}</p>;
   if (pages.length === 0) return <p className="text-sm text-white/75">There are no pages in this file.</p>;
-  return <ZipReader drive={drive} archive={entry} items={pages} pager={pager} idle={idle} />;
+  return <ZipReader drive={drive} archive={entry} items={pages} pager={pager} idle={idle} comic />;
 }
 
 // --- the viewer --------------------------------------------------------------
