@@ -46,9 +46,13 @@ CREATE TABLE IF NOT EXISTS nodes (
     chunk_size  INTEGER,
     state       TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('uploading', 'ready')),
     created_at  INTEGER NOT NULL,
-    info_enc    BLOB
+    info_enc    BLOB,
+    trashed_at  INTEGER
 );
 CREATE INDEX IF NOT EXISTS nodes_by_parent ON nodes(drive_id, parent_id);
+-- trashed_at is set on an item put in the trash (not on what is under it):
+-- it stays where it was, hidden, until restored or deleted for good.
+CREATE INDEX IF NOT EXISTS nodes_in_trash ON nodes(drive_id, trashed_at) WHERE trashed_at IS NOT NULL;
 
 -- At most one WebDAV password per drive; wrapped_key is the drive's master key under it.
 CREATE TABLE IF NOT EXISTS webdav (
@@ -252,6 +256,32 @@ CREATE TABLE IF NOT EXISTS music_access (
 );
 CREATE INDEX IF NOT EXISTS music_access_by_drive ON music_access(drive_id);
 CREATE UNIQUE INDEX IF NOT EXISTS music_access_one_password ON music_access(drive_id) WHERE kind = 'password';
+
+-- A resumable upload not finished yet (its node is 'uploading'): what a
+-- restart needs to carry on from the chunks already stored. A node that is
+-- 'uploading' without a row here was a single-request upload, and goes.
+-- job is the server's own download sending it (see jobs), if one is: no
+-- browser is offered it, and it isn't discarded for being idle while the job is kept.
+CREATE TABLE IF NOT EXISTS uploads (
+    node_id    TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    size       INTEGER NOT NULL,
+    modified   INTEGER,
+    job        TEXT
+);
+
+-- Downloads the server runs itself (kind 'import' for a link, 'torrent'),
+-- kept so a restart carries on with them once their drive is open again.
+-- state_enc is the job's progress and setup_enc what it was given (the
+-- request, with any cookies, or the .torrent file), each sealed with the
+-- drive's key. Not in snapshots: what they need is on this server's disk.
+CREATE TABLE IF NOT EXISTS jobs (
+    id         TEXT PRIMARY KEY,
+    kind       TEXT NOT NULL CHECK (kind IN ('import', 'torrent')),
+    drive_id   TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    setup_enc  BLOB NOT NULL,
+    state_enc  BLOB NOT NULL,
+    created_at INTEGER NOT NULL
+);
 """
 
 #: Files whose only chunk is still on local disk, waiting for its pack.
@@ -265,6 +295,10 @@ def connect(path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     _migrate(conn)
     conn.execute("PRAGMA foreign_keys=ON")
+    node_cols = [r["name"] for r in conn.execute("PRAGMA table_info(nodes)")]
+    if node_cols and "trashed_at" not in node_cols:
+        # Databases from before the trash; before the schema, whose index needs the column.
+        conn.execute("ALTER TABLE nodes ADD COLUMN trashed_at INTEGER")
     conn.executescript(SCHEMA)
     if "info_enc" not in [r["name"] for r in conn.execute("PRAGMA table_info(nodes)")]:
         conn.execute("ALTER TABLE nodes ADD COLUMN info_enc BLOB")   # databases from before file details
@@ -304,10 +338,27 @@ def _migrate(conn: sqlite3.Connection) -> None:
             raise RuntimeError("drive table migration broke a foreign key")
 
 
+#: gzip level for snapshots: 9 takes twice as long as 6 for under 1% less.
+SNAPSHOT_GZIP_LEVEL = 6
+
+
 def snapshot(conn: sqlite3.Connection) -> bytes:
     """Consistent, compacted copy of the live database, gzipped. Files not in
     Telegram yet go in as unfinished, so a restore elsewhere removes them
-    rather than listing files it can't read."""
+    rather than listing files it can't read; the server's own downloads are
+    left out, as what they need is on this server's disk."""
+    return compress_snapshot(snapshot_raw(conn))
+
+
+def compress_snapshot(raw: bytes) -> bytes:
+    """The slow half of snapshot(): needs no connection, so it can run in a
+    worker thread while the event loop goes on serving."""
+    return gzip.compress(raw, compresslevel=SNAPSHOT_GZIP_LEVEL)
+
+
+def snapshot_raw(conn: sqlite3.Connection) -> bytes:
+    """The quick half of snapshot(): the database copied as it is right now,
+    uncompressed. Uses the connection, so it runs on the event loop thread."""
     conn.commit()
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "snapshot.db")
@@ -316,10 +367,11 @@ def snapshot(conn: sqlite3.Connection) -> bytes:
         try:
             with copy:
                 copy.execute(f"UPDATE nodes SET state = 'uploading' WHERE {UNSENT}")
+                copy.execute("DELETE FROM jobs")
         finally:
             copy.close()
         with open(out, "rb") as f:
-            return gzip.compress(f.read())
+            return f.read()
 
 
 def restore(path: str, snapshot_bytes: bytes, overwrite: bool = False) -> None:

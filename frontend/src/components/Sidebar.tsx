@@ -1,23 +1,27 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Activity,
   ChevronRight,
   Folder,
   HardDrive,
   KeyRound,
   LayoutGrid,
+  ListChecks,
   LocateFixed,
   Lock,
   Music,
   PanelLeft,
   Plus,
   Settings,
+  Trash2,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link, useMatch, useNavigate } from "react-router-dom";
 
 import { api, type DriveInfo } from "../api";
-import { driveUrl } from "../format";
+import { useDebug } from "../debug";
+import { driveUrl, trashUrl } from "../format";
 import { musicUrl } from "../music/links";
 import { forgetThumbnails } from "../thumbs";
 import { useTheme } from "../theme";
@@ -34,7 +38,7 @@ const state = (here: boolean) => (here ? "bg-ink/9 text-ink" : "text-ink/75 hove
 
 /** The folder being viewed (no drive on the drives page), whether it is the
  * drive's music instead, and a count bumped each time it is asked to be shown. */
-type Current = { drive: string | null; folder: string | null; music: boolean; reveal: number };
+type Current = { drive: string | null; folder: string | null; music: boolean; trash: boolean; reveal: number };
 
 /** Scrolls the current row into view once it is asked to be shown. The row may
  * only appear after its parents load, so this also runs when it mounts. */
@@ -194,8 +198,9 @@ function DriveRow({
   const queryClient = useQueryClient();
   const k = key(drive.name, null);
   const open = drive.unlocked && expanded.has(k);
-  const here = current.drive === drive.name && current.folder === null && !current.music;
+  const here = current.drive === drive.name && current.folder === null && !current.music && !current.trash;
   const inMusic = current.drive === drive.name && current.music;
+  const inTrash = current.drive === drive.name && current.trash;
   const ref = useReveal<HTMLDivElement>(here, current.reveal);
   const label = (
     <>
@@ -265,6 +270,17 @@ function DriveRow({
             >
               <Music size={15} className="shrink-0 opacity-60" aria-hidden="true" />
               <span className="truncate">Music</span>
+            </Link>
+          </div>
+          <div className="flex items-center pt-px" style={{ paddingLeft: 14 }}>
+            <span className="w-6 shrink-0" aria-hidden="true" />
+            <Link
+              to={trashUrl(drive.name)}
+              aria-current={inTrash ? "page" : undefined}
+              className={`${ROW} pl-1.5 ${state(inTrash)}`}
+            >
+              <Trash2 size={15} className="shrink-0 opacity-60" aria-hidden="true" />
+              <span className="truncate">Trash</span>
             </Link>
           </div>
           <Folders drive={drive.name} parent={null} depth={1} current={current} expanded={expanded} onToggle={onToggle} />
@@ -354,12 +370,16 @@ export default function Sidebar({
 }) {
   const navigate = useNavigate();
   const lockEverything = useLockEverything();
+  const debug = useDebug();
+  const inActivity = useMatch("/activity") !== null;
+  const inTasks = useMatch("/tasks") !== null;
   // The music pages sit under the drive too; "music" there isn't a folder.
   const inMusic = useMatch("/d/:drive/music/*");
+  const inTrash = useMatch("/d/:drive/trash");
   const inFolder = useMatch("/d/:drive/:folderId");
   const inDrive = useMatch("/d/:drive");
-  const drive = (inMusic ?? inFolder ?? inDrive)?.params.drive ?? null;
-  const folder = inMusic ? null : inFolder?.params.folderId ?? null;
+  const drive = (inMusic ?? inTrash ?? inFolder ?? inDrive)?.params.drive ?? null;
+  const folder = inMusic || inTrash ? null : inFolder?.params.folderId ?? null;
   // The page's own listing, shared through the cache: the folders above the one being viewed.
   const listing = useQuery({
     queryKey: ["nodes", drive, folder],
@@ -419,6 +439,26 @@ export default function Sidebar({
         <div className="no-scrollbar flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto">
           {drives.data?.map((d) => <RailDrive key={d.name} drive={d} here={drive === d.name} />)}
         </div>
+        <Link
+          to="/tasks"
+          title="Tasks"
+          aria-label="Tasks"
+          aria-current={inTasks ? "page" : undefined}
+          className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${state(inTasks)}`}
+        >
+          <ListChecks size={16} className="opacity-70" aria-hidden="true" />
+        </Link>
+        {debug && (
+          <Link
+            to="/activity"
+            title="Server activity"
+            aria-label="Server activity"
+            aria-current={inActivity ? "page" : undefined}
+            className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${state(inActivity)}`}
+          >
+            <Activity size={16} className="opacity-70" aria-hidden="true" />
+          </Link>
+        )}
         <button
           type="button"
           onClick={() => void lockEverything()}
@@ -497,7 +537,7 @@ export default function Sidebar({
             <DriveRow
               key={d.name}
               drive={d}
-              current={{ drive, folder, music: inMusic !== null, reveal }}
+              current={{ drive, folder, music: inMusic !== null, trash: inTrash !== null, reveal }}
               expanded={expanded}
               onToggle={toggle}
             />
@@ -505,6 +545,30 @@ export default function Sidebar({
         </ul>
       </div>
 
+      <div className="shrink-0 px-3">
+        <Link
+          to="/tasks"
+          aria-current={inTasks ? "page" : undefined}
+          className={`${ROW} pl-2.5 ${state(inTasks)}`}
+          title="Everything being uploaded, downloaded or worked on"
+        >
+          <ListChecks size={16} className="shrink-0 opacity-70" aria-hidden="true" />
+          Tasks
+        </Link>
+      </div>
+      {debug && (
+        <div className="shrink-0 px-3">
+          <Link
+            to="/activity"
+            aria-current={inActivity ? "page" : undefined}
+            className={`${ROW} pl-2.5 ${state(inActivity)}`}
+            title="What the server is sending and reading right now (TGDRIVE_DEBUG)"
+          >
+            <Activity size={16} className="shrink-0 opacity-70" aria-hidden="true" />
+            Server activity
+          </Link>
+        </div>
+      )}
       <div className="flex shrink-0 items-center gap-1 p-3">
         <button
           type="button"

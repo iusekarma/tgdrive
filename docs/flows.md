@@ -150,7 +150,8 @@ What happens in other cases:
 | Offset ahead of what is stored | 409 | Asks for status, resumes from `stored` |
 | Offset behind what is stored | accepted | Server skips bytes it already has |
 | Telegram gave up after 6 tries | 503 | Backs off (2 s … 30 s), resumes |
-| Upload idle for an hour, or server restarted | 404 on status | Starts that file again from 0 |
+| Upload idle for an hour | 404 on status | Starts that file again from 0 |
+| Server restarted | status answers as before | Resumes from `stored`, once the vault and drive are unlocked again |
 | User cancels | — | Aborts XHR, `DELETE /uploads/{id}`; server purges stored chunks |
 | More than 8 tries in a row without progress | — | Shows the error with Retry and Discard |
 | Tab closed or reloaded mid-upload | `GET /uploads` lists it when the drive is next opened | Shows it as unfinished: choose the file again to resume, or discard it |
@@ -170,7 +171,7 @@ sequenceDiagram
     participant TG as TelegramTransport._call
     St->>St: on_wait.set(state.waiting)
     St->>TG: put(chunk)
-    TG->>TG: sendDocument → 429, retry_after 12
+    TG->>TG: sendDocument → 429, retry_after 12<br/>every sender now holds off 12.5 s
     TG->>St: report_wait(Wait("rate_limited", 12.5, 1, 6))<br/>(via the context variable)
     St->>St: phase = 'waiting', wait_until = now + 12.5
     UI->>API: GET /uploads/{id}

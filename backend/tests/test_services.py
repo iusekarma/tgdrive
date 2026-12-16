@@ -170,6 +170,104 @@ class StorageApiSurfaceTest(unittest.IsolatedAsyncioTestCase):
             await restore_database(self.transport, os.path.join(self.tmp.name, "new.db"))
 
 
+class SmallMessages(LocalTransport):
+    """Messages of at most 2 KiB, so even a new database's snapshot needs several."""
+    max_blob_size = 2048
+    fail_on: set[int] = set()   # puts that fail, by count from 1
+    puts = 0
+
+    async def put(self, data):
+        self.puts += 1
+        if self.puts in self.fail_on:
+            raise RuntimeError("telegram is down")
+        return await super().put(data)
+
+
+class SplitSnapshotTest(unittest.IsolatedAsyncioTestCase):
+    """A database too big for one message is snapshotted in parts."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.transport = SmallMessages(os.path.join(self.tmp.name, "blobs"))
+        self.store = Storage(db.connect(self.path("a.db")), self.transport, chunk_size=CHUNK,
+                             backup_passphrase="snap-pw")
+        self.vault, _ = await self.store.setup_vault("master-pw")
+        self.drive, _ = await self.store.create_drive(self.vault, "main", None)
+        for i in range(40):   # sealed names and keys: they don't compress
+            await self.store.upload(self.drive, None, f"file-{i}", gen(b"x"))
+
+    async def asyncTearDown(self):
+        self.store.conn.close()
+        self.tmp.cleanup()
+
+    def path(self, name):
+        return os.path.join(self.tmp.name, name)
+
+    def messages(self) -> set[int]:
+        return {int(n[:-4]) for n in os.listdir(self.transport.root) if n.endswith(".bin")}
+
+    def retired(self, conn) -> set[int]:
+        return {r[0] for r in conn.execute("SELECT message_id FROM retired")}
+
+    async def restore(self, name: str) -> Storage:
+        await restore_database(self.transport, self.path(name), "snap-pw")
+        return Storage(db.connect(self.path(name)), self.transport, chunk_size=CHUNK)
+
+    async def test_parts_restore_and_are_deleted_by_the_next_snapshot(self):
+        files = self.messages()
+        size = await self.store.backup()
+        parts = self.messages() - files
+        self.assertGreater(size, 2048)
+        self.assertEqual(self.store.last_snapshot["parts"], len(parts))
+        self.assertGreater(len(parts), 1)
+        self.assertEqual(self.retired(self.store.conn), parts)   # to go once the next snapshot is up
+
+        restored = await self.restore("b.db")
+        names = sorted(e.name for e in restored.list(restored.open_drive(self.vault, "main")))
+        self.assertEqual(names, sorted(f"file-{i}" for i in range(40)))
+        self.assertEqual(self.retired(restored.conn), parts)   # the restored database knows them too
+        restored.conn.close()
+
+        await self.store.upload(self.drive, None, "one-more", gen(b"y"))
+        before = self.messages()
+        await self.store.backup()
+        self.assertFalse(parts & self.messages())   # the first snapshot's parts are gone
+        self.assertEqual(self.retired(self.store.conn), self.messages() - before)   # the second's wait
+        restored = await self.restore("c.db")
+        self.assertIsNotNone(restored.find(restored.open_drive(self.vault, "main"), None, "one-more"))
+        restored.conn.close()
+
+    async def test_a_failed_snapshot_leaves_no_parts_behind(self):
+        files = self.messages()
+        self.transport.fail_on = {self.transport.puts + 2}   # the second part
+        with self.assertRaises(RuntimeError):
+            await self.store.backup()
+        stray = self.messages() - files
+        self.assertEqual(len(stray), 1)
+        await self.store.backup()
+        self.assertFalse(stray & self.messages())
+        restored = await self.restore("b.db")
+        self.assertEqual(len(restored.list(restored.open_drive(self.vault, "main"))), 40)
+        restored.conn.close()
+
+    async def test_a_damaged_part_is_refused(self):
+        files = self.messages()
+        await self.store.backup()
+        part = min(self.messages() - files)
+        with open(self.transport._path(part), "r+b") as f:
+            f.write(b"\0\0\0\0")
+        with self.assertRaises(StorageError):
+            await restore_database(self.transport, self.path("b.db"), "snap-pw")
+
+    async def test_a_snapshot_that_fits_is_one_message(self):
+        self.transport.max_blob_size = 20 * 1000 * 1000
+        files = self.messages()
+        await self.store.backup()
+        self.assertEqual(self.messages(), files)   # nothing but the snapshot itself
+        self.assertEqual(self.store.last_snapshot["parts"], 1)
+        self.assertEqual(self.retired(self.store.conn), set())
+
+
 class SharedChannelTest(unittest.IsolatedAsyncioTestCase):
     """Two servers on one channel: neither replaces a snapshot it hasn't seen."""
 
@@ -349,6 +447,14 @@ class ResumableUploadTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((state.stored, state.phase, state.wait), (CHUNK, "idle", None))
         self.assertTrue(await self.store.write_upload(self.drive, nid, CHUNK, gen(data[CHUNK:])))
         self.assertEqual(await self.read(nid), data)
+
+    async def test_single_request_upload_reports_telegram_failures(self):
+        # As write_upload does, so torrents and link imports know to try again.
+        self.transport.fail_on = {2}
+        with self.assertRaises(TransportUnavailable):
+            await self.store.upload(self.drive, None, "f.bin", gen(os.urandom(CHUNK * 3)))
+        self.assertIsNone(self.store.find(self.drive, None, "f.bin"))
+        self.assertEqual(os.listdir(self.transport.root), [])
 
     async def test_cancel_and_expire(self):
         nid = self.store.start_upload(self.drive, None, "a", CHUNK * 2)

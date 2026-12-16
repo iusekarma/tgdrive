@@ -210,3 +210,26 @@ export function useSubmit() {
   }
   return { busy, error, setError, run };
 }
+
+/** Whether Shift is held down, for actions that change while it is (delete
+ * for good instead of to the trash). Forgotten when the window loses focus,
+ * which would miss the key going up. */
+export function useShiftHeld() {
+  const [held, setHeld] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => setHeld(e.shiftKey);
+    const onMouse = (e: MouseEvent) => setHeld(e.shiftKey);
+    const off = () => setHeld(false);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("keyup", onKey);
+    window.addEventListener("mousemove", onMouse);
+    window.addEventListener("blur", off);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keyup", onKey);
+      window.removeEventListener("mousemove", onMouse);
+      window.removeEventListener("blur", off);
+    };
+  }, []);
+  return held;
+}

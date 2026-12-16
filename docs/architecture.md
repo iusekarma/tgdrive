@@ -44,7 +44,7 @@ There are three places data lives:
 
 | Where | What | Encrypted? |
 |---|---|---|
-| Telegram channel | One document message per file chunk (small files share one), packs of thumbnails, plus one pinned database snapshot | Chunks always. The snapshot only if `TGDRIVE_BACKUP_PASSPHRASE` is set (its keys and names are encrypted either way) |
+| Telegram channel | One document message per file chunk (small files share one), packs of thumbnails, plus one pinned database snapshot (with its parts, when it is bigger than one message) | Chunks always. The snapshot only if `TGDRIVE_BACKUP_PASSPHRASE` is set (its keys and names are encrypted either way) |
 | SQLite (`/data`) | Vault, drives, folder tree, chunk map, where thumbnails are | Names and keys yes; sizes, dates, drive names and tree shape no |
 | `/data/pending` | Small files' chunks for a few seconds, until their pack is sent | Yes, as they will be in Telegram |
 | Thumbnail cache (`/cache`) | One 320px WebP per file; the only copy of new ones for up to a minute, until their pack is sent | Yes, with the file's own key |
@@ -80,7 +80,8 @@ The Dockerfile runs `uvicorn --workers 1`, and this is a hard requirement:
 - Unlocked vault and drive keys are in `app.state.sessions`, the one
   session every device joins. A second worker would not see them.
 - The upload line every device shares (`app.state.uploads`) is in memory.
-- In-progress resumable uploads (`Storage._uploads`) are in memory.
+- In-progress resumable uploads (`Storage._uploads`) are in memory (the
+  `uploads` table keeps what a restart needs to build them again).
 - There is one SQLite connection, used only from the event loop thread.
 
 Concurrency inside that one process comes from asyncio. CPU-heavy work is
@@ -107,7 +108,7 @@ flowchart TD
     R -- ok --> OPEN
     EMPTY --> OPEN
     E -- yes --> OPEN["db.connect(): WAL mode,<br/>migrate, create tables"]
-    OPEN --> CL["cleanup_incomplete():<br/>purge uploads cut off by the last stop"]
+    OPEN --> CL["cleanup_incomplete():<br/>pick resumable uploads up again,<br/>purge single-request ones cut off"]
     CL --> SW["sweep_thumbnails():<br/>drop thumbs for deleted files, trim cache"]
     SW --> RT["resume_thumbnails():<br/>queue cached thumbs not in Telegram"]
     RT --> BK["start BackupScheduler<br/>store.on_change = mark_dirty"]

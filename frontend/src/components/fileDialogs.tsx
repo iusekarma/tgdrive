@@ -84,12 +84,12 @@ export function DeleteNodeDialog({
   const { busy, error, run } = useSubmit();
   const anyFolder = entries.some((e) => e.kind === "dir");
   return (
-    <Dialog title={`Delete ${describe(entries)}?`} onClose={onClose}>
+    <Dialog title={`Delete ${describe(entries)} permanently?`} onClose={onClose}>
       <p className="text-sm text-muted">
         {anyFolder
           ? "Folders are deleted with everything inside them. "
           : ""}
-        The copies in your Telegram channel are deleted too. It can't be undone.
+        This skips the trash: the copies in your Telegram channel are deleted too, and it can't be undone.
       </p>
       <div className="mt-4">
         <ErrorNote>{error}</ErrorNote>
@@ -97,7 +97,7 @@ export function DeleteNodeDialog({
       <DialogActions>
         <Button onClick={onClose}>Cancel</Button>
         <Button variant="danger" disabled={busy} onClick={() => void run(onConfirm)}>
-          {busy ? "Deleting…" : "Delete"}
+          {busy ? "Deleting…" : "Delete permanently"}
         </Button>
       </DialogActions>
     </Dialog>

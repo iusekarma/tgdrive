@@ -46,7 +46,7 @@ import { DetailsDialog, DetailsPanel } from "../components/details";
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
 import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
 import { GridView, ListingSkeleton, ListView, type ListingHandle, type ListingProps } from "../components/listing";
-import { Menu, MENU_ROW, MenuDivider, MenuItem } from "../components/menu";
+import { DeleteMenuItem, Menu, MENU_ROW, MenuDivider, MenuItem } from "../components/menu";
 import { Dock, Page, scrollToTop, Toast, Topbar } from "../components/shell";
 import { SortMenu } from "../components/SortMenu";
 import { Viewer } from "../components/viewer";
@@ -63,7 +63,7 @@ import {
 } from "../sheets";
 import { startMeasuring, useDebug } from "../debug";
 import { DEFAULT_SORT, sortByColumn, sortEntries, useSavedSort, type Sort } from "../sorting";
-import { driveUrl, formatSize, previewKind } from "../format";
+import { driveUrl, formatSize, previewKind, trashUrl } from "../format";
 import {
   forgetThumbnails, hasNoCover, hasNoTags, hasSongInfo, inMakeLane, makeThumbnail, MAKE_PARALLEL, readSongDetails,
   regenerateThumbnail,
@@ -142,6 +142,8 @@ export default function BrowserPage() {
   const debug = useDebug();
   /** The last bulk rename, until something else happens, so it can be undone. */
   const [undoable, setUndoable] = useState<Renamed[] | null>(null);
+  /** What was last moved to the trash, and from which drive, so it can be put back. */
+  const [trashed, setTrashed] = useState<{ drive: string; entries: Entry[] } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [filter, setFilter] = useState<Category | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -430,7 +432,8 @@ export default function BrowserPage() {
         toggle(cursorIndex, e.shiftKey);
       } else if ((e.key === "Delete" || (e.key === "Backspace" && selecting)) && targets.length > 0) {
         e.preventDefault();
-        setOpen({ type: "delete", entries: targets });
+        if (e.shiftKey) setOpen({ type: "delete", entries: targets });
+        else void moveToTrash(targets);
       } else if (e.key === "Backspace") {
         e.preventDefault();
         goUp();
@@ -519,6 +522,35 @@ export default function BrowserPage() {
     } catch (err) {
       setNotice(err instanceof ApiError ? err.message : "The zip couldn't be started.");
     }
+  }
+
+  async function moveToTrash(items: Entry[]) {
+    setNotice(null);
+    try {
+      await api.trashMany(
+        drive,
+        items.map((e) => e.id),
+      );
+      clearSelection();
+      setTrashed({ drive, entries: items });
+    } catch (err) {
+      setNotice(err instanceof ApiError ? err.message : "Couldn't move that to the trash.");
+    }
+    await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["trash", drive] })]);
+  }
+
+  async function undoTrash(last: { drive: string; entries: Entry[] }) {
+    setNotice(null);
+    try {
+      await api.restore(
+        last.drive,
+        last.entries.map((e) => e.id),
+      );
+      setTrashed(null);
+    } catch (err) {
+      setNotice(err instanceof ApiError ? `Couldn't undo: ${err.message}` : "Couldn't take that out of the trash.");
+    }
+    await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["trash", last.drive] })]);
   }
 
   /** Puts back the names a bulk rename replaced, if nothing has taken them since. */
@@ -939,10 +971,13 @@ export default function BrowserPage() {
                 Move
               </MenuItem>
               <MenuDivider />
-              <MenuItem danger onSelect={pick({ type: "delete", entries: [entry] })}>
-                <Trash2 size={16} />
-                Delete
-              </MenuItem>
+              <DeleteMenuItem
+                onTrash={() => {
+                  closeMenu();
+                  void moveToTrash([entry]);
+                }}
+                onDelete={pick({ type: "delete", entries: [entry] })}
+              />
             </>
           );
         }}
@@ -1024,6 +1059,15 @@ export default function BrowserPage() {
                   Add a password
                 </MenuItem>
               )}
+              <MenuItem
+                onSelect={() => {
+                  closeMenu();
+                  navigate(trashUrl(drive));
+                }}
+              >
+                <Trash2 size={16} />
+                Trash
+              </MenuItem>
               <MenuItem onSelect={pick({ type: "webdav" })}>
                 <Network size={16} />
                 WebDAV access
@@ -1280,6 +1324,21 @@ export default function BrowserPage() {
               </button>
             </Toast>
           )}
+          {trashed && (
+            <Toast>
+              <span className="min-w-0 truncate">
+                Moved {trashed.entries.length === 1 ? trashed.entries[0].name : `${trashed.entries.length} items`} to the trash
+              </span>
+              <span className="flex items-center">
+                <Button size="sm" onClick={() => void undoTrash(trashed)}>
+                  Undo
+                </Button>
+                <button type="button" onClick={() => setTrashed(null)} aria-label="Dismiss" className={`${ICON_BUTTON} ml-1`}>
+                  <X size={16} />
+                </button>
+              </span>
+            </Toast>
+          )}
           {undoable && (
             <Toast>
               <span className="min-w-0 truncate">
@@ -1332,6 +1391,7 @@ export default function BrowserPage() {
               onRename={() => setOpen({ type: "rename", entry: chosen[0] })}
               onBulkRename={() => setOpen({ type: "bulkRename", ...renameItems(chosen) })}
               onMove={() => setOpen({ type: "move", entries: chosen })}
+              onTrash={() => void moveToTrash(chosen)}
               onDelete={() => setOpen({ type: "delete", entries: chosen })}
               onRewrite={hasLegacy ? () => void rewrite(chosen) : undefined}
             />

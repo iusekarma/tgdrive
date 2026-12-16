@@ -1,9 +1,11 @@
 """The upload line every device shares.
 
-Only one file is sent at a time, whichever device chose it. Each browser tab
-reports its uploads here about once a second and gets back everyone's, so
-every device shows the same list. A tab starts its next file only when
-nothing ahead of it in the line is still going, so a file chosen on one
+A big file is sent alone, whichever device chose it (the server sends
+several of its chunks at once). Small files, which the server packs
+together, go a few at a time, but never alongside a big one. Each browser
+tab reports its uploads here about once a second and gets back everyone's,
+so every device shows the same list, and decides from it when its next file
+may start (see mayStart in the UI's uploads.tsx): a file chosen on one
 device waits behind the files another device is sending.
 
 The server only keeps the line: the bytes still come from the tab that has
@@ -58,10 +60,7 @@ class UploadQueue:
         for data in items:
             self._put(client, data)
         for key in cancel:
-            entry = self._entries.get(key)
-            if entry and entry.data["status"] in ACTIVE and not entry.cancel:
-                entry.cancel = True
-                entry.rev = self._bump()
+            self.cancel(key)
 
         return {
             "epoch": self.epoch,
@@ -70,6 +69,41 @@ class UploadQueue:
             "items": [self._out(k) for k in self._order if self._entries[k].rev > since],
             "order": list(self._order) if self._order_rev > since else None,
         }
+
+    def cancel(self, key: str) -> bool:
+        """Asks the tab sending it to stop it. Whether it was still going."""
+        entry = self._entries.get(key)
+        if entry is None or entry.data["status"] not in ACTIVE:
+            return False
+        if not entry.cancel:
+            entry.cancel = True
+            entry.rev = self._bump()
+        return True
+
+    def first(self, key: str) -> bool:
+        """Moves a waiting file to the front of those waiting: it goes next."""
+        entry = self._entries.get(key)
+        if entry is None or entry.data["status"] != "queued":
+            return False
+        self._order.remove(key)
+        at = next((i for i, k in enumerate(self._order) if self._entries[k].data["status"] == "queued"),
+                  len(self._order))
+        self._order.insert(at, key)
+        self._order_rev = self._bump()
+        return True
+
+    def entries(self) -> list[dict]:
+        """Every file in the line, front first, as its tab reported it."""
+        self._sweep()
+        return [self._out(k) for k in self._order]
+
+    def debug_stats(self) -> dict:
+        """How many files in the line are in each state, and how many tabs report; changes nothing."""
+        states: dict[str, int] = {}
+        for key in self._order:
+            status = self._entries[key].data["status"]
+            states[status] = states.get(status, 0) + 1
+        return {"states": states, "tabs": len(self._seen)}
 
     def leave(self, client: str) -> None:
         """The tab is closing: let whoever is next go now."""

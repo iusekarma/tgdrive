@@ -195,17 +195,23 @@ upload the rest, rather than letting the server refuse each one. A file of
 the same name but another size isn't the same file: it is sent, and fails
 with "already exists". If the check itself fails, everything is queued.
 
-**One file at a time, across devices.** Telegram rate-limits bots per chat,
-so parallel uploads would trade speed for retries. Every tab reports its
+**Big files one at a time, small ones a few at once, across devices.** The
+server already sends several chunks of a big file at once, within the
+bot's limits, so two big files at once would only share that. Small files
+(up to `small_file` from `GET /features`, which the server packs together)
+wait on the server's disk rather than on Telegram, so up to
+`SMALL_AT_ONCE` (4) go at once, though never alongside a big one. Every tab reports its
 rows to the server's shared upload line (`POST /uploads/sync`, see
 [uploadqueue.py](backend.md#uploadqueuepy)) once a second while anything is
 going (every 3 s otherwise), sending only rows whose object changed since
 the last sync. The answer carries other tabs' rows, which the panel shows
 in line order with a "Another tab or device" note; they can be cancelled
 from here (the owning tab sees `cancel` and stops) but not retried. `pump()`
-runs the next job only when none is running here and nothing ahead of it
-in the line is still going, so a new upload queues behind whatever another
-device is sending. Enqueuing, retrying and finishing a job sync at once
+starts the jobs at the head of this tab's queue, in order, while
+`mayStart` allows: a big file only when nothing is running here and
+nothing ahead of it in the line is still going; a small one while fewer
+than four are going here and ahead of it, all of them small. A new upload
+queues behind whatever another device is sending. Enqueuing, retrying and finishing a job sync at once
 rather than waiting for the next tick; closing the tab sends
 `/uploads/leave` with `sendBeacon` so the next device need not wait for the
 server to time this one out.
@@ -377,6 +383,16 @@ navigates here with `state: { unlock, from }`. The page opens the unlock
 dialog straight away and returns to the folder afterwards. The sidebar uses
 the same way in: `{ unlock }` for a locked drive, `{ create: true }` for its
 create button.
+
+## pages/TasksPage.tsx
+
+`/tasks`, linked from the sidebar: every task in one list
+(`GET /api/tasks`, polled every second), those going on first, then those
+that stopped. Each row shows the task's kind, drive, state, progress and
+speed, and a button for each action the server says it takes
+(`POST /api/tasks/action`). **Pause background work** in the top bar
+holds rewriting, tag reading and video previews (`POST /api/tasks/hold`).
+Tasks in locked drives are only counted.
 
 ## pages/BrowserPage.tsx
 

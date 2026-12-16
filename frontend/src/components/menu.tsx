@@ -1,7 +1,7 @@
-import { MoreVertical } from "lucide-react";
+import { MoreVertical, Trash2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
-import { ICON_BUTTON } from "./ui";
+import { ICON_BUTTON, useShiftHeld } from "./ui";
 
 /** Space kept between a menu and its button, and the window's edges. */
 const GAP = 6;
@@ -182,4 +182,15 @@ export function MenuHeading({ children }: { children: ReactNode }) {
 
 export function MenuDivider() {
   return <div className="mx-1 my-1 border-t border-line" />;
+}
+
+/** "Move to trash", or "Delete permanently" while Shift is held. */
+export function DeleteMenuItem({ onTrash, onDelete }: { onTrash: () => void; onDelete: () => void }) {
+  const shift = useShiftHeld();
+  return (
+    <MenuItem danger onSelect={shift ? onDelete : onTrash}>
+      <Trash2 size={16} />
+      {shift ? "Delete permanently" : "Move to trash"}
+    </MenuItem>
+  );
 }

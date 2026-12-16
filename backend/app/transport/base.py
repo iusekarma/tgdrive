@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import AsyncIterator, Callable
+from typing import AsyncIterator, Callable, Iterator
 
 
 @dataclass(frozen=True)
@@ -30,10 +31,29 @@ class Wait:
 on_wait: ContextVar[Callable[[Wait], None] | None] = ContextVar("on_wait", default=None)
 
 
+#: Also told of every wait, whoever awaits the call: the debug counters (traffic.py).
+wait_watchers: list[Callable[[Wait], None]] = []
+
+#: What the blob being sent is, for the debug panel: a small dict such as
+#: {"kind": "chunk", "node": id, "idx": 3}. Set around a put with `labelled`.
+put_label: ContextVar[dict | None] = ContextVar("put_label", default=None)
+
+
+@contextlib.contextmanager
+def labelled(**what) -> Iterator[None]:
+    token = put_label.set(what)
+    try:
+        yield
+    finally:
+        put_label.reset(token)
+
+
 def report_wait(wait: Wait) -> None:
     listener = on_wait.get()
     if listener is not None:
         listener(wait)
+    for watch in wait_watchers:
+        watch(wait)
 
 
 class Transport(ABC):

@@ -25,7 +25,7 @@ import { api, type Crumb, type Entry } from "../api";
 import { CATEGORY_LABELS, type Category } from "../filters";
 import { driveUrl } from "../format";
 import { Menu, MenuItem } from "./menu";
-import { Dialog, ICON_BUTTON } from "./ui";
+import { Dialog, ICON_BUTTON, useShiftHeld } from "./ui";
 
 /** The way to this folder, on one line: the folders in the middle fold into a menu. */
 export function Breadcrumbs({ drive, path }: { drive: string; path: Crumb[] }) {
@@ -328,6 +328,7 @@ export function SelectionBar({
   onRename,
   onBulkRename,
   onMove,
+  onTrash,
   onDelete,
   onRewrite,
 }: {
@@ -341,12 +342,15 @@ export function SelectionBar({
   onRename: () => void;
   onBulkRename: () => void;
   onMove: () => void;
+  onTrash: () => void;
+  /** Delete for good, offered while Shift is held. */
   onDelete: () => void;
   /** Rewrite the selection's old-format chunks (folders' contents included);
    * left out when the drive has none. */
   onRewrite?: () => void;
 }) {
   const one = chosen.length === 1 ? chosen[0] : null;
+  const shift = useShiftHeld();
   return (
     <div
       role="toolbar"
@@ -388,13 +392,13 @@ export function SelectionBar({
       </button>
       <button
         type="button"
-        onClick={onDelete}
-        aria-label="Delete"
-        title="Delete (Del)"
+        onClick={shift ? onDelete : onTrash}
+        aria-label={shift ? "Delete permanently" : "Move to trash"}
+        title={shift ? "Delete permanently (Shift+Del)" : "Move to trash (Del); hold Shift to delete permanently"}
         className={`${BAR_BUTTON} text-danger hover:bg-danger/12`}
       >
         <Trash2 size={16} aria-hidden="true" />
-        <BarLabel>Delete</BarLabel>
+        <BarLabel>{shift ? "Delete permanently" : "Trash"}</BarLabel>
       </button>
       <Menu label="More for the selection" buttonClass={`${ICON_BUTTON} !h-9 !w-9`}>
         {(close) => {
@@ -439,7 +443,8 @@ const SHORTCUTS: [string[], string][] = [
   [["Esc"], "Clear the selection"],
   [["Backspace"], "Go up a folder"],
   [["F2"], "Rename, one or several"],
-  [["Delete"], "Delete"],
+  [["Delete"], "Move to trash"],
+  [["Shift", "Delete"], "Delete permanently"],
   [["/"], "Search"],
   [["A–Z"], "Jump to a name"],
   [["[", "]"], "Previous or next file, in the viewer"],

@@ -201,6 +201,22 @@ class ImportTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.read(job["entry"]), self.data)
         self.assertEqual(len(self.store.unfinished_uploads(self.drive)), 0)
 
+    async def test_unknown_length_retries_a_telegram_failure(self):
+        self.site.length = False
+        transport, put = self.store.transport, self.store.transport.put
+        calls = []
+
+        async def flaky(blob):
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("telegram is down")
+            return await put(blob)
+        transport.put = flaky
+        [job] = await self.run_all("https://s.example/files/big.bin")
+        self.assertEqual(job["status"], "done", job)
+        self.assertEqual(await self.read(job["entry"]), self.data)
+        self.assertEqual(len(self.store.unfinished_uploads(self.drive)), 0)
+
     async def test_curl_headers_reach_the_site(self):
         await self.run_all("curl 'https://s.example/files/moved.bin' -H 'Cookie: s=1' -H 'Accept-Encoding: br'")
         r = self.site.requests[0]

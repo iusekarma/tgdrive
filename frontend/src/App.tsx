@@ -5,9 +5,12 @@ import { UploadsProvider } from "./components/uploads";
 import VaultGate from "./components/VaultGate";
 import { PlayerProvider } from "./music/player";
 import BrowserPage from "./pages/BrowserPage";
+import ActivityPage from "./pages/ActivityPage";
 import DebugPage from "./pages/DebugPage";
 import DrivesPage from "./pages/DrivesPage";
 import MusicPage from "./pages/MusicPage";
+import TasksPage from "./pages/TasksPage";
+import TrashPage from "./pages/TrashPage";
 
 export default function App() {
   return (
@@ -18,9 +21,12 @@ export default function App() {
           <Routes>
             <Route element={<Shell />}>
               <Route path="/" element={<DrivesPage />} />
+              <Route path="/activity" element={<ActivityPage />} />
+              <Route path="/tasks" element={<TasksPage />} />
               <Route path="/d/:drive" element={<BrowserPage />} />
               <Route path="/d/:drive/music/*" element={<MusicPage />} />
               <Route path="/d/:drive/debug/:nodeId" element={<DebugPage />} />
+              <Route path="/d/:drive/trash" element={<TrashPage />} />
               <Route path="/d/:drive/:folderId" element={<BrowserPage />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />

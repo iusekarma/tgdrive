@@ -100,7 +100,10 @@ no I/O, so they are safe to run in worker threads. Explained in full in
   [data-model.md](data-model.md#notes-on-the-tables)). Columns added since
   (`info_enc`, the pack columns, `chunks.format`) are added in `connect`.
 - `snapshot(conn)`: `VACUUM INTO` a temporary file (a consistent, compacted
-  copy taken while the database stays live) and gzips it.
+  copy taken while the database stays live) and gzips it (level 6). It is
+  `snapshot_raw` (the copy, quick, needs the connection) then
+  `compress_snapshot` (slow, needs nothing): `Storage.backup` runs the second
+  in a worker thread, so a big database doesn't stall the event loop.
 - `restore(path, bytes, overwrite)`: un-gzips a snapshot to `path`, removing
   stale `-wal`/`-shm` files. Refuses to overwrite unless asked.
 
@@ -179,8 +182,19 @@ There are two ways in:
 - **`upload(drive, parent, name, source)`**: one shot. Used by
   `PUT /files` and the CLI. If anything fails, the partial file is purged.
 - **Resumable**, used by the web UI:
-  - `start_upload(drive, parent, name, size, modified)` inserts the node in
-    state `uploading` (reserving the name) and an `UploadState` in memory.
+  - `start_upload(drive, parent, name, size, modified, job)` inserts the
+    node in state `uploading` (reserving the name), a row in `uploads` (size,
+    `modified`, and the server's download sending it, if one is), and an
+    `UploadState` in memory.
+  - After a restart, `cleanup_incomplete()` builds the `UploadState` of
+    each node in `uploading` that has an `uploads` row again from its
+    `chunks` rows: `stored` up to the first gap, later chunks in `ahead`. A
+    node with every chunk is finished then and there. One without a row (a
+    single-request upload) or with another chunk size than the server's now
+    is purged. `resumed_uploads` says how many were picked up.
+  - An upload with a `job` is the server's own: `find_upload` and
+    `unfinished_uploads` leave it out, and `expire_uploads` keeps it for as
+    long as the job is kept.
   - `find_upload(drive, parent, name, size, modified)` finds an unfinished
     upload of the same file, so `POST /uploads` hands it back (with its
     `stored`) instead of refusing the name. `modified` is the browser's
@@ -189,9 +203,19 @@ There are two ways in:
     show uploads a closed tab left behind, to resume or discard.
   - `write_upload(drive, id, offset, source)` accepts the file from any
     `offset` up to `state.stored`. Bytes the server already has are skipped.
-    Whole chunks are stored as they fill (`_flush_upload`); a partial chunk
-    left when the body ends is dropped, to be sent again. It returns `True`
-    once the last chunk is stored. At most one chunk is ever sent twice.
+    Whole chunks are stored as they fill (`_dispatch`), up to
+    `upload_parallel` (`TGDRIVE_UPLOAD_PARALLEL`, 2) at once, each its own
+    task (`_Sends`), while the body goes on being read: receiving and
+    sending overlap instead of taking turns. `stored` is what is stored
+    without a gap from the start; a chunk that lands before an earlier one
+    is kept in `state.ahead`, and a resumed upload skips it rather than
+    sending it again. When a send fails, or the body ends early, the other
+    sends are let finish before the call returns, so what they stored
+    counts; a cancelled call cancels them. A partial chunk left when the
+    body ends is dropped, to be sent again. It returns `True` once every
+    chunk is stored. `upload()` (one request, no resume) sends the same
+    way, and purges everything if any send fails. Both report Telegram
+    failures as `TransportUnavailable`.
   - `upload_state()`, `cancel_upload()`, and `expire_uploads(idle)`.
 
 `UploadState` fields that the UI shows:
@@ -288,6 +312,20 @@ disk, for `cache_file`).
 
 The download endpoints close the stream when the client goes away, which
 closes the range request to Telegram too.
+
+**Reading on** (`_read_ahead`). A range read asks Telegram for a window at
+a time, starting at `RANGE_WINDOW` (512 KiB) and doubling up to
+`RANGE_WINDOW_MAX` (8 MiB), so a player that reads a little after a seek
+and goes away wastes little. Once one download has read
+`READ_AHEAD_AFTER` (4 MiB), it is reading on, not looking around (a file
+being saved, a video playing), and from then on the chunk after the one it
+is reading is fetched whole alongside it into the chunk cache, one chunk
+ahead: the two downloads from Telegram overlap, and reaching the next chunk
+means taking what has already come rather than starting a new request.
+Nothing is fetched ahead when the cache couldn't hold two chunks; the
+reader then still keeps its window size from chunk to chunk (`_Window`)
+instead of starting again at 512 KiB. A download stopped early leaves at
+most the one chunk ahead fetched, which lands in the cache.
 
 `fetch_ahead(drive, id, offset)` (the download endpoint's `ahead`) starts
 fetching a chunk into this cache without waiting for it, so a reader that
@@ -450,17 +488,34 @@ file chunks:
 
 - `backup()`: `db.snapshot` → `crypto.seal_snapshot` →
   `transport.put_snapshot`, then deletes the messages retired before the
-  snapshot was taken (see [Reformatting](#reformatting)). Fails if the
-  snapshot is larger than one blob (20 MB).
+  snapshot was taken (see [Reformatting](#reformatting)).
+- **Snapshots bigger than one message.** A sealed snapshot that fits in one
+  blob (20 MB) is pinned as it is, as it always was. A bigger one is cut
+  into blob-sized parts sent as ordinary messages, and what is pinned is a
+  manifest: `TGDP` and JSON listing each part (chat, message, file id,
+  size) with the whole snapshot's size and SHA-256. Each part goes into
+  `retired` as soon as it is sent, after the `retired` high-water mark this
+  backup deletes up to, so it is deleted once the *next* snapshot is up:
+  never while the pinned manifest still points at it, and the parts of a
+  snapshot that failed halfway go the same way. Older versions can't read a
+  manifest; they still read any snapshot that fits in one message.
 - `restore_database(transport, path, passphrase, overwrite, snapshot_mark)`:
   the reverse, as a module function since there is no `Storage` yet when it
-  runs.
+  runs. `read_snapshot` puts parts back together and checks them against
+  the manifest; the restored database then gets the parts in its `retired`
+  table, so its own next snapshot deletes them.
 - **Two servers on one channel.** `snapshot_mark` (`Config.snapshot_mark`,
   `tgdrive.db.snapshot-id` next to the database) holds the id of the last
   snapshot this database stored or was restored from. Before storing one,
-  `backup()` compares it with `transport.snapshot_id()`. If they differ,
-  another server has stored one since, and it raises `SnapshotConflict`
-  rather than replace it. `backup(force=True)` (`cli backup --force`)
+  `backup()` compares it with `transport.snapshot_id()`. If the pinned one
+  is newer (`newer_snapshot`: Telegram message ids only go up), another
+  server has stored one since, and it raises `SnapshotConflict` rather
+  than replace it. A pinned one that is older, or none, is a stale view
+  of the channel (`getChat` can answer with the pin as it was a moment
+  ago), not a conflict. `_snapshotting` is held from that check until the
+  new id is in the mark: a check meanwhile (`GET /api/snapshot`) keeps its
+  last answer, as the channel already has the new snapshot and the mark
+  the old one. `backup(force=True)` (`cli backup --force`)
   replaces it anyway, and `cli restore --overwrite` takes it. With no mark
   (a database from before marks) there is no check, and the first backup
   writes one. `BackupScheduler` logs a conflict in a line and tries again
@@ -472,7 +527,8 @@ file chunks:
   before a change, writes it on the first; `backup()` clears it unless a
   change was noted while the snapshot was being sent. `has_unsaved` reads it.
 - **At startup**, with a database already there, `catch_up()` compares
-  the mark with the pinned snapshot. If another server stored a newer one
+  the mark with the pinned snapshot. It never takes an older one. If
+  another server stored a newer one
   and nothing here is unsaved, it restores that one (nothing is lost);
   otherwise it leaves the database alone, and the server logs a
   `SNAPSHOT CONFLICT` block (`conflict_banner`) with the two ways out.
@@ -734,6 +790,38 @@ overhead.
 | `get_snapshot` | `getChat` → the pinned message, if its caption is `tgdrive-snapshot` → download |
 | `snapshot_id` | The pinned snapshot's message id, from `getChat` |
 
+**Sending several at once** ([transport/schedule.py](../backend/app/transport/schedule.py)).
+`put` and `put_snapshot` each take one of `TG_PARALLEL_SENDS` (3) slots, a
+`PriorityGate` every sender shares. A freed slot goes to the most urgent
+send waiting: the snapshot, then uploads from browsers (and packs of small
+files), then link downloads and torrents (which set `send_priority` to
+`IMPORT` for their whole task), then background work (thumbnails, preview
+sheets, rewriting old chunks). Reads don't take a slot.
+
+**One flood wait for everyone.** When Telegram answers a call with 429, the
+wait it gives (`retry_after` + 0.5 s) is kept on the transport: until then
+no caller posts a message (`sendDocument`, `forwardMessage`), not just the
+one that was told, so they don't each find out for themselves and lengthen
+the ban. Reads (`getFile`, and downloads from the file server) carry on; a
+429 on another method holds every call. Each waiting caller still hears
+`report_wait`, so its upload shows the wait.
+
+**Copies left by a send that seemed to fail.** A `sendDocument` can fail
+after the request went out whole (a read timeout, a dropped connection, a
+5xx from a gateway) and still have been posted. The retry posts it again,
+and the first copy is in no table, so nothing would ever delete it. Each
+attempt gets a new random file name, and `_call()` lists the attempts that
+failed that way (`unsure`). Once the send is done, `_find_duplicates()`
+waits 10 s for the sends going at the same time to answer, then looks at
+the messages between the newest one seen before the send and the one the
+send made (or, if every try failed, the 80 after it), at most 20, skipping
+those this server posted lately. Each is forwarded to read its file name
+(a bot can't read the channel otherwise), the forwarded copy is deleted,
+and a message with one of the failed attempts' names is deleted too.
+Nothing else can have those names. A connection that never opened, or
+broke while the file was still going up, posted nothing and isn't looked
+into. `debug_stats()` counts the copies deleted.
+
 `_call()` retries every API call up to 6 times:
 
 ```mermaid
@@ -741,7 +829,7 @@ flowchart TD
     C["POST /bot&lt;token&gt;/method"] --> R{result}
     R -- "ok: true" --> OK([return result])
     R -- "network error" --> W1["report_wait(unreachable)<br/>sleep 1, 2, 4, 8, 16 s"] --> C
-    R -- "429" --> W2["report_wait(rate_limited)<br/>sleep retry_after + 0.5 s"] --> C
+    R -- "429" --> W2["hold every poster until now + retry_after + 0.5 s<br/>report_wait(rate_limited), sleep"] --> C
     R -- "5xx" --> W3["report_wait(server_error)<br/>sleep with backoff"] --> C
     R -- "4xx, or 6th failure" --> E([raise TelegramError])
 ```
@@ -847,7 +935,13 @@ stores like any upload. The browser only sends the pasted text
   `POST /api/uploads/sync`, under `imports`. Cancel, retry and dismiss are
   `POST /api/imports/{id}/cancel`, `POST /api/imports/{id}/retry` and
   `DELETE /api/imports/{id}` (`DELETE /api/imports` for all that stopped).
-- Jobs live in memory, like unfinished uploads: a restart forgets them.
+- Jobs are kept in the `jobs` table, sealed with the drive's key (see
+  [Kept jobs](#kept-jobs)), and a download to disk keeps its `.part` file.
+  After a restart each job carries on once its drive is open: from the
+  resumable upload's `stored`, and from the end of the `.part` file, with a
+  Range request. A job that had failed comes back failed, to retry or
+  dismiss. Done and cancelled jobs are not kept. Stopping the server
+  (`stop()`) leaves each job as it is, rather than cancelling it.
 - The server fetches any http(s) address it is given, including ones on
   its own network. Only someone who has unlocked the vault can ask it to.
 
@@ -876,8 +970,70 @@ the same `/api/imports/...` routes.
   Telegram failures are tried again up to 8 times per file. A retry after a
   failure here goes on from the files not yet stored; after a failed
   download, aria2 picks up what it already has.
-- Jobs live in memory. On start, folders named like jobs left in the
-  staging directory are deleted (nothing else there is touched).
+- Jobs are kept in the `jobs` table, sealed with the drive's key (see
+  [Kept jobs](#kept-jobs)), with their folders. After a restart each
+  carries on once its drive is open: a download is added to aria2 again
+  in the same folder, and aria2 goes on from its control file; storing
+  goes on from the files already stored (the files list and how many are
+  stored are kept) and the chunks of the one being stored (its upload id
+  is kept). On start, folders named like jobs but not kept are deleted
+  (nothing else in the staging directory is touched).
+
+### Kept jobs
+
+**`jobstore.py`**: `JobStore(conn, kind)` keeps the server's own downloads
+(kind `import` or `torrent`) in the `jobs` table. Each row has two parts,
+each sealed with `DriveKeys.seal_job` (a key of the drive's own, with the
+job's id bound to it): `setup`, what the job was given (the request with
+its headers and cookies, or the magnet or .torrent file, and the torrent's
+list of files once known), written rarely; and `state`, its progress,
+written at each step that matters (upload started, size known, file on
+disk, file stored, failed, retried, mode changed). Neither is in
+snapshots: what they need is on this server's disk.
+
+Jobs can only be read with their drive's key, so they wait for it:
+`Storage.on_drive_opened` watchers are told of each drive opened (by
+password, recovery key or the vault), and `UrlImports` and `Torrents`
+then load that drive's jobs, once. Unlocking the vault opens the drives
+without a password of their own that have jobs (`drives_opened_by_vault`),
+so theirs carry on at once; a drive with a password waits until it is
+unlocked. Until then its jobs aren't listed.
+
+---
+
+## tasks.py
+
+**`Tasks`**: every task going on, in one list, for the Tasks page. Each
+queue keeps its own rules (the browser upload line, `UrlImports`,
+`Torrents`, `Reformatter`, `TagScanner`, `ServerSheets`); `Tasks.list()`
+reads them all into one shape, and `act()` sends an action back to the
+queue it belongs to. What waits to go to Telegram on its own (small files
+for their pack, thumbnails, the snapshot from `BackupScheduler`) is listed
+too, without actions.
+
+- A task has an `id` (`<kind>:<ref>`, such as `upload:<tab>:<n>`,
+  `import:<job id>`, `reformat:<drive id>`, `preview:<node id>`), its
+  `kind`, `drive`, `name`, a `state` (`running`, `waiting` to try again,
+  `queued`, `held`, `paused`, `error`, `done`, `cancelled`), `progress`
+  (`done`, `total`, `unit`), `speed`, `note`, `error`, and the `actions` it
+  takes now: `cancel`, `pause`, `resume`, `retry`, `dismiss` and `first`
+  (to the front of its line). The UI shows those and knows no rules.
+- Cancelling a browser upload marks it in the line (`UploadQueue.cancel`),
+  and the tab sending it stops it, as when another device cancels it.
+  `first` moves it in front of the files waiting (`UploadQueue.first`); the
+  tabs start files in the line's order. For a video preview, `first` puts it
+  before every other (`ServerSheets.first`).
+- Tasks in a drive the session hasn't unlocked are left out, and only
+  counted in `hidden`. Acting on one answers 404.
+- **`hold(True)`** pauses background work: `Reformatter`, `TagScanner` and
+  `ServerSheets` stop after what they are doing now (a job paused on its own
+  stays paused when the hold is lifted), and `PriorityGate.hold(BACKGROUND)`
+  keeps sends at background priority (thumbnails, preview sheets, rewritten
+  chunks) waiting however many slots are free. Uploads, downloads from
+  links and torrents go on. The hold is in memory: a restart lifts it.
+
+Routes: `GET /api/tasks`, `POST /api/tasks/action` (`{"id", "action"}`) and
+`POST /api/tasks/hold` (`{"held"}`).
 
 ---
 
@@ -1135,3 +1291,7 @@ runs against `LocalTransport` in a temporary folder.
 | `test_music.py` | The music library: settings (sealed, folders checked), which files count, the whole drive as a folder, grouping into albums, artists and genres (album artists across folders, compilations, folders as albums, split artists and album artists, names kept whole), search, sorting and paging, the index following renames, moves and deletes, reading tags on the server (MP3 and FLAC built in the test, a cover becoming the thumbnail, files that aren't songs, reading again), and the tag reader on its own (a long file read only at its ends, a cover larger than the first read), and listening history (the listen rule and its settings, time heard only growing and capped, history pages and order, removing a play, a deleted file's plays, days by the listener's clock, top songs, albums, artists and genres, play-count sorts) |
 | `test_subsonic.py` | The Subsonic API end to end: API keys (plain, as `p=`, `enc:`, wrong, revoked, another drive's, token sign-in refused, conflicting sign-ins), managing them (password to make and show, last use, sealed in the database), the password for apps and its cache, throttling, browsing by tags and by folder, `getAlbumList` paging, `search3` listing everything, XML replies, streaming with ranges, covers (thumbnail and the full one inside the song), scrobbles and now playing, stars and ratings, playlists, the play queue shared with the web player, similar songs, a drive with no library, deleting the drive |
 | `test_api.py` | The HTTP API end to end with FastAPI's `TestClient`: files and folders, locking, cookies and errors, drive passwords, rename, resumable upload, thumbnails, search, zip downloads (read back with `zipfile`, ZIP64 included), admin-password setup, static UI serving, another server's snapshot (shown by `/api/snapshot`, loaded at the next startup, or kept out while changes here are unsaved) |
+| `test_parallel.py` | Send slots handed out by priority, a shared flood wait, uploads read while chunks are sent (several at once, out of order, resumed past those stored), packs sent in the background, and reading on into the next chunk |
+| `test_duplicates.py` | Copies posted by sends that seemed to fail (a lost answer, a gateway error, every try failing) found and deleted, others' messages left alone, nothing looked into when the connection never opened; a check during a backup not taking its new snapshot for another server's, and only a newer pin counting |
+| `test_tasks.py` | The one list of tasks: browser uploads (cancel, to the front), a failed download (retry, dismiss), tasks in a locked drive hidden; holding background work (held sends wait, others pass; tag reading waits) |
+| `test_restart.py` | Restarts: a resumable upload carries on (chunks out of order, every chunk stored, a changed chunk size), a job's upload is its own; link downloads carry on from what is stored and from the `.part` file, with their cookies, failed ones stay failed, cancelled ones go; torrents carry on storing and downloading; snapshots leave jobs out |

@@ -14,8 +14,11 @@ becomes a folder named after it, with its folders inside.
 The whole torrent must fit on the server's disk while it downloads: that
 is checked as soon as its size is known.
 
-Jobs live in memory: a restart forgets them and clears what they left in
-the staging directory.
+Jobs are kept in the database, sealed with their drive's key (see
+jobstore), and their folders in the staging directory stay. After a restart
+each carries on once its drive is open again: aria2 picks up a download
+from its control file, and storing goes on from the files already stored
+and the chunks of the one being stored.
 """
 from __future__ import annotations
 
@@ -34,8 +37,9 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from .jobstore import JobStore
 from .storage import Drive, Entry, NotFound, Storage, StorageError, TransportUnavailable
-from .transport import Wait, on_wait
+from .transport import IMPORT, Wait, on_wait, send_priority
 
 log = logging.getLogger("tgdrive.torrents")
 
@@ -219,6 +223,7 @@ class TorrentJob:
     files: list[tuple[str, int]] = field(default_factory=list)   # (path in its folder, size)
     stored_paths: set[str] = field(default_factory=set)
     top_id: str | None = None     # the folder made for a torrent of several files
+    upload_id: str | None = None  # the resumable upload of the file being stored
     finished_at: float | None = None
     task: asyncio.Task | None = None
 
@@ -240,17 +245,23 @@ class Torrents:
         self.poll = poll
         self._jobs: dict[str, TorrentJob] = {}
         self._tasks: set[asyncio.Task] = set()
-        self._clear_leftovers()
+        self._stopping = False
+        self.kept = JobStore(store.conn, "torrent")
+        #: Drives with torrents from before a restart, read once the drive is open.
+        self._kept_drives = self.kept.drives()
+        self._clear_leftovers(self.kept.ids())
+        store.on_drive_opened.append(self.drive_opened)
 
     @property
     def available(self) -> bool:
         return self.aria2 is not None
 
-    def _clear_leftovers(self) -> None:
-        """What jobs from before a restart left. Only folders named as jobs name them."""
+    def _clear_leftovers(self, keep: set[str]) -> None:
+        """What jobs from before a restart left, but for those kept. Only
+        folders named as jobs name them are touched."""
         with contextlib.suppress(FileNotFoundError):
             for name in os.listdir(self.staging):
-                if _JOB_DIR.match(name):
+                if _JOB_DIR.match(name) and name not in keep:
                     shutil.rmtree(os.path.join(self.staging, name), ignore_errors=True)
 
     def _folder(self, job: TorrentJob) -> str:
@@ -279,6 +290,7 @@ class Torrents:
 
     def _add(self, job: TorrentJob) -> TorrentJob:
         self._jobs[job.id] = job
+        self.kept.add(job.drive, job.id, self._setup(job), self._state(job))
         self._start(job)
         return job
 
@@ -303,6 +315,7 @@ class Torrents:
         if job.status not in ("error", "cancelled"):
             raise StorageError("only a torrent that stopped can be tried again")
         job.status, job.error, job.speed, job.finished_at = "queued", None, None, None
+        self._save(job)
         self._start(job)
 
     async def dismiss(self, job_id: str | None = None) -> None:
@@ -314,6 +327,7 @@ class Torrents:
                 continue
             await self._clean(job)
             self._jobs.pop(job.id, None)
+            self.kept.remove(job.id)
 
     def rename_drive(self, old: str, new: str) -> None:
         for job in self._jobs.values():
@@ -321,12 +335,83 @@ class Torrents:
                 job.drive_name = new
 
     async def stop(self) -> None:
+        """Stops every torrent where it is: each is kept, to carry on after the restart."""
+        self._stopping = True
+        with contextlib.suppress(ValueError):
+            self.store.on_drive_opened.remove(self.drive_opened)
         for task in list(self._tasks):
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         if self.aria2 is not None:
             await self.aria2.stop()
+
+    # --- kept for after a restart
+
+    @property
+    def kept_drives(self) -> set[str]:
+        """The drives with jobs from before a restart, not yet open."""
+        return set(self._kept_drives)
+
+    def drive_opened(self, drive: Drive) -> None:
+        """Carries on with the drive's torrents from before a restart, the first time it is opened."""
+        if drive.id not in self._kept_drives or self._stopping:
+            return
+        self._kept_drives.discard(drive.id)
+        for job_id, setup, state in self.kept.load(drive, skip=set(self._jobs)):
+            try:
+                job = self._revive(drive, job_id, setup, state)
+            except Exception:
+                log.warning("could not carry on with a torrent from before the restart", exc_info=True)
+                self.kept.remove(job_id)
+                continue
+            self._jobs[job.id] = job
+            if job.status == "error":
+                job.finished_at = time.monotonic()
+            elif self.aria2 is None and not job.downloaded:
+                job.status, job.error = "error", "Torrents need aria2c on the server (see TGDRIVE_TORRENTS)"
+                job.finished_at = time.monotonic()
+            else:
+                self._start(job)
+        log.info("carrying on with torrents from before the restart in drive %s", drive.name)
+
+    def _revive(self, drive: Drive, job_id: str, setup: dict, state: dict) -> TorrentJob:
+        torrent = setup.get("torrent")
+        job = TorrentJob(job_id, drive, drive.name, setup.get("parent_id"), state["name"],
+                         magnet=setup.get("magnet"), torrent=base64.b64decode(torrent) if torrent else None,
+                         status="error" if state.get("status") == "error" else "queued",
+                         size=state.get("size"), error=state.get("error"), entry_id=state.get("entry_id"),
+                         top_id=state.get("top_id"), upload_id=state.get("upload_id"))
+        if state.get("downloaded"):
+            job.files = [(rel, n) for rel, n in setup.get("files", [])]
+            done = job.files[:state.get("stored_files", 0)]
+            job.stored_paths = {rel for rel, _ in done}
+            job.stored = sum(n for _, n in done)
+            job.downloaded = True
+            job.sent = job.size = sum(n for _, n in job.files)
+        return job
+
+    @staticmethod
+    def _setup(job: TorrentJob) -> dict:
+        return {"parent_id": job.parent_id, "magnet": job.magnet,
+                "torrent": base64.b64encode(job.torrent).decode() if job.torrent is not None else None,
+                "files": [list(f) for f in job.files]}
+
+    @staticmethod
+    def _state(job: TorrentJob) -> dict:
+        return {"name": job.name, "size": job.size, "status": "error" if job.status == "error" else "queued",
+                "error": job.error, "downloaded": job.downloaded, "stored_files": len(job.stored_paths),
+                "top_id": job.top_id, "entry_id": job.entry_id, "upload_id": job.upload_id}
+
+    def _save(self, job: TorrentJob, setup: bool = False) -> None:
+        if job.status in ("done", "cancelled") or self._jobs.get(job.id) is not job:
+            return
+        try:
+            if setup:
+                self.kept.set_setup(job.drive, job.id, self._setup(job))
+            self.kept.set_state(job.drive, job.id, self._state(job))
+        except Exception:
+            log.warning("could not keep the progress of %s", job.name, exc_info=True)
 
     def describe(self, job: TorrentJob) -> dict:
         wait = job.wait if job.status == "finishing" else None
@@ -365,25 +450,32 @@ class Torrents:
         task.add_done_callback(self._tasks.discard)
 
     async def _run(self, job: TorrentJob) -> None:
+        send_priority.set(IMPORT)   # this task's own context: behind uploads people wait on
         try:
             if not job.downloaded:
                 await self._download(job)
             await self._store_all(job)
         except asyncio.CancelledError:
+            if self._stopping:   # the server is stopping: kept as it is, to carry on after
+                raise
             job.status = "cancelled"
             await self._clean(job)
+            self.kept.remove(job.id)
             raise
         except (TorrentError, Aria2Error) as e:
             why = str(e)
             job.status, job.error = "error", why[:1].upper() + why[1:]
             await self._forget_download(job)
+            self._save(job)
         except Exception as e:
             log.warning("torrent %s failed", job.name, exc_info=True)
             job.status, job.error = "error", f"Torrent failed: {e}"
             await self._forget_download(job)
+            self._save(job)
         else:
             job.status = "done"
             await self._clean(job)
+            self.kept.remove(job.id)
         finally:
             job.speed = None
             job.note = job.until = None
@@ -448,6 +540,7 @@ class Torrents:
         job.downloaded = True
         job.sent = job.size = sum(n for _, n in job.files)
         job.speed = None
+        self._save(job, setup=True)
 
     @staticmethod
     def _check_disk(folder: str, total: int) -> None:
@@ -467,6 +560,7 @@ class Torrents:
             top = store.free_name(drive, job.parent_id, top)
             job.top_id = store.mkdir(drive, job.parent_id, top)
             job.entry_id = job.top_id
+            self._save(job)
         for rel, length in job.files:
             if rel in job.stored_paths:
                 continue
@@ -482,6 +576,7 @@ class Torrents:
             job.stored_paths.add(rel)
             if not several:
                 job.entry_id = node_id
+            self._save(job)
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(folder, rel))   # the disk space goes back as it goes
             if self.on_done is not None:
@@ -491,28 +586,65 @@ class Torrents:
                     log.warning("after storing %s", rel, exc_info=True)
 
     async def _store_one(self, job: TorrentJob, path: str, parent: str | None, name: str, length: int) -> str:
-        failures = 0
+        """Stores one downloaded file as a resumable upload: when Telegram
+        fails, the next try carries on from the chunks already stored."""
+        store, drive = self.store, job.drive
         before = job.stored
-        while True:
-            job.stored = before
-            name_here = self.store.free_name(job.drive, parent, name)
-            token = on_wait.set(job.waiting)
+        upload_id = job.upload_id   # from before a restart
+        if upload_id is not None:
             try:
-                return await self.store.upload(job.drive, parent, name_here, self._read(job, path))
-            except TransportUnavailable as e:
-                failures += 1
-                if failures >= MAX_TRIES:
-                    raise TorrentError(str(e)) from e
-                delay = min(120.0, self.retry_base * 2 ** (failures - 1))
-                job.status, job.note, job.until = "retrying", str(e), time.time() + delay
-                await asyncio.sleep(delay)
-                job.status, job.note, job.until = "finishing", None, None
-            finally:
-                on_wait.reset(token)
-                job.wait = None
+                store.upload_state(drive, upload_id)
+            except NotFound:
+                job.upload_id = None
+                with contextlib.suppress(NotFound):
+                    if store.stat(drive, upload_id).size == length:
+                        return upload_id   # it was finished just before the restart
+                upload_id = None
+        if upload_id is None:
+            upload_id = store.start_upload(drive, parent, store.free_name(drive, parent, name), length, job=job.id)
+        job.upload_id = upload_id
+        self._save(job)
+        failures, progress = 0, 0
+        try:
+            while True:
+                stored = store.upload_state(drive, upload_id).stored
+                if stored > progress:
+                    failures, progress = 0, stored   # it got further: a new problem
+                job.stored = before + stored
+                token = on_wait.set(job.waiting)
+                reader = self._read(job, path, stored)
+                try:
+                    try:
+                        done = await store.write_upload(drive, upload_id, stored, reader)
+                    finally:
+                        await reader.aclose()   # closes the file now, not when collected
+                    if not done:
+                        raise TorrentError(f"{name} is shorter on disk than the torrent says")
+                    node_id, upload_id = upload_id, None
+                    job.upload_id = None
+                    return node_id
+                except TransportUnavailable as e:
+                    failures += 1
+                    if failures >= MAX_TRIES:
+                        raise TorrentError(str(e)) from e
+                    delay = min(120.0, self.retry_base * 2 ** (failures - 1))
+                    job.status, job.note, job.until = "retrying", str(e), time.time() + delay
+                    await asyncio.sleep(delay)
+                    job.status, job.note, job.until = "finishing", None, None
+                finally:
+                    on_wait.reset(token)
+                    job.wait = None
+        finally:
+            if upload_id is not None and not self._stopping:
+                # Gave up or cancelled: nothing half-stored is left behind.
+                # When the server is stopping, it stays to carry on after.
+                job.upload_id = None
+                with contextlib.suppress(Exception):
+                    await store.cancel_upload(drive, upload_id)
 
-    async def _read(self, job: TorrentJob, path: str) -> AsyncIterator[bytes]:
+    async def _read(self, job: TorrentJob, path: str, start: int = 0) -> AsyncIterator[bytes]:
         with open(path, "rb") as f:
+            f.seek(start)
             while True:
                 piece = await asyncio.to_thread(f.read, 1024 * 1024)
                 if not piece:
@@ -530,5 +662,5 @@ class Torrents:
     async def _clean(self, job: TorrentJob) -> None:
         await self._forget_download(job)
         job.downloaded = False
-        job.files, job.stored_paths, job.top_id = [], set(), None
+        job.files, job.stored_paths, job.top_id, job.upload_id = [], set(), None, None
         await asyncio.to_thread(shutil.rmtree, self._folder(job), True)

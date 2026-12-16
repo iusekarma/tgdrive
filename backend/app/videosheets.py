@@ -402,6 +402,27 @@ class ServerSheets:
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._current: tuple[_Job, asyncio.Task] | None = None
+        #: Background work is held (see Tasks): none starts; the one working goes on.
+        self.held = False
+
+    def hold(self, held: bool) -> None:
+        self.held = held
+        self._wake.set()
+
+    def jobs(self) -> list[_Job]:
+        """Every job lately, in the order they came."""
+        self._prune()
+        return list(self._jobs.values())
+
+    def first(self, node_id: str) -> None:
+        """Moves a queued video to the front: next, before any other not asked for."""
+        job = self._jobs.get(node_id)
+        if job is None or job.state != "queued":
+            return
+        self._jobs.pop(node_id)
+        self._jobs = {node_id: job, **self._jobs}
+        job.asked, job.after = True, 0.0
+        self._wake.set()
 
     async def start(self) -> None:
         await self.source.start()
@@ -466,6 +487,17 @@ class ServerSheets:
                 out["info"] = self.store.info(drive, node_id)
         return out
 
+    def debug_stats(self) -> dict:
+        """How many videos are in each state, and the one being worked on, for the debug panel."""
+        states: dict[str, int] = {}
+        for job in self._jobs.values():
+            states[job.state] = states.get(job.state, 0) + 1
+        current = None
+        if self._current is not None and not self._current[1].done():
+            job = self._current[0]
+            current = {"node": job.node_id, "progress": job.progress}
+        return {"states": states, "current": current}
+
     def _add(self, job: _Job) -> None:
         self._prune()
         self._jobs.pop(job.node_id, None)
@@ -484,6 +516,8 @@ class ServerSheets:
     def _next(self) -> tuple[_Job | None, float | None]:
         """The job to do now (those asked for first), or else how long until one may start."""
         now = time.monotonic()
+        if self.held:
+            return None, None
         waiting = [j for j in self._jobs.values() if j.state == "queued"]
         for job in sorted(waiting, key=lambda j: not j.asked):
             if job.after <= now:
