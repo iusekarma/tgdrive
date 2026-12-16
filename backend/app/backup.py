@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Awaitable, Callable
 
 from .storage import SnapshotConflict
@@ -30,10 +31,21 @@ class BackupScheduler:
         self._wake = asyncio.Event()
         self._due: float | None = None
         self._task: asyncio.Task | None = None
+        #: The last snapshot that failed, as (time, why); None once one is stored.
+        self.last_error: tuple[float, str] | None = None
+        #: A snapshot is being taken and sent right now.
+        self.running = False
 
     @property
     def dirty(self) -> bool:
         return self._due is not None
+
+    @property
+    def due_in(self) -> float | None:
+        """Seconds until the next snapshot, if one is due."""
+        if self._due is None:
+            return None
+        return max(0.0, self._due - asyncio.get_running_loop().time())
 
     def mark_dirty(self, delay: float | None = None) -> None:
         self._on_change()
@@ -67,17 +79,23 @@ class BackupScheduler:
             if self._due is None:
                 continue
             self._due = None
+            self.running = True
             try:
                 await self._backup()
+                self.last_error = None
             except asyncio.CancelledError:
                 self._due = loop.time()
                 raise
             except SnapshotConflict as e:
                 log.error("snapshot not stored: %s", e)
+                self.last_error = (time.time(), str(e))
                 self._schedule(self.conflict_retry)
-            except Exception:
+            except Exception as e:
                 log.exception("snapshot failed; will retry")
+                self.last_error = (time.time(), str(e) or type(e).__name__)
                 self._schedule(self.retry)
+            finally:
+                self.running = False
 
     async def stop(self) -> None:
         """Stop the loop and flush any change that has not been snapshotted."""

@@ -149,6 +149,8 @@ export function useUploads(): Uploads {
 const ACTIVE: Status[] = ["queued", "uploading", "finishing", "retrying", "offline"];
 /** Tries in a row without getting any further before giving up (about 3 minutes of backing off). */
 const MAX_RETRIES = 8;
+/** Small files sent at once (see mayStart). */
+const SMALL_AT_ONCE = 4;
 const POLL_MS = 1000;
 /** How often to report to the line every device shares: often while anything is going. */
 const SYNC_BUSY_MS = 1000;
@@ -338,7 +340,12 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   // Time spent with something to upload, for the overall average speed.
   const [clock, setClock] = useState<{ spent: number; since: number | null }>({ spent: 0, since: null });
   const queue = useRef<Job[]>([]);
-  const current = useRef<{ job: Job; abort: () => void } | null>(null);
+  /** The jobs being sent now: one big file, or up to SMALL_AT_ONCE small ones. */
+  const running = useRef(new Map<number, { job: Job; abort: () => void }>());
+  /** Files up to this size are packed on the server (0: none are); see api.features. */
+  const features = useQuery({ queryKey: ["features"], queryFn: api.features, staleTime: Infinity });
+  const smallFile = useRef(0);
+  smallFile.current = features.data?.small_file ?? 0;
   /** Uploads that gave up, kept so they can resume from where they stopped. */
   const failed = useRef(new Map<number, Job>());
   /** Unfinished uploads found on the server, waiting for their file to be chosen again. */
@@ -508,28 +515,35 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     [claim, patch, send],
   );
 
-  /** Whether everything ahead of this tab's job in the shared line is finished. */
-  const myTurn = useCallback((id: number) => {
-    const key = keyOf(id);
+  /** Whether the job may start now. A big file goes alone: nothing of this
+   * tab's may be running, and everything ahead of it in the shared line, on
+   * every device, must be finished. Small files (packed on the server, so
+   * they wait on its disk rather than on Telegram) go a few at a time, with
+   * other small ones only. */
+  const mayStart = useCallback((job: Job) => {
+    const mine = [...running.current.values()].map((r) => r.job);
+    if (!job.file) return mine.length < SMALL_AT_ONCE; // an empty folder holds nobody up
+    const limit = smallFile.current;
+    const small = (size: number) => limit > 0 && size <= limit;
+    const isSmall = small(job.file.size);
+    if (!isSmall && mine.length > 0) return false;
+    if (isSmall && (mine.length >= SMALL_AT_ONCE || mine.some((j) => j.file && !small(j.file.size)))) return false;
+    const key = keyOf(job.id);
+    let going = mine.length;
     for (const k of lineRef.current.order) {
-      if (k === key) return true;
+      if (k === key) return going < (isSmall ? SMALL_AT_ONCE : 1);
       const other = lineRef.current.others.get(k);
-      if (other && ACTIVE.includes(other.status)) return false;
+      if (!other || !ACTIVE.includes(other.status)) continue;
+      if (!isSmall || !small(other.size)) return false;
+      going += 1;
     }
     return false; // the server hasn't heard of it yet
   }, []);
 
-  // One file at a time, across every device: Telegram rate-limits bots, and
-  // parallel uploads only trade speed for retries.
-  const pump = useCallback(() => {
-    if (current.current) return;
-    const job = queue.current[0];
-    // An empty folder has no row in the line; making it doesn't hold anyone up.
-    if (!job || (job.file && !myTurn(job.id))) return;
-    queue.current.shift();
+  const start = useCallback((job: Job) => {
     const { id, batch, dirs, file } = job;
     const stop = new AbortController();
-    current.current = { job, abort: () => stop.abort() };
+    running.current.set(id, { job, abort: () => stop.abort() });
 
     run(job, stop.signal)
       .then(
@@ -577,11 +591,22 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         },
       )
       .finally(() => {
-        current.current = null;
-        pump();
+        running.current.delete(id);
+        pumpRef.current();
         requestSync(); // let the next device know
       });
-  }, [myTurn, patch, queryClient, requestSync, run]);
+  }, [patch, queryClient, requestSync, run]);
+  // Big files one at a time, across every device: the server already sends
+  // several chunks of one at once, within the bot's limits. Small files go a
+  // few at a time, as each costs a round trip but no Telegram message of its own.
+  const pump = useCallback(() => {
+    for (;;) {
+      const job = queue.current[0];
+      if (!job || !mayStart(job)) return;
+      queue.current.shift();
+      start(job);
+    }
+  }, [mayStart, start]);
   pumpRef.current = pump;
 
   /** Reports this tab's changed rows, takes in everyone else's, then starts the next file if it is this tab's turn. */
@@ -733,7 +758,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     (drive: string, parent: string | null, files: Picked[], emptyFolders: string[][] = []) => {
       if (files.length === 0) return add(drive, parent, files, emptyFolders);
       // Read before asking the server, so a file that finishes meanwhile is found in one or the other.
-      const jobs = current.current ? [current.current.job, ...queue.current] : queue.current;
+      const jobs = [...[...running.current.values()].map((r) => r.job), ...queue.current];
       const queued = new Set<string>();
       for (const { batch, dirs, file } of jobs) {
         if (file) queued.add(destination(batch.drive, batch.parent, { file, dirs }));
@@ -787,7 +812,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   const renameDrive = useCallback((from: string, to: string) => {
     setPrompts((list) => list.map((p) => (p.drive === from ? { ...p, drive: to } : p)));
     const jobs = [...queue.current, ...failed.current.values()];
-    if (current.current) jobs.push(current.current.job);
+    for (const r of running.current.values()) jobs.push(r.job);
     for (const { batch } of jobs) if (batch.drive === from) batch.drive = to;
     for (const left of leftovers.current.values()) if (left.drive === from) left.drive = to;
   }, []);
@@ -798,7 +823,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         // Read once the answer is in, so an upload started meanwhile isn't shown twice.
         const known = new Set<string>();
         const jobs = [...queue.current, ...failed.current.values()];
-        if (current.current) jobs.push(current.current.job);
+        for (const r of running.current.values()) jobs.push(r.job);
         for (const job of jobs) if (job.upload) known.add(job.upload);
         for (const u of lineRef.current.others.values()) if (u.upload) known.add(u.upload);
         for (const left of leftovers.current.values()) known.add(left.upload);
@@ -833,8 +858,9 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   function cancel(id: number) {
-    if (current.current?.job.id === id) {
-      current.current.abort();
+    const going = running.current.get(id);
+    if (going) {
+      going.abort();
       return;
     }
     const job = queue.current.find((j) => j.id === id);
@@ -869,7 +895,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   function cancelAll() {
     for (const job of importsRef.current) if (ACTIVE.includes(job.status)) cancelImport(job.id);
     for (const job of [...queue.current]) cancel(job.id);
-    if (current.current) cancel(current.current.job.id);
+    for (const id of [...running.current.keys()]) cancel(id);
     for (const [key, u] of lineRef.current.others) if (ACTIVE.includes(u.status)) cancelOther(key);
   }
 

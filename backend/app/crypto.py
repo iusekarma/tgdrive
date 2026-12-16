@@ -274,6 +274,7 @@ class DriveKeys:
         self._names = _hkdf(master_key, b"tgdrive/names")
         self._music = _hkdf(master_key, b"tgdrive/music")
         self._music_ids = _hkdf(master_key, b"tgdrive/music-ids")
+        self._jobs = _hkdf(master_key, b"tgdrive/jobs")
 
     def new_file_key(self, node_id: str) -> tuple[bytes, bytes]:
         """Returns (file_key, wrapped_file_key)."""
@@ -299,6 +300,14 @@ class DriveKeys:
 
     def open_music(self, what: str, blob: bytes) -> bytes:
         return _open(self._music, blob, b"tgdrive/music|" + what.encode())
+
+    def seal_job(self, job_id: str, what: str, data: bytes) -> bytes:
+        """A download the server runs, kept for after a restart: `what` is
+        the part of it ("setup", "state"), bound to it with the job's id."""
+        return _seal(self._jobs, data, f"tgdrive/job|{job_id}|{what}".encode())
+
+    def open_job(self, job_id: str, what: str, blob: bytes) -> bytes:
+        return _open(self._jobs, blob, f"tgdrive/job|{job_id}|{what}".encode())
 
     def music_id(self, kind: str, key: str) -> str:
         """A short id for an album or artist, from what identifies it."""

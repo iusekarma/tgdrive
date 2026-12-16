@@ -442,6 +442,9 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_FFMPEG` | `auto` | Video previews (the frames shown when scrubbing a video's tile or seek bar) made on the server with ffmpeg, for any video, including those browsers can't play (HEVC, AVI, MPEG-TS...). `auto` turns it on when `ffmpeg` and `ffprobe` are installed. In Docker, set `TGDRIVE_FFMPEG=true` in the `.env` next to `compose.yaml` and rebuild, which puts ffmpeg in the image (a few hundred MB larger) |
 | `TGDRIVE_FFMPEG_AFTER_UPLOAD` | `true` | With server previews on, a new video that has no preview two minutes after its upload (no browser could make one, or it came over WebDAV) gets one from the server |
 | `TGDRIVE_DOWNLOAD_DIR` | `$TGDRIVE_CACHE_DIR/downloads` | Big files fetched from links download here at full speed while they are stored in Telegram, so a link that expires soon is needed for less time. Needs the file's size free; deleted once stored |
+| `TGDRIVE_TRASH_DAYS` | `30` | Deleted files and folders go to the drive's trash first; after this many days there they are deleted for good. `0` keeps them until the trash is emptied. Hold Shift to delete permanently instead |
+| `TG_PARALLEL_SENDS` | `3` | Uploads to Telegram at once, across everything: browsers, link downloads, torrents, thumbnails. A freed slot goes to the snapshot first, then uploads, then downloads, then background work. When Telegram says to wait, everyone waits. More can be faster, but Telegram limits messages per minute in a channel |
+| `TGDRIVE_UPLOAD_PARALLEL` | `2` | Chunks of one file sent at once, while the next is read from the browser. Each holds 16 MiB of memory meanwhile |
 | `TGDRIVE_TORRENTS` | `auto` | Torrents (magnet links and .torrent files, from **Add from links**) downloaded on the server with aria2c, then stored; nothing is seeded once a torrent is complete. `auto` turns it on when `aria2c` is installed. In Docker, set `TGDRIVE_TORRENTS=true` in the `.env` next to `compose.yaml` and rebuild, which puts aria2 in the image |
 | `TGDRIVE_TORRENT_DIR` | `$TGDRIVE_CACHE_DIR/torrents` | Where torrents download before they are stored. Each needs its full size free here while it downloads; files are deleted as they are stored |
 | `TGDRIVE_TORRENT_UPLOAD_LIMIT` | `0` | What aria2c may send to peers while downloading (BitTorrent swarms trade pieces): `0` for no cap, or e.g. `50K`. A low cap can slow downloads |
@@ -486,7 +489,9 @@ that snapshot. The snapshot contains only wrapped keys and encrypted names,
 but drive names, sizes and timestamps are readable unless you set
 `TGDRIVE_BACKUP_PASSPHRASE`.
 
-**Uploads.** The web UI sends one file at a time, across all your devices:
+**Uploads.** The web UI sends big files one at a time (the server sends
+several chunks of each at once) and small ones a few at a time, across all
+your devices:
 every device shows the same upload list, with progress, and files chosen
 on one device wait behind those another device is already sending. (The
 bytes still come from the device that has the file, so keep that tab open
@@ -495,9 +500,18 @@ is already stored in Telegram, and when the server is waiting out a Telegram
 rate limit or error. If the connection drops, or Telegram gives up for a
 while, the upload resumes from the last stored chunk (16 MB), trying again
 for a few minutes, and waits while your device is offline. An unfinished
-upload is discarded after an hour without progress, or when the server
-restarts. If some of the files you pick are already in the folder (same name
+upload is discarded after an hour without progress; a server restart keeps
+it, to resume once you unlock again. If some of the files you pick are already in the folder (same name
 and size), it asks whether to skip them and upload the rest.
+
+**Tasks.** The **Tasks** page in the sidebar lists everything going on in
+one place: uploads from every device, downloads from links and torrents,
+rewriting old chunks, reading music tags, video previews, and what is
+waiting to be sent to Telegram. Each task has buttons for what it can do
+(cancel, pause, resume, retry, dismiss, or **Do next** to move it to the
+front of its line). **Pause background work** stops rewriting, tag reading
+and video previews, so Telegram is left to what you are watching or
+uploading.
 
 **Thumbnails.** Your browser makes thumbnails of images, videos, comics,
 PDFs and audio right after uploading them; a video's is a frame a tenth of the way in
@@ -553,6 +567,9 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · DELETE | `/api/drives/{name}/uploads/{id}` | How much is stored and what the server is doing / cancel |
 | POST | `/api/uploads/sync` | The upload line every device shares: report this tab's uploads, get everyone's |
 | POST | `/api/uploads/leave` | A closing tab leaves the upload line |
+| GET | `/api/tasks` | Every task going on: uploads, downloads, rewriting, tag reading, video previews, and what waits to be sent |
+| POST | `/api/tasks/action` | Act on one task (`{"id", "action"}`: cancel, pause, resume, retry, dismiss, first) |
+| POST | `/api/tasks/hold` | Pause background work, or let it go on (`{"held": true}`) |
 | POST | `/api/drives/{name}/files/{id}/cache` | Start bringing the whole file into the server's cache (onto disk with a music cache); returns `{size, cached}`, the byte ranges there already |
 | GET | `/api/drives/{name}/files/{id}/cache` | `{size, cached}`: how much of the file is in the server's cache |
 | POST | `/api/drives/{name}/files/{id}/ahead` | Start fetching the file's start (`?length=` bytes of its first chunk, or the whole chunk) into the server's cache; returns at once |

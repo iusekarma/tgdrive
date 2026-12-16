@@ -72,9 +72,15 @@ class ScanJob:
         }
 
 
+def _drive_id(drive: Drive | str) -> str:
+    return drive if isinstance(drive, str) else drive.id
+
+
 class TagScanner:
     def __init__(self, store: Storage):
         self.store = store
+        #: Background work is held (see Tasks): jobs stop after what they are doing now.
+        self.held = False
         self.jobs: dict[str, ScanJob] = {}   # by drive id
 
     def status(self, drive: Drive) -> dict | None:
@@ -101,27 +107,35 @@ class TagScanner:
             self._start(job)
         return {**job.status(), "added": added}
 
-    def pause(self, drive: Drive) -> dict | None:
+    def pause(self, drive: Drive | str) -> dict | None:
         """Stops once the songs being read now are done."""
-        job = self.jobs.get(drive.id)
+        job = self.jobs.get(_drive_id(drive))
         if job is None:
             return None
         job.paused = True
         return job.status()
 
-    def resume(self, drive: Drive) -> dict | None:
-        job = self.jobs.get(drive.id)
+    def resume(self, drive: Drive | str) -> dict | None:
+        job = self.jobs.get(_drive_id(drive))
         if job is None:
             return None
         job.paused, job.error = False, None
         self._start(job)
         return job.status()
 
-    def cancel(self, drive: Drive) -> None:
-        job = self.jobs.pop(drive.id, None)
+    def cancel(self, drive: Drive | str) -> None:
+        job = self.jobs.pop(_drive_id(drive), None)
         if job is not None:
             job.paused = True
             job.todo.clear()
+
+    def hold(self, held: bool) -> None:
+        """Holds every job back, or lets them go on; a job paused on its own stays paused."""
+        self.held = held
+        if not held:
+            for job in self.jobs.values():
+                if not job.paused:
+                    self._start(job)
 
     async def stop(self) -> None:
         tasks = [job.task for job in self.jobs.values() if job.running]
@@ -131,7 +145,7 @@ class TagScanner:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def _start(self, job: ScanJob) -> None:
-        if job.todo and not job.running:
+        if job.todo and not job.running and not self.held:
             job.task = asyncio.create_task(self._run(job))
 
     async def _run(self, job: ScanJob) -> None:
@@ -143,7 +157,7 @@ class TagScanner:
             job.wait = None
 
     async def _worker(self, job: ScanJob) -> None:
-        while job.todo and not job.paused:
+        while job.todo and not job.paused and not self.held:
             node_id = job.todo.popleft()
             job.active += 1
             try:

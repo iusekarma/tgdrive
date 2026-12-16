@@ -42,11 +42,12 @@ from .music.subsonic import router as subsonic_router
 from .reformat import Reformatter
 from .sendfile import disposition, file_response
 from .sessions import LoginThrottle, Session, Sessions
-from .traffic import MeteredTransport, Traffic
+from .traffic import LoopLag, MeteredTransport, Traffic
 from .storage import (Conflict, Drive, Entry, Gone, NoSnapshot, NotFound, NoVault, Storage, StorageError,
                       TransportUnavailable, UploadState, catch_up, restore_database)
 from .transport import BlobRef
 from .uploadqueue import UploadQueue
+from .tasks import Tasks
 from .torrents import MAX_TORRENT_FILE, Aria2, TorrentError, Torrents, find_magnets
 from .urlimport import PasteError, UrlImports, parse_paste
 from .videosheets import FFmpeg, ServerSheets
@@ -575,8 +576,12 @@ async def snapshot_status(request: Request, _: Session = Depends(unlocked_vault)
 async def features(request: Request):
     """Switches the UI reads from the server's settings. `debug` (TGDRIVE_DEBUG)
     shows storage internals: chunk counts in Details, and a page of them.
-    `ffmpeg` says the server makes video previews (TGDRIVE_FFMPEG)."""
-    return {"debug": request.app.state.cfg.debug, "ffmpeg": request.app.state.server_sheets is not None}
+    `ffmpeg` says the server makes video previews (TGDRIVE_FFMPEG).
+    `small_file`: files up to this many bytes are packed together (0: none
+    are), so they wait on the server's disk, not on Telegram, and a browser
+    sends a few of them at once."""
+    return {"debug": request.app.state.cfg.debug, "ffmpeg": request.app.state.server_sheets is not None,
+            "small_file": request.app.state.store.pack_max_file}
 
 
 @router.get("/vault")
@@ -606,8 +611,21 @@ async def setup_vault(body: VaultSetup, request: Request, response: Response,
 async def unlock_vault(body: Unlock, request: Request, response: Response,
                        store: Storage = Depends(get_store)):
     vault = await _throttled(request, "vault", lambda: store.unlock_vault(body.password))
-    _session_for(request, response).vault = vault
+    session = _session_for(request, response)
+    session.vault = vault
+    _carry_on(request, session)
     return {"unlocked": True}
+
+
+def _carry_on(request: Request, session: Session) -> None:
+    """Opens the drives without a password that have downloads from before a
+    restart, so those carry on. A drive with a password does when unlocked."""
+    state, store = request.app.state, request.app.state.store
+    for name in store.drives_opened_by_vault(state.imports.kept_drives | state.torrents.kept_drives):
+        try:
+            session.drives.setdefault(name, store.open_drive(session.vault, name))
+        except Exception:
+            log.warning("could not open drive %s to carry on with its downloads", name, exc_info=True)
 
 
 @router.post("/vault/recover")
@@ -618,7 +636,9 @@ async def recover_vault(body: Recover, request: Request, response: Response,
     except crypto.BadKey:
         raise HTTPException(401, "wrong recovery key") from None
     await store.set_vault_password(vault, body.new_password)
-    _session_for(request, response).vault = vault
+    session = _session_for(request, response)
+    session.vault = vault
+    _carry_on(request, session)
     _changed(request)
     return {"unlocked": True}
 
@@ -857,7 +877,47 @@ async def rename_nodes(body: NodesRename, request: Request, drive: Drive = Depen
 @router.post("/drives/{name}/nodes/delete")
 async def delete_nodes(body: NodesDelete, request: Request, drive: Drive = Depends(unlocked_drive),
                        store: Storage = Depends(get_store)):
+    """Deletes the items for good, in the trash or not."""
     _discard_later(request, store.delete_nodes(drive, body.ids))
+    _changed(request)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/nodes/trash")
+async def trash_nodes(body: NodesDelete, request: Request, drive: Drive = Depends(unlocked_drive),
+                      store: Storage = Depends(get_store)):
+    """Puts the items in the trash, from where they can be restored."""
+    store.trash(drive, body.ids)
+    _changed(request)
+    return Response(status_code=204)
+
+
+@router.get("/drives/{name}/trash")
+async def list_trash(request: Request, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    """What is in the trash, newest first, with where each item was and when
+    it is deleted for good (`expires_at`, null if never)."""
+    days = request.app.state.cfg.trash_days
+    return {
+        "days": days,
+        "entries": [
+            {**asdict(e), "trashed_at": at, "expires_at": at + int(days * 86400) if days else None,
+             "path": [{"id": p.id, "name": p.name} for p in path]}
+            for e, at, path in store.trashed(drive)
+        ],
+    }
+
+
+@router.post("/drives/{name}/trash/restore")
+async def restore_nodes(body: NodesDelete, request: Request, drive: Drive = Depends(unlocked_drive),
+                        store: Storage = Depends(get_store)):
+    store.restore(drive, body.ids)
+    _changed(request)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/trash/empty")
+async def empty_trash(request: Request, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    _discard_later(request, store.empty_trash(drive))
     _changed(request)
     return Response(status_code=204)
 
@@ -1192,6 +1252,109 @@ async def traffic_of(body: NodeList, request: Request, drive: Drive = Depends(un
     return {"total": traffic.total.as_dict(),
             "files": {**traffic.of_messages(messages).as_dict(),
                       "served": sum(traffic.served.get(i, 0) for i in ids)}}
+
+
+class TaskAction(BaseModel):
+    id: str
+    action: Literal["cancel", "pause", "resume", "retry", "dismiss", "first"]
+
+
+class TaskHold(BaseModel):
+    held: bool
+
+
+def _drive_visible(request: Request, session: Session):
+    """Whether a drive (by id) is open to this session: it has no password, or it was unlocked."""
+    store: Storage = request.app.state.store
+    protected = {d.name: d.protected for d in store.list_drives()}
+    open_ids = {i for i, name in store.drive_names().items()
+                if not protected.get(name, True) or name in session.drives}
+    return open_ids.__contains__
+
+
+@router.get("/tasks")
+async def list_tasks(request: Request, session: Session = Depends(unlocked_vault)):
+    """Every task going on, in one list; see app/tasks.py. Tasks in locked
+    drives are only counted (`hidden`). `held` says background work is paused."""
+    return request.app.state.tasks.list(_drive_visible(request, session))
+
+
+@router.post("/tasks/action", status_code=204)
+async def task_action(body: TaskAction, request: Request, session: Session = Depends(unlocked_vault)):
+    """One of the actions a task lists for itself."""
+    await request.app.state.tasks.act(body.id, body.action, _drive_visible(request, session))
+    return Response(status_code=204)
+
+
+@router.post("/tasks/hold")
+async def hold_tasks(body: TaskHold, request: Request, session: Session = Depends(unlocked_vault)):
+    """Pauses background work (rewriting, tag reading, video previews and
+    their sends to Telegram), or lets it go on."""
+    request.app.state.tasks.hold(body.held)
+    return {"held": body.held}
+
+
+@router.get("/debug/activity")
+async def debug_activity(request: Request, session: Session = Depends(unlocked_vault)):
+    """Everything going on right now, for the debug panel: what is being sent
+    to and read from Telegram, the last few that finished and the retries
+    Telegram asked for, the caches, the small files waiting for their pack,
+    uploads in progress, the jobs, the snapshot, and how late the event loop
+    runs. Names are given for files in drives this device has unlocked. Only
+    when TGDRIVE_DEBUG is on."""
+    state = request.app.state
+    if not state.cfg.debug:
+        raise HTTPException(404, "debug details are off; set TGDRIVE_DEBUG=true")
+    store: Storage = state.store
+    traffic: Traffic = state.traffic
+    active = [t.as_dict() for t in traffic.active.values()]
+    recent = [t.as_dict() for t in reversed(traffic.recent)]
+    stats = store.debug_stats()
+
+    # What each message is of, and the names of the files involved.
+    messages = {(t["chat_id"], t["message_id"]) for t in active + recent if t["message_id"] is not None}
+    held = store.describe_messages(messages)
+    node_ids: set[str] = {u["id"] for u in stats["uploads"]}
+    for t in active + recent:
+        if t["what"] is None and t["message_id"] is not None:
+            t["what"] = held.get((t["chat_id"], t["message_id"]))
+        what = t["what"] or {}
+        node_ids.update(what.get("nodes", [])[:5])
+        if what.get("node"):
+            node_ids.add(what["node"])
+    sheets = state.server_sheets.debug_stats() if state.server_sheets is not None else None
+    if sheets and sheets["current"]:
+        node_ids.add(sheets["current"]["node"])
+    if stats["caching_file"]:
+        node_ids.add(stats["caching_file"])
+
+    def statuses(jobs: list[dict]) -> dict:
+        out: dict[str, int] = {}
+        for j in jobs:
+            out[j["status"]] = out.get(j["status"], 0) + 1
+        return out
+
+    backup: BackupScheduler = state.backup
+    lag: LoopLag | None = getattr(state, "loop_lag", None)
+    imports, torrents = state.imports.list(), state.torrents.list()
+    return {
+        "now": time.time(),
+        "started": traffic.started,
+        "total": traffic.total.as_dict(),
+        "failed": traffic.failed,
+        "active": active,
+        "recent": recent,
+        "waits": list(reversed(traffic.waits)),
+        "loop": lag.as_dict() if lag is not None else None,
+        "telegram": state.store.transport.debug_stats() if hasattr(state.store.transport, "debug_stats") else None,
+        "storage": stats,
+        "backup": {"due_in": backup.due_in,
+                   "error": None if backup.last_error is None else {"at": backup.last_error[0],
+                                                                     "why": backup.last_error[1]}},
+        "jobs": {"imports": statuses(imports), "torrents": statuses(torrents), "sheets": sheets,
+                 "line": state.uploads.debug_stats()},
+        "nodes": store.describe_nodes(list(session.drives.values()), node_ids),
+    }
 
 
 @router.post("/drives/{name}/sizes")
@@ -2601,7 +2764,7 @@ async def lifespan(app: FastAPI):
                     thumb_pack_wait=cfg.thumb_pack_wait, reformat_on_read=cfg.reformat_on_read,
                     disk_cache=(DiskCache(cfg.music_cache_dir, cfg.music_cache_mb * 1024 * 1024)
                                 if cfg.music_cache_dir and cfg.music_cache_mb > 0 else None),
-                    snapshot_mark=cfg.snapshot_mark)
+                    snapshot_mark=cfg.snapshot_mark, upload_parallel=cfg.upload_parallel)
     try:
         conflict = await store.snapshot_conflict()
     except Exception:
@@ -2612,6 +2775,8 @@ async def lifespan(app: FastAPI):
     removed = await store.cleanup_incomplete()
     if removed:
         log.info("removed %d interrupted upload(s)", removed)
+    if store.resumed_uploads:
+        log.info("%d unfinished upload(s) from before the restart can be resumed", store.resumed_uploads)
     waiting = await store.resume_packs()
     if waiting:
         log.info("%d small file(s) from before the restart are waiting to be sent", waiting)
@@ -2635,10 +2800,21 @@ async def lifespan(app: FastAPI):
                     log.info("discarded abandoned upload(s)")
             except Exception:
                 log.warning("could not discard abandoned uploads", exc_info=True)
+            try:
+                if cfg.trash_days and await store.expire_trash(cfg.trash_days * 86400):
+                    log.info("deleted old item(s) from the trash")
+                    backup.mark_dirty()
+            except Exception:
+                log.warning("could not empty old items from the trash", exc_info=True)
     expiry = asyncio.create_task(expire_uploads())
 
     app.state.store = store
     app.state.traffic = traffic
+    app.state.loop_lag = None
+    if cfg.debug:
+        traffic.watch_waits()
+        app.state.loop_lag = LoopLag()
+        app.state.loop_lag.start()
     app.state.backup = backup
     app.state.sessions = Sessions(idle_seconds=cfg.session_idle)
     app.state.throttle = LoginThrottle()
@@ -2680,10 +2856,15 @@ async def lifespan(app: FastAPI):
     elif cfg.torrents == "on":
         log.warning("TGDRIVE_TORRENTS is on, but aria2c isn't installed: torrents are turned off")
     app.state.torrents = Torrents(store, aria2, cfg.torrent_dir, on_done=imported)
+    app.state.tasks = Tasks(store, app.state.uploads, app.state.imports, app.state.torrents, app.state.reformat,
+                            app.state.scanner, app.state.server_sheets, backup)
     try:
         yield
     finally:
         expiry.cancel()
+        if app.state.loop_lag is not None:
+            await app.state.loop_lag.stop()
+        traffic.unwatch_waits()
         await app.state.imports.stop()
         await app.state.torrents.stop()
         if app.state.server_sheets is not None:

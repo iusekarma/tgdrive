@@ -121,11 +121,11 @@ class ApiTest(unittest.TestCase):
         node = c.put("/api/drives/main/files", params={"filename": "a.bin", "parent": folder["id"]},
                      content=os.urandom(5000)).json()
         url = f"/api/drives/main/nodes/{node['id']}/debug"
-        self.assertEqual(c.get("/api/features").json(), {"debug": False, "ffmpeg": False})
+        self.assertEqual(c.get("/api/features").json(), {"debug": False, "ffmpeg": False, "small_file": 1024})
         self.assertEqual(c.get(url).status_code, 404)
 
         self._client.app.state.cfg.debug = True
-        self.assertEqual(c.get("/api/features").json(), {"debug": True, "ffmpeg": False})
+        self.assertEqual(c.get("/api/features").json(), {"debug": True, "ffmpeg": False, "small_file": 1024})
         r = c.get(url)
         self.assertEqual(r.status_code, 200, r.text)
         d = r.json()
@@ -136,6 +136,24 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(d["formats"]["chunks"], 5)
         self.assertEqual((d["thumbnail"]["telegram"], d["sheets"]), (None, []))
         self.assertEqual(c.get(f"/api/drives/main/nodes/{folder['id']}/debug").json()["children"], 1)
+
+    def test_debug_activity(self):
+        c = self.c
+        self.assertEqual(c.get("/api/debug/activity").status_code, 404)
+        self._client.app.state.cfg.debug = True
+        node = c.put("/api/drives/main/files", params={"filename": "a.bin"}, content=os.urandom(5000)).json()
+        r = c.get("/api/debug/activity")
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["active"], [])
+        sends = [t for t in d["recent"] if t["op"] == "send" and t["what"]["kind"] == "chunk"]
+        self.assertEqual(len(sends), 5)
+        self.assertEqual(d["nodes"][node["id"]]["name"], "a.bin")
+        self.assertEqual(d["total"]["sent"], 5)
+        self.assertEqual(d["storage"]["chunk_size"], 1024)
+        self.assertIn("states", d["jobs"]["line"])
+        c.cookies.clear()
+        self.assertEqual(c.get("/api/debug/activity").status_code, 401)
 
     def test_session_cookie_and_errors(self):
         c = self.c
@@ -228,6 +246,31 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(c.delete("/api/imports").status_code, 204)
         self.assertEqual(c.post("/api/uploads/sync", json={"client": "tab-one-1"}).json()["imports"], [])
         self.assertEqual(c.post(f"/api/imports/{job['id']}/retry").status_code, 404)
+
+    def test_downloads_carry_on_after_a_restart(self):
+        c = self.c
+        self.assertEqual(c.post("/api/drives", json={"name": "open"}).status_code, 201)
+        self._client.app.state.imports._client = lambda verify: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(404)))
+        for drive in ("main", "open"):
+            r = c.post(f"/api/drives/{drive}/imports", json={"text": f"https://e.example/{drive}"})
+            self.assertEqual(r.status_code, 201, r.text)
+
+        def listed():
+            return sorted((j["drive"], j["status"]) for j in
+                          c.post("/api/uploads/sync", json={"client": "tab-one-1"}).json()["imports"])
+        for _ in range(100):
+            if listed() == [("main", "error"), ("open", "error")]:
+                break
+            time.sleep(0.02)
+        app = self._client.app
+        self._client.__exit__(None, None, None)    # the server stops, and starts again
+        self._client = TestClient(create_app(app.state.cfg))
+        c = self.c = self._client.__enter__()
+        self.assertEqual(c.post("/api/vault/unlock", json={"password": "master-pw"}).status_code, 200)
+        self.assertEqual(listed(), [("open", "error")])   # the drive without a password opened with the vault
+        self.assertEqual(c.post("/api/drives/main/unlock", json={"password": "password1"}).status_code, 200)
+        self.assertEqual(listed(), [("main", "error"), ("open", "error")])
 
     def test_torrents_need_aria2c(self):
         c = self.c
@@ -372,6 +415,40 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(c.post("/api/drives/main/nodes/delete", json={"ids": [dest, ids[2]]}).status_code, 204)
         self.assertEqual(names(), [])
         self.assertEqual(c.post("/api/drives/main/nodes/delete", json={"ids": []}).status_code, 422)
+
+    def test_trash(self):
+        c = self.c
+        names = lambda parent=None: [e["name"] for e in c.get(
+            "/api/drives/main/nodes", params={"parent": parent} if parent else {}).json()["entries"]]
+        trash = lambda: c.get("/api/drives/main/trash").json()["entries"]
+        docs = c.post("/api/drives/main/folders", json={"name": "docs"}).json()["id"]
+        a = c.put("/api/drives/main/files", params={"filename": "a.txt", "parent": docs}, content=b"a" * 3000).json()["id"]
+        b = c.put("/api/drives/main/files", params={"filename": "b.txt"}, content=b"b").json()["id"]
+
+        self.assertEqual(c.post("/api/drives/main/nodes/trash", json={"ids": [a, b]}).status_code, 204)
+        self.assertEqual((names(), names(docs)), (["docs"], []))
+        self.assertEqual(c.get("/api/drives/main/search", params={"q": "txt"}).json()["total"], 0)
+        self.assertEqual(c.post("/api/drives/main/sizes", json={"ids": [docs]}).json()["files"], 0)
+        items = trash()
+        self.assertEqual({e["name"] for e in items}, {"a.txt", "b.txt"})
+        self.assertEqual(next(e for e in items if e["id"] == a)["path"], [{"id": docs, "name": "docs"}])
+        self.assertIsNotNone(items[0]["expires_at"])
+
+        # Its name is free meanwhile; restoring then picks another.
+        c.put("/api/drives/main/files", params={"filename": "b.txt"}, content=b"new")
+        # A file whose folder went to the trash comes back at the top.
+        c.post("/api/drives/main/nodes/trash", json={"ids": [docs]})
+        self.assertEqual(c.post("/api/drives/main/trash/restore", json={"ids": [a, b]}).status_code, 204)
+        self.assertEqual(sorted(names()), ["a.txt", "b (2).txt", "b.txt"])
+        self.assertEqual(c.get(f"/api/drives/main/files/{a}").content, b"a" * 3000)
+        self.assertEqual([e["id"] for e in trash()], [docs])
+
+        self.assertEqual(c.post("/api/drives/main/trash/empty").status_code, 204)
+        self.assertEqual(trash(), [])
+        self.assertEqual(c.get("/api/drives/main/nodes", params={"parent": docs}).status_code, 404)
+        # Deleting for good skips the trash.
+        c.post("/api/drives/main/nodes/delete", json={"ids": [a]})
+        self.assertEqual((sorted(names()), trash()), (["b (2).txt", "b.txt"], []))
 
     def test_bulk_rename(self):
         c = self.c

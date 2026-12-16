@@ -38,6 +38,9 @@ class Config:
     torrent_dir: str = "./cache/torrents"   # where torrents download before they are stored
     torrent_upload_limit: str = "0"     # what aria2c may send to peers while downloading ("0": no cap, "50K")
     download_dir: str | None = None     # big downloads from links land here first; None: always straight to Telegram
+    parallel_sends: int = 3             # uploads to Telegram at once, whoever asks (see transport/schedule.py)
+    upload_parallel: int = 2            # chunks of one file being sent at once
+    trash_days: float = 30.0            # items in the trash longer than this are deleted for good; 0: kept until emptied
 
     @property
     def snapshot_mark(self) -> str:
@@ -90,6 +93,9 @@ class Config:
             torrent_dir=os.environ.get("TGDRIVE_TORRENT_DIR")
             or os.path.join(os.environ.get("TGDRIVE_CACHE_DIR", "./cache"), "torrents"),
             torrent_upload_limit=os.environ.get("TGDRIVE_TORRENT_UPLOAD_LIMIT", "0").strip() or "0",
+            trash_days=float(os.environ.get("TGDRIVE_TRASH_DAYS", "30")),
+            parallel_sends=max(1, int(os.environ.get("TG_PARALLEL_SENDS", "3"))),
+            upload_parallel=max(1, int(os.environ.get("TGDRIVE_UPLOAD_PARALLEL", "2"))),
             download_dir=os.environ.get("TGDRIVE_DOWNLOAD_DIR")
             or os.path.join(os.environ.get("TGDRIVE_CACHE_DIR", "./cache"), "downloads"),
         )
@@ -101,7 +107,7 @@ class Config:
         if not self.bot_token or not self.chat_id:
             raise SystemExit("TG_BOT_TOKEN and TG_CHAT_ID must be set")
         from .transport.telegram import TelegramTransport
-        return TelegramTransport(self.bot_token, self.chat_id)
+        return TelegramTransport(self.bot_token, self.chat_id, parallel_sends=self.parallel_sends)
 
 
 def _switch(value: str) -> str:

@@ -26,6 +26,8 @@ export type Entry = {
   /** A video with a preview sheet (its level 0, at least). */
   sheet?: boolean;
 };
+/** An item in the trash: when it was put there, when it goes for good (null: never), and the folders it was in. */
+export type TrashEntry = Entry & { trashed_at: number; expires_at: number | null; path: Crumb[] };
 /** How a video's preview sheets are laid out; see sheets.ts. */
 /** `keyframes`: some frames are the keyframe nearest their moment, not the moment itself. */
 export type SheetsInfo = { base: number; levels: number; span: number; w: number; h: number; keyframes?: boolean };
@@ -158,6 +160,79 @@ export type ReformatJob = {
 export type Traffic = { down: number; requests: number; up: number; sent: number };
 /** Since the server started: in `total`, and of some files' messages (`served`: bytes of them sent to browsers). TGDRIVE_DEBUG only. */
 export type TrafficCounts = { total: Traffic; files: Traffic & { served: number } };
+/** One send to or read from Telegram. `what` says what a send is (or, for a
+ * read, what its message holds); `chat_id`/`message_id` are known up front for
+ * a read and once done for a send. Times are seconds since the epoch. */
+export type DebugTransfer = {
+  id: number;
+  op: "send" | "read";
+  size: number;
+  done: number;
+  what: {
+    kind: "chunk" | "pack" | "rewrite" | "rewrite pack" | "thumbnails" | "snapshot" | "snapshot part";
+    node?: string;
+    nodes?: string[];
+    idx?: number;
+    count?: number;
+    part?: number;
+    parts?: number;
+  } | null;
+  chat_id: string | null;
+  message_id: number | null;
+  offset: number | null;
+  started: number;
+  ended: number | null;
+  seconds: number;
+  speed: number;
+  /** "stopped": the reader went away first, which is no failure. */
+  error: string | null;
+};
+export type DebugWait = { at: number; reason: string; seconds: number; attempt: number; attempts: number; what: DebugTransfer["what"] };
+export type DebugUpload = {
+  id: string; size: number; stored: number; chunk: number; chunks: number; ahead: number; phase: string; idle: number;
+  wait: { reason: string; retry_in: number; attempt: number; attempts: number } | null;
+};
+/** Everything going on in the server right now. TGDRIVE_DEBUG only. */
+export type DebugActivity = {
+  now: number;
+  started: number;
+  total: Traffic;
+  failed: number;
+  active: DebugTransfer[];
+  recent: DebugTransfer[];
+  waits: DebugWait[];
+  /** Seconds the event loop ran late; `history` in ms, a sample every quarter second. */
+  loop: { now: number; worst_minute: number; worst_ever: number; history: number[] } | null;
+  /** The send slots every upload to Telegram shares (Telegram only): waiting ones by priority, and any flood wait left. */
+  telegram: { slots: number; sending: number; waiting: Record<string, number>; flood_wait: number; api_wait: number } | null;
+  storage: {
+    chunk_size: number;
+    max_blob: number;
+    memory_cache: { chunks: number; bytes: number; limit: number; heads: number; head_bytes: number };
+    disk_cache: { chunks: number; bytes: number; limit: number } | null;
+    thumb_cache: { bytes: number; limit: number | null; waiting: number };
+    fetching: number;
+    caching_file: string | null;
+    pack: { files: number; bytes: number; limit: number; sending: number };
+    background: number;
+    reformat_queued: number;
+    retired: number;
+    unsaved: number;
+    conflict: boolean;
+    /** `parts`: messages it took (more than one when it is bigger than a message holds). */
+    snapshot: { at: number; raw: number; bytes: number; parts: number; pack_seconds: number; send_seconds: number } | null;
+    uploads: DebugUpload[];
+  };
+  backup: { due_in: number | null; error: { at: number; why: string } | null };
+  jobs: {
+    imports: Record<string, number>;
+    torrents: Record<string, number>;
+    sheets: { states: Record<string, number>; current: { node: string; progress: number } | null } | null;
+    line: { states: Record<string, number>; tabs: number };
+  };
+  /** Files named above, by id: `name` only where this device has their drive unlocked. */
+  nodes: Record<string, { name: string | null; drive: string | null; size: number | null }>;
+};
 /** `legacy`: old-format chunks still in the drive. `job`: the current or last rewrite. */
 export type ReformatStatus = { legacy: number; job: ReformatJob | null };
 
@@ -501,6 +576,28 @@ export type LinkImport = {
   link_error?: string | null;
 };
 
+export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss" | "first";
+
+/** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line. */
+export type Task = {
+  id: string;
+  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "preview" | "pack" | "thumbs" | "backup";
+  /** The drive it is in; null for uploads from browsers and the server's own work. */
+  drive: string | null;
+  name: string;
+  /** "held": background work is paused; "waiting": to try again. */
+  state: "running" | "waiting" | "queued" | "held" | "paused" | "error" | "done" | "cancelled";
+  progress: { done: number; total: number | null; unit: string } | null;
+  /** Bytes a second. */
+  speed: number | null;
+  note: string | null;
+  error: string | null;
+  actions: TaskActionName[];
+};
+
+/** `hidden` counts the tasks in locked drives; `held`, whether background work is paused. */
+export type TaskList = { held: boolean; hidden: number; tasks: Task[] };
+
 /** "disk": downloaded to the server's disk at full speed while it's stored; "stream": sent on as it arrives. */
 export type ImportMode = "auto" | "disk" | "stream";
 
@@ -600,7 +697,8 @@ export const api = {
   vault: () => request<VaultStatus>("GET", "/vault"),
   /** Switches from the server's settings: `debug` is TGDRIVE_DEBUG, and
    * `ffmpeg` says the server makes video previews (TGDRIVE_FFMPEG). */
-  features: () => request<{ debug: boolean; ffmpeg: boolean }>("GET", "/features"),
+  /** `small_file`: files up to this size are packed together on the server, so several can go at once. */
+  features: () => request<{ debug: boolean; ffmpeg: boolean; small_file: number }>("GET", "/features"),
   /** Whether another server sharing the channel has stored a snapshot since
    * this one did (`conflict`), and whether this one has changes not in any
    * snapshot (`unsaved`). */
@@ -719,7 +817,13 @@ export const api = {
   /** All or nothing; items may swap names with each other. */
   renameMany: (drive: string, items: { id: string; name: string }[]) =>
     request<void>("POST", `${drivePath(drive)}/nodes/rename`, { items }),
+  /** Deletes for good, skipping the trash (and from the trash too). */
   removeMany: (drive: string, ids: string[]) => request<void>("POST", `${drivePath(drive)}/nodes/delete`, { ids }),
+  trashMany: (drive: string, ids: string[]) => request<void>("POST", `${drivePath(drive)}/nodes/trash`, { ids }),
+  trash: (drive: string) => request<{ days: number; entries: TrashEntry[] }>("GET", `${drivePath(drive)}/trash`),
+  /** Back where they were, or to the top of the drive if that folder is in the trash too. */
+  restore: (drive: string, ids: string[]) => request<void>("POST", `${drivePath(drive)}/trash/restore`, { ids }),
+  emptyTrash: (drive: string) => request<void>("POST", `${drivePath(drive)}/trash/empty`),
 
   /** Folders and several items download as one zip: this returns the link to fetch it from. */
   createZip: (drive: string, ids: string[], name: string) =>
@@ -775,8 +879,16 @@ export const api = {
   cancelSheetsJob: (drive: string, id: string) =>
     request<void>("DELETE", `${drivePath(drive)}/files/${id}/sheets/make`),
 
+  /** Every task going on, in one list; see backend/app/tasks.py. */
+  tasks: () => request<TaskList>("GET", "/tasks"),
+  taskAction: (id: string, action: TaskActionName) => request<void>("POST", "/tasks/action", { id, action }),
+  /** Pauses background work (rewriting, tag reading, video previews), or lets it go on. */
+  holdTasks: (held: boolean) => request<{ held: boolean }>("POST", "/tasks/hold", { held }),
+
   /** Only when the server runs with TGDRIVE_DEBUG; 404 otherwise. */
   traffic: (drive: string, ids: string[]) => request<TrafficCounts>("POST", `${drivePath(drive)}/traffic`, { ids }),
+  /** Only when the server runs with TGDRIVE_DEBUG; 404 otherwise. */
+  debugActivity: () => request<DebugActivity>("GET", "/debug/activity"),
   /** Only when the server runs with TGDRIVE_DEBUG; 404 otherwise. */
   debugDetails: (drive: string, id: string) =>
     request<DebugDetails>("GET", `${drivePath(drive)}/nodes/${id}/debug`),

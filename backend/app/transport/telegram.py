@@ -14,18 +14,32 @@ import logging
 import re
 import secrets
 import time
-from collections import defaultdict
-from typing import AsyncIterator
+from collections import defaultdict, deque
+from typing import AsyncIterator, Callable
 
 import httpx
 
 from .base import BlobRef, Transport, Wait, report_wait
+from .schedule import BACKGROUND, SNAPSHOT, PriorityGate
 
 SNAPSHOT_CAPTION = "tgdrive-snapshot"
 MAX_ATTEMPTS = 6
 DELETE_BATCH = 100  # the most deleteMessages accepts in one call
 FILE_URL_TTL = 30 * 60   # Telegram promises download links last at least an hour
 FILE_URL_CACHE = 1000
+#: Methods that post a message: Telegram's flood limits for a chat are on these.
+POSTING = frozenset({"sendDocument", "forwardMessage"})
+#: Failures after the request went out whole: Telegram may have posted the
+#: message even so. (A connection that never opened, or broke while the
+#: file was still going up, posted nothing.)
+AMBIGUOUS = (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)
+#: After a send that may have posted a copy, how long to let the sends going
+#: at the same time answer before looking for the copy, and how many
+#: messages to look at, newest first.
+DUPLICATE_DELAY = 10.0
+DUPLICATE_LOOK = 20
+#: Message ids this server posted lately, so the look skips them.
+RECENT_IDS = 512
 
 log = logging.getLogger("tgdrive.telegram")
 
@@ -38,24 +52,66 @@ class TelegramTransport(Transport):
     max_blob_size = 20 * 1000 * 1000
     ranges = True   # its file server honours HTTP Range
 
-    def __init__(self, token: str, chat_id: str, api_base: str = "https://api.telegram.org"):
+    def __init__(self, token: str, chat_id: str, api_base: str = "https://api.telegram.org",
+                 parallel_sends: int = 3):
         self.token = token
         self.chat_id = chat_id
         self.api_base = api_base.rstrip("/")
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=30.0))
         self._urls: dict[str, tuple[str, float]] = {}   # file_id -> (download link, good until)
+        #: Uploads in flight at once, whoever asks; see schedule.py.
+        self.sends = PriorityGate(parallel_sends)
+        #: When Telegram says to wait, everyone waits, not just the call it told:
+        #: until then (time.monotonic) for posting, and for every other method.
+        self._posting_after = 0.0
+        self._calls_after = 0.0
+        #: The newest message id seen posted, and the ids posted lately (see _find_duplicates).
+        self._last_id = 0
+        self._recent: deque[int] = deque(maxlen=RECENT_IDS)
+        self._looking: set[asyncio.Task] = set()
+        #: Copies posted by a send that seemed to fail, found and deleted.
+        self.duplicates_deleted = 0
+
+    def debug_stats(self) -> dict:
+        now = time.monotonic()
+        return {"slots": self.sends.slots, "sending": self.sends.busy, "waiting": self.sends.waiting(),
+                "duplicates_deleted": self.duplicates_deleted, "looking_for_duplicates": len(self._looking),
+                "flood_wait": max(0.0, self._posting_after - now), "api_wait": max(0.0, self._calls_after - now)}
+
+    async def _hold(self, method: str, attempt: int) -> None:
+        """Waits out a flood limit Telegram gave any caller, before asking again."""
+        while True:
+            until = max(self._calls_after, self._posting_after if method in POSTING else 0.0)
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            report_wait(Wait("rate_limited", left, attempt, MAX_ATTEMPTS))
+            await asyncio.sleep(left)
 
     async def close(self) -> None:
+        for task in list(self._looking):
+            task.cancel()
+        if self._looking:
+            await asyncio.gather(*self._looking, return_exceptions=True)
         await self._http.aclose()
 
-    async def _call(self, method: str, data: dict | None = None, files: dict | None = None) -> dict:
+    async def _call(self, method: str, data: dict | None = None,
+                    files: dict | Callable[[], dict] | None = None,
+                    unsure: list[dict] | None = None) -> dict:
+        """With `files` a function, each attempt gets new ones from it. Then
+        each attempt that may have posted even though it failed is added to
+        `unsure`, so the caller can look for what it left."""
         url = f"{self.api_base}/bot{self.token}/{method}"
         delay = 1.0
         for attempt in range(MAX_ATTEMPTS):
             last = attempt == MAX_ATTEMPTS - 1
+            await self._hold(method, attempt + 1)
+            sent = files() if callable(files) else files
             try:
-                r = await self._http.post(url, data=data, files=files)
+                r = await self._http.post(url, data=data, files=sent)
             except httpx.TransportError as e:
+                if unsure is not None and isinstance(e, AMBIGUOUS):
+                    unsure.append(sent)
                 if last:
                     raise TelegramError(f"{method}: {e!r}") from e
                 report_wait(Wait("unreachable", delay, attempt + 1, MAX_ATTEMPTS))
@@ -78,9 +134,16 @@ class TelegramTransport(Transport):
                     m = re.search(r"retry after (\d+)", desc, re.I)
                     retry = int(m.group(1)) if m else delay
                 wait = retry + 0.5
-                report_wait(Wait("rate_limited", wait, attempt + 1, MAX_ATTEMPTS))
-                await asyncio.sleep(wait)
-                continue
+                # Shared: every other caller holds off too, instead of each
+                # finding out for itself and lengthening the ban.
+                until = time.monotonic() + wait
+                if method in POSTING:
+                    self._posting_after = max(self._posting_after, until)
+                else:
+                    self._calls_after = max(self._calls_after, until)
+                continue   # _hold waits it out, and tells the caller
+            if r.status_code >= 500 and unsure is not None:
+                unsure.append(sent)   # a gateway can time out on a send Telegram goes on to post
             if r.status_code >= 500 and not last:
                 report_wait(Wait("server_error", delay, attempt + 1, MAX_ATTEMPTS))
                 await asyncio.sleep(delay)
@@ -97,12 +160,72 @@ class TelegramTransport(Transport):
         }
         if caption:
             fields["caption"] = caption
-        # Random name: nothing about the real file reaches Telegram.
-        name = secrets.token_hex(16) + ".bin"
-        return await self._call(
-            "sendDocument", data=fields,
-            files={"document": (name, data, "application/octet-stream")},
-        )
+
+        def document() -> dict:
+            # A random name, new for each attempt: nothing about the real file
+            # reaches Telegram, and a copy an attempt posted can be told apart.
+            return {"document": (secrets.token_hex(16) + ".bin", data, "application/octet-stream")}
+
+        floor = self._last_id
+        unsure: list[dict] = []
+        msg = None
+        try:
+            msg = await self._call("sendDocument", data=fields, files=document, unsure=unsure)
+            self._posted(msg)
+        finally:
+            if unsure:   # even when every try failed: one may have posted it all the same
+                names = {f["document"][0] for f in unsure}
+                task = asyncio.create_task(self._find_duplicates(names, floor, msg and msg["message_id"]))
+                self._looking.add(task)
+                task.add_done_callback(self._looking.discard)
+        return msg
+
+    def _posted(self, msg: dict) -> None:
+        mid = msg["message_id"]
+        self._recent.append(mid)
+        self._last_id = max(self._last_id, mid)
+
+    async def _find_duplicates(self, names: set[str], floor: int, upto: int | None) -> None:
+        """A send failed in a way that may have posted it anyway, and a later
+        try did post it, as message `upto` (None if none did: then up to the
+        newest message seen). A copy posted by a failed try is between
+        `floor` (the newest message seen before) and `upto`, and has
+        one of `names`: each message there not posted by this server lately
+        is forwarded to read its name (Bot API bots can't read the channel
+        otherwise), and deleted if it is one of those copies. Nothing points
+        at it, so it would never be deleted otherwise."""
+        await asyncio.sleep(DUPLICATE_DELAY)
+        if upto is not None:   # newest first: the copy is just before the try that worked, unless others came between
+            ids = range(upto - 1, floor, -1)
+        elif floor:            # every try failed: any copy came after the newest message seen before
+            ids = range(floor + 1, floor + 1 + 4 * DUPLICATE_LOOK)
+        else:                  # nothing seen to start from
+            log.info("a send that seemed to fail may have left a copy, with nothing to find it by")
+            return
+        candidates = [m for m in ids if m not in self._recent][:DUPLICATE_LOOK]
+        for mid in candidates:
+            if not names:
+                break
+            try:
+                async with self.sends.slot(BACKGROUND):
+                    copy = await self._call("forwardMessage", data={
+                        "chat_id": self.chat_id, "from_chat_id": self.chat_id, "message_id": mid,
+                        "disable_notification": "true"})
+            except TelegramError:
+                continue   # deleted already, or a message that can't be forwarded (a pin)
+            self._posted(copy)
+            try:
+                await self._call("deleteMessage", data={"chat_id": self.chat_id, "message_id": copy["message_id"]})
+                name = (copy.get("document") or {}).get("file_name")
+                if name in names:
+                    await self._call("deleteMessage", data={"chat_id": self.chat_id, "message_id": mid})
+                    names.discard(name)
+                    self.duplicates_deleted += 1
+                    log.info("deleted message %d, a copy left by a send that seemed to fail", mid)
+            except TelegramError:
+                log.warning("could not tidy up after looking at message %d", mid, exc_info=True)
+        if names:
+            log.info("a send that seemed to fail left no copy found among %d message(s)", len(candidates))
 
     async def _download(self, file_id: str) -> bytes:
         info = await self._call("getFile", data={"file_id": file_id})
@@ -130,11 +253,13 @@ class TelegramTransport(Transport):
             "message_id": ref.message_id,
             "disable_notification": "true",
         })
+        self._posted(msg)
         await self._call("deleteMessage", data={"chat_id": self.chat_id, "message_id": msg["message_id"]})
         return msg["document"]["file_id"]
 
     async def put(self, data: bytes) -> BlobRef:
-        msg = await self._send(data)
+        async with self.sends.slot():
+            msg = await self._send(data)
         return BlobRef(str(msg["chat"]["id"]), msg["message_id"], msg["document"]["file_id"])
 
     async def get(self, ref: BlobRef) -> bytes:
@@ -220,7 +345,8 @@ class TelegramTransport(Transport):
 
     async def put_snapshot(self, data: bytes) -> str:
         old = await self._pinned_snapshot()
-        msg = await self._send(data, caption=SNAPSHOT_CAPTION)
+        async with self.sends.slot(SNAPSHOT):
+            msg = await self._send(data, caption=SNAPSHOT_CAPTION)
         await self._call("pinChatMessage", data={
             "chat_id": self.chat_id,
             "message_id": msg["message_id"],

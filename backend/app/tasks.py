@@ -1,0 +1,214 @@
+"""Every task going on, in one list: the files browsers are uploading, the
+server's downloads from links and torrents, rewriting old chunks, reading
+music tags, making video previews, and what waits to go to Telegram on its
+own (small files for their pack, thumbnails, the database snapshot).
+
+Each queue keeps its own rules; this reads them all into one shape and
+sends each action back to the queue it belongs to. Each task says which
+actions it takes, so the UI needn't know the rules:
+
+    cancel   stop it (a browser upload: ask its tab to)
+    pause    stop after what it is doing now; resume goes on
+    resume
+    retry    start a failed or cancelled download again
+    dismiss  forget a stopped download
+    first    move a waiting task to the front of its line
+
+`hold(True)` pauses background work, for when Telegram should be left to
+what someone is watching or waiting for: rewriting, tag reading and video
+previews stop after what they are doing now, and sends of thumbnails,
+preview sheets and rewritten chunks wait. Uploads and downloads someone
+asked for go on.
+"""
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+
+from .storage import NotFound, Storage, StorageError
+from .transport import BACKGROUND
+from .uploadqueue import UploadQueue
+
+log = logging.getLogger("tgdrive.tasks")
+
+#: A queue's own states, as one of: running, waiting (to try again), queued,
+#: held (by hold), paused, error, done, cancelled.
+_LINE_STATES = {"queued": "queued", "uploading": "running", "finishing": "running", "retrying": "waiting",
+                "offline": "waiting", "done": "done", "error": "error", "cancelled": "cancelled",
+                "interrupted": "error"}
+_JOB_STATES = {"queued": "queued", "uploading": "running", "finishing": "running", "retrying": "waiting",
+               "done": "done", "error": "error", "cancelled": "cancelled"}
+_ACTIVE = frozenset({"running", "waiting", "queued", "held"})
+
+
+class TaskError(StorageError):
+    """An action the task doesn't take, or no longer can."""
+
+
+class Tasks:
+    def __init__(self, store: Storage, uploads: UploadQueue, imports, torrents, reformat, scanner,
+                 sheets=None, backup=None):
+        self.store = store
+        self.uploads = uploads
+        self.imports = imports
+        self.torrents = torrents
+        self.reformat = reformat
+        self.scanner = scanner
+        self.sheets = sheets
+        self.backup = backup
+        self.held = False
+
+    # --- the list
+
+    def list(self, visible: Callable[[str], bool]) -> dict:
+        """Every task, those running first. A task in a drive that isn't
+        `visible` (by id: locked) is left out, and only counted in `hidden`."""
+        names = self.store.drive_names()
+        tasks: list[dict] = []
+        hidden = 0
+
+        def add(drive_id: str | None, task: dict) -> None:
+            nonlocal hidden
+            if drive_id is not None and not visible(drive_id):
+                hidden += 1
+                return
+            tasks.append({"drive": names.get(drive_id) if drive_id else None, "progress": None, "speed": None,
+                          "note": None, "error": None, **task})
+
+        for u in self.uploads.entries():
+            state = _LINE_STATES.get(u["status"], "running")
+            actions = (["cancel"] if state in _ACTIVE and not u["cancel"] else []) + (["first"] if state == "queued" else [])
+            add(None, {"id": f"upload:{u['key']}", "kind": "upload", "name": u["name"], "state": state,
+                       "progress": _bytes(u.get("stored", 0), u.get("size")), "speed": u.get("speed"),
+                       "note": "Stopping" if u["cancel"] and state in _ACTIVE else u.get("note"),
+                       "error": u.get("error"), "actions": actions})
+        for kind, queue in (("import", self.imports), ("torrent", self.torrents)):
+            for job in list(queue._jobs.values()):
+                d = queue.describe(job)
+                state = _JOB_STATES.get(d["status"], "running")
+                actions = (["cancel"] if state in _ACTIVE else
+                           (["retry"] if state in ("error", "cancelled") else []) + ["dismiss"])
+                add(job.drive.id, {"id": f"{kind}:{job.id}", "kind": kind, "name": d["name"], "state": state,
+                                   "progress": _bytes(d["stored"], d["size"]), "speed": d["speed"],
+                                   "note": d["note"], "error": d["error"], "actions": actions})
+        for kind, runner, unit in (("reformat", self.reformat, "pieces"), ("tags", self.scanner, "songs")):
+            for drive_id, job in list(runner.jobs.items()):
+                st = job.status()
+                if st["state"] == "done":
+                    continue
+                state = st["state"]
+                if state == "paused" and not job.paused and runner.held:
+                    state = "held"
+                actions = (["pause"] if state in ("running", "waiting") else
+                           ["resume"] if state == "paused" else []) + ["cancel"]
+                wait = st.get("wait")
+                add(drive_id, {"id": f"{kind}:{drive_id}", "kind": kind,
+                               "name": "Rewriting old chunks" if kind == "reformat" else "Reading music tags",
+                               "state": state, "actions": actions, "error": st["error"],
+                               "note": wait and wait["reason"],
+                               "progress": {"done": st["done"] + st["skipped"] + st["failed"], "total": st["total"],
+                                            "unit": unit}})
+        if self.sheets is not None:
+            for job in self.sheets.jobs():
+                if job.state not in ("queued", "working"):
+                    continue
+                try:
+                    name = self.store.stat(job.drive, job.node_id).name
+                except (NotFound, StorageError):
+                    continue
+                state = "running" if job.state == "working" else "held" if self.sheets.held else "queued"
+                add(job.drive.id, {"id": f"preview:{job.node_id}", "kind": "preview", "name": name, "state": state,
+                                   "progress": {"done": round(job.progress * 100), "total": 100, "unit": "%"},
+                                   "note": None if job.asked or state != "queued" else "After its upload",
+                                   "actions": ["cancel"] + (["first"] if state == "queued" else [])})
+        waiting = self.store.waiting_to_send()
+        if waiting["files"]:
+            add(None, {"id": "packs", "kind": "pack", "name": "Small files waiting for their pack",
+                       "state": "running" if waiting["sending"] else "queued", "actions": [],
+                       "progress": {"done": 0, "total": waiting["files"], "unit": "files"},
+                       "note": f"{waiting['files']} files, {_size(waiting['bytes'])} on the server's disk"})
+        if waiting["thumbs"]:
+            add(None, {"id": "thumbs", "kind": "thumbs", "name": "Thumbnails waiting to be sent",
+                       "state": "held" if self.held else "queued", "actions": [],
+                       "progress": {"done": 0, "total": waiting["thumbs"], "unit": "thumbnails"}})
+        if self.backup is not None and (self.backup.running or self.backup.dirty or self.backup.last_error):
+            due = self.backup.due_in
+            error = self.backup.last_error[1] if self.backup.last_error else None
+            add(None, {"id": "backup", "kind": "backup", "name": "Saving the database to the channel",
+                       "state": "running" if self.backup.running else "waiting" if error else "queued",
+                       "note": None if self.backup.running or due is None else f"In {max(1, round(due))} s",
+                       "error": error, "actions": []})
+        order = {"running": 0, "waiting": 1, "queued": 2, "held": 3, "paused": 4, "error": 5, "cancelled": 6,
+                 "done": 7}
+        tasks.sort(key=lambda t: order.get(t["state"], 8))   # stable: each line keeps its order
+        return {"held": self.held, "hidden": hidden, "tasks": tasks}
+
+    # --- acting on one
+
+    async def act(self, task_id: str, action: str, visible: Callable[[str], bool]) -> None:
+        kind, _, ref = task_id.partition(":")
+        if kind == "upload":
+            ok = (self.uploads.cancel(ref) if action == "cancel" else
+                  self.uploads.first(ref) if action == "first" else None)
+            if ok is None:
+                raise TaskError(f"an upload can't {action}")
+            if not ok:
+                raise TaskError("that upload isn't waiting or going any more")
+            return
+        if kind in ("import", "torrent"):
+            queue = self.imports if kind == "import" else self.torrents
+            job = queue._jobs.get(ref)
+            if job is None or not visible(job.drive.id):
+                raise NotFound("no such task")
+            if action == "cancel":
+                await queue.cancel(ref)
+            elif action == "retry":
+                queue.retry(ref)
+            elif action == "dismiss":
+                await queue.dismiss(ref)
+            else:
+                raise TaskError(f"a download can't {action}")
+            return
+        if kind in ("reformat", "tags"):
+            runner = self.reformat if kind == "reformat" else self.scanner
+            if ref not in runner.jobs or not visible(ref):
+                raise NotFound("no such task")
+            if action not in ("pause", "resume", "cancel"):
+                raise TaskError(f"that can't {action}")
+            getattr(runner, action)(ref)
+            return
+        if kind == "preview" and self.sheets is not None:
+            job = next((j for j in self.sheets.jobs() if j.node_id == ref), None)
+            if job is None or not visible(job.drive.id):
+                raise NotFound("no such task")
+            if action == "cancel":
+                self.sheets.cancel(job.drive, ref)
+            elif action == "first":
+                self.sheets.first(ref)
+            else:
+                raise TaskError(f"a preview can't {action}")
+            return
+        raise NotFound("no such task")
+
+    def hold(self, held: bool) -> None:
+        """Pauses background work, or lets it go on; see the module's docstring."""
+        self.held = held
+        self.reformat.hold(held)
+        self.scanner.hold(held)
+        if self.sheets is not None:
+            self.sheets.hold(held)
+        gate = getattr(self.store.transport, "sends", None)
+        if gate is not None:
+            gate.hold(BACKGROUND if held else None)
+
+
+def _bytes(done: int, total: int | None) -> dict:
+    return {"done": done or 0, "total": total, "unit": "bytes"}
+
+
+def _size(n: float) -> str:
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"

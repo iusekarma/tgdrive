@@ -138,6 +138,26 @@ class TorrentJobTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((job.sent, job.stored, job.size), (3002, 3002, 3002))
         self.assertFalse(os.path.exists(os.path.join(self.staging, job.id)))   # nothing left on disk
 
+    async def test_telegram_failure_resumes_from_what_is_stored(self):
+        data = os.urandom(3 * CHUNK + 100)
+        transport, put = self.store.transport, self.store.transport.put
+        sent = []
+
+        async def flaky(blob):
+            sent.append(len(blob))
+            if len(sent) == 3:
+                raise RuntimeError("telegram is down")
+            return await put(blob)
+        transport.put = flaky
+        torrents = Torrents(self.store, FakeAria2({"film.mp4": data}), self.staging, retry_base=0.01, poll=0.01)
+        [job] = torrents.add_magnets(self.drive, "main", None, ["magnet:?xt=urn:btih:aa"])
+        await job.task
+        self.assertEqual(job.status, "done", job.error)
+        self.assertEqual(await self.read(job.entry_id), data)
+        self.assertEqual(len(sent), 5)   # 4 chunks, and only the one that failed sent again
+        self.assertEqual(job.stored, len(data))
+        self.assertEqual(self.store.unfinished_uploads(self.drive), [])
+
     async def test_one_file(self):
         torrents = self.manager(FakeAria2({"film.mp4": b"x" * 2500}))
         [job] = torrents.add_magnets(self.drive, "main", None, ["magnet:?xt=urn:btih:aa"])

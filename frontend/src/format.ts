@@ -67,6 +67,7 @@ export const DRIVE_NAME = /^[A-Za-z0-9][A-Za-z0-9 _.-]*$/;
 
 export const driveUrl = (drive: string, folderId?: string | null) =>
   `/d/${encodeURIComponent(drive)}${folderId ? `/${folderId}` : ""}`;
+export const trashUrl = (drive: string) => `${driveUrl(drive)}/trash`;
 
 /** A rough time left, e.g. "40 s", "12 min", "2 h 5 min". */
 export function formatDuration(seconds: number): string {

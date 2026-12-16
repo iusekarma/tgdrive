@@ -10,8 +10,10 @@ dropped connection asks the site for the rest (a Range request), or for the
 whole file again if the site can't do ranges, and only what isn't stored yet
 is kept. When it isn't known, a failed attempt starts over.
 
-Jobs live in memory: a restart forgets them, as it forgets every unfinished
-upload (Storage.cleanup_incomplete).
+Jobs are kept in the database, sealed with their drive's key (see
+jobstore), with what is on the server's disk. After a restart each carries
+on once its drive is open again, from the part already stored and the part
+already on disk.
 """
 from __future__ import annotations
 
@@ -32,8 +34,9 @@ from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 import httpx
 
+from .jobstore import JobStore
 from .storage import Drive, Entry, Gone, NotFound, Storage, StorageError, TransportUnavailable
-from .transport import Wait, on_wait
+from .transport import IMPORT, Wait, on_wait, send_priority
 
 log = logging.getLogger("tgdrive.urlimport")
 
@@ -392,12 +395,15 @@ class Spool:
     """The download on the server's disk: bytes `base` to `end` of the file
     are in `path`. One task writes, another reads behind it."""
 
-    def __init__(self, path: str, base: int):
+    def __init__(self, path: str, base: int, resume: bool = False):
+        """With `resume`, the file is what a run before a restart left, and goes on from its end."""
         self.path, self.base, self.end = path, base, base
         self.complete = False
         self.error: str | None = None   # the download gave up, and why
         self._buf = bytearray()
-        self._file = open(path, "wb")
+        self._file = open(path, "ab" if resume else "wb")
+        if resume:
+            self.end = base + self._file.tell()
         self._changed = asyncio.Event()
 
     @property
@@ -438,6 +444,10 @@ class Spool:
         self._file.close()
         with contextlib.suppress(FileNotFoundError):
             os.remove(self.path)
+
+    def release(self) -> None:
+        """Closes the file and leaves it, for after a restart."""
+        self._file.close()
 
     async def read(self, start: int) -> AsyncIterator[bytes]:
         """The file from `start`, as it arrives. Raises _Fail if the download
@@ -523,12 +533,18 @@ class UrlImports:
         self._jobs: dict[str, Job] = {}
         self._gate = asyncio.Semaphore(parallel)
         self._tasks: set[asyncio.Task] = set()
+        self._stopping = False
+        self.kept = JobStore(store.conn, "import")
+        #: Drives with jobs from before a restart, read once the drive is open.
+        self._kept_drives = self.kept.drives()
         if spool_dir:
             os.makedirs(spool_dir, exist_ok=True)
+            keep = {job_id + ".part" for job_id in self.kept.ids()}
             for name in os.listdir(spool_dir):   # left by a restart; nothing else there is touched
-                if _SPOOL_FILE.match(name):
+                if _SPOOL_FILE.match(name) and name not in keep:
                     with contextlib.suppress(OSError):
                         os.remove(os.path.join(spool_dir, name))
+        store.on_drive_opened.append(self.drive_opened)
 
     # --- what the API asks for
 
@@ -542,6 +558,7 @@ class UrlImports:
             job = Job(secrets.token_hex(8), drive, drive_name, parent_id, source, name_from_url(source.url),
                       mode=mode)
             self._jobs[job.id] = job
+            self.kept.add(drive, job.id, self._setup(job), self._state(job))
             self._start(job)
             jobs.append(job)
         return jobs
@@ -561,6 +578,7 @@ class UrlImports:
         if job.status not in ("error", "cancelled"):
             raise StorageError("only a download that stopped can be tried again")
         job.status, job.error, job.speed, job.finished_at = "queued", None, None, None
+        self._save(job)
         self._start(job)
 
     def set_mode(self, job_id: str, mode: str) -> None:
@@ -574,6 +592,7 @@ class UrlImports:
         if mode == job.mode:
             return
         job.mode = mode
+        self._save(job)
         self._restart(job)
 
     def relink(self, job_id: str, source: Source) -> None:
@@ -583,6 +602,7 @@ class UrlImports:
         if job.status in ("done", "cancelled"):
             raise StorageError("this download has stopped; start it again with the new link")
         job.source = source
+        self.kept.set_setup(job.drive, job.id, self._setup(job))
         if job.spool is not None:
             job.spool.error = None
         if job.status == "error":
@@ -602,6 +622,7 @@ class UrlImports:
             await self._drop_upload(job)
             self._drop_spool(job)
             self._jobs.pop(job.id, None)
+            self.kept.remove(job.id)
 
     def owns(self, upload_id: str) -> bool:
         """Whether the server is sending this upload itself, so no browser should offer to resume it."""
@@ -613,10 +634,99 @@ class UrlImports:
                 job.drive_name = new
 
     async def stop(self) -> None:
+        """Stops every job where it is: each is kept, to carry on after the restart."""
+        self._stopping = True
+        with contextlib.suppress(ValueError):
+            self.store.on_drive_opened.remove(self.drive_opened)
         for task in list(self._tasks):
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        for job in self._jobs.values():
+            if job.spool is not None:
+                job.spool.release()
+
+    # --- kept for after a restart
+
+    @property
+    def kept_drives(self) -> set[str]:
+        """The drives with jobs from before a restart, not yet open."""
+        return set(self._kept_drives)
+
+    def drive_opened(self, drive: Drive) -> None:
+        """Carries on with the drive's jobs from before a restart, the first time it is opened."""
+        if drive.id not in self._kept_drives or self._stopping:
+            return
+        self._kept_drives.discard(drive.id)
+        for job_id, setup, state in self.kept.load(drive, skip=set(self._jobs)):
+            try:
+                job = self._revive(drive, job_id, setup, state)
+            except Exception:
+                log.warning("could not carry on with a download from before the restart", exc_info=True)
+                self.kept.remove(job_id)
+                continue
+            self._jobs[job.id] = job
+            if job.status in ("error", "done"):
+                job.finished_at = time.monotonic()
+                if job.status == "done":
+                    self.kept.remove(job.id)
+                    self._drop_spool(job)
+            else:
+                self._start(job)
+        log.info("carrying on with downloads from before the restart in drive %s", drive.name)
+
+    def _revive(self, drive: Drive, job_id: str, setup: dict, state: dict) -> Job:
+        body = setup.get("body")
+        source = Source(setup["url"], setup.get("method", "GET"), [tuple(h) for h in setup.get("headers", [])],
+                        base64.b64decode(body) if body is not None else None, setup.get("verify", True))
+        job = Job(job_id, drive, drive.name, setup.get("parent_id"), source, state["name"],
+                  status="error" if state.get("status") == "error" else "queued",
+                  size=state.get("size"), error=state.get("error"), named=state.get("named", False),
+                  mode=state.get("mode", "auto"), upload_id=state.get("upload_id"))
+        if job.upload_id:
+            try:
+                job.stored = self.store.upload_state(drive, job.upload_id).stored
+            except NotFound:
+                with contextlib.suppress(NotFound):
+                    entry = self.store.stat(drive, job.upload_id)
+                    if entry.size == job.size:   # it was finished just before the restart
+                        job.status, job.entry_id, job.upload_id = "done", entry.id, None
+                        job.stored = job.received = entry.size
+                job.upload_id = None   # or it didn't survive: _attempt starts over
+        kept = state.get("spool")
+        path = os.path.join(self.spool_dir, job.id + ".part") if self.spool_dir else None
+        if kept and path and os.path.exists(path):
+            job.spool = Spool(path, kept["base"], resume=True)
+            if kept.get("complete") and (job.size is None or job.spool.end == job.size):
+                job.spool.finish()
+            job.received = job.spool.end
+        elif path:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+        return job
+
+    @staticmethod
+    def _setup(job: Job) -> dict:
+        src = job.source
+        return {"url": src.url, "method": src.method, "headers": [list(h) for h in src.headers],
+                "body": base64.b64encode(src.body).decode() if src.body is not None else None,
+                "verify": src.verify, "parent_id": job.parent_id}
+
+    @staticmethod
+    def _state(job: Job) -> dict:
+        spool = job.spool
+        return {"name": job.name, "named": job.named, "size": job.size, "mode": job.mode,
+                "upload_id": job.upload_id, "status": "error" if job.status == "error" else "queued",
+                "error": job.error,
+                "spool": spool and {"base": spool.base, "complete": spool.complete}}
+
+    def _save(self, job: Job) -> None:
+        if job.status in ("done", "cancelled") or self._jobs.get(job.id) is not job:
+            return
+        try:
+            self.kept.set_state(job.drive, job.id, self._state(job))
+        except Exception:
+            log.warning("could not keep the progress of %s", job.name, exc_info=True)
 
     def describe(self, job: Job) -> dict:
         stored, wait, wait_until = job.stored, job.wait, job.wait_until
@@ -686,22 +796,29 @@ class UrlImports:
         job.wake.set()
 
     async def _run(self, job: Job) -> None:
+        send_priority.set(IMPORT)   # this task's own context: behind uploads people wait on
         try:
             async with self._gate:
                 await self._tries(job)
         except asyncio.CancelledError:
+            if self._stopping:   # the server is stopping: kept as it is, to carry on after
+                raise
             job.status = "cancelled"
             await self._drop_upload(job)
             self._drop_spool(job)
+            self.kept.remove(job.id)
             raise
         except _Fail as e:
             job.status, job.error = "error", str(e)
+            self._save(job)
         except Exception as e:
             log.warning("downloading %s failed", job.source.url, exc_info=True)
             job.status, job.error = "error", f"Download failed: {e}"
+            self._save(job)
         else:
             job.status = "done"
             self._drop_spool(job)
+            self.kept.remove(job.id)
         finally:
             job.speed = self._speed(job) if job.status == "done" else None
             job.note = job.until = None
@@ -783,6 +900,7 @@ class UrlImports:
                     if spool is None:
                         assert self.spool_dir
                         spool = job.spool = Spool(os.path.join(self.spool_dir, job.id + ".part"), start)
+                        self._save(job)
                     spool.error = None
                     job.filler = asyncio.create_task(self._fill(client, job, spool, (r, pieces, start - got)))
                     r = None   # the filler has it now
@@ -861,6 +979,7 @@ class UrlImports:
                 if not job.named:
                     job.name, job.named = name_for(r), True
                 job.size = length
+                self._save(job)
             return r, pieces, got
         except BaseException:
             await r.aclose()
@@ -875,7 +994,8 @@ class UrlImports:
         if job.size is not None:
             if job.upload_id is None:
                 job.name = store.free_name(drive, job.parent_id, job.name)
-                job.upload_id = store.start_upload(drive, job.parent_id, job.name, job.size)
+                job.upload_id = store.start_upload(drive, job.parent_id, job.name, job.size, job=job.id)
+                self._save(job)
             try:
                 done = await store.write_upload(drive, job.upload_id, got, source)
             except Gone:
@@ -930,6 +1050,7 @@ class UrlImports:
                 if job.size is not None and spool.end < job.size:
                     raise _Retry("The site stopped sending before the end.")
                 spool.finish()
+                self._save(job)
                 job.speed = None
                 if job.status == "uploading":
                     job.status = "finishing"
@@ -983,7 +1104,8 @@ class UrlImports:
                     on_wait.reset(token)
         if job.upload_id is None:
             job.name = store.free_name(drive, job.parent_id, job.name)
-            job.upload_id = store.start_upload(drive, job.parent_id, job.name, job.size)
+            job.upload_id = store.start_upload(drive, job.parent_id, job.name, job.size, job=job.id)
+            self._save(job)
         progress = -1
         while True:
             try:
@@ -1045,6 +1167,7 @@ class UrlImports:
             return
         upload_id, job.upload_id = job.upload_id, None
         job.stored = 0
+        self._save(job)
         try:
             await self.store.cancel_upload(job.drive, upload_id)
         except (NotFound, Gone):
@@ -1052,11 +1175,11 @@ class UrlImports:
         except Exception:
             log.warning("could not discard the part of %s already stored", job.name, exc_info=True)
 
-    @staticmethod
-    def _drop_spool(job: Job) -> None:
+    def _drop_spool(self, job: Job) -> None:
         if job.spool is not None:
             job.spool.close()
             job.spool = None
+            self._save(job)
 
 
 def _int(value: str | None) -> int | None:

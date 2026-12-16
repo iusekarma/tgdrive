@@ -2,11 +2,13 @@
 import asyncio
 import os
 import tempfile
+import time
 import unittest
 
 from app import crypto, db
 from app.storage import Storage
-from app.traffic import Meter, MeteredTransport, Traffic, job_meter
+from app.traffic import LoopLag, Meter, MeteredTransport, Traffic, job_meter
+from app.transport.base import Wait, report_wait
 from app.transport.local import LocalTransport
 
 crypto.KDF_PARAMS = {"alg": "argon2id", "t": 1, "m_kib": 64, "p": 1}  # fast, tests only
@@ -31,6 +33,55 @@ class TrafficTest(unittest.IsolatedAsyncioTestCase):
         await self.store.stop_packing()
         self.store.conn.close()
         self.tmp.cleanup()
+
+    async def test_keeps_transfers_for_the_debug_panel(self):
+        data = os.urandom(CHUNK + 10)
+        nid = await self.store.upload(self.drive, None, "f", gen(data))
+        sends = sorted((t for t in self.traffic.recent if t.op == "send"), key=lambda t: t.what["idx"])   # sent at once
+        self.assertEqual([t.what for t in sends], [{"kind": "chunk", "node": nid, "idx": 0},
+                                                    {"kind": "chunk", "node": nid, "idx": 1}])
+        self.assertTrue(all(t.message_id is not None and t.done == t.size and t.error is None for t in sends))
+        self.assertEqual(self.traffic.active, {})
+
+        # A reader that stops early is "stopped", not a failure.
+        stream = self.store.download(self.drive, nid)
+        await anext(stream)
+        await stream.aclose()
+        read = self.traffic.recent[-1]
+        self.assertEqual((read.op, read.error if read.done < read.size else "stopped"), ("read", "stopped"))
+        self.assertEqual(self.traffic.failed, 0)
+        held = self.store.describe_messages({(read.chat_id, read.message_id)})
+        self.assertEqual(held[(read.chat_id, read.message_id)]["nodes"], [nid])
+        self.assertEqual(self.store.describe_nodes([self.drive], {nid})[nid]["name"], "f")
+        self.assertIsNone(self.store.describe_nodes([], {nid})[nid]["name"])   # its drive isn't unlocked
+
+        # Failures are kept with what went wrong.
+        put = self.transport._inner.put
+
+        async def broken(blob):
+            raise RuntimeError("telegram is down")
+        self.transport._inner.put = broken
+        with self.assertRaises(Exception):
+            await self.store.upload(self.drive, None, "g", gen(os.urandom(CHUNK - 10)))   # one chunk: one failure
+        self.transport._inner.put = put
+        self.assertEqual((self.traffic.recent[-1].error, self.traffic.failed), ("telegram is down", 1))
+
+        self.traffic.watch_waits()
+        try:
+            report_wait(Wait("rate_limited", 3, 1, 6))
+        finally:
+            self.traffic.unwatch_waits()
+        report_wait(Wait("rate_limited", 3, 2, 6))   # not watched any more
+        self.assertEqual([w["attempt"] for w in self.traffic.waits], [1])
+
+    async def test_loop_lag_sees_a_blocked_loop(self):
+        lag = LoopLag(interval=0.01)
+        lag.start()
+        await asyncio.sleep(0.05)
+        time.sleep(0.2)   # holds the loop, as a big compress on it would
+        await asyncio.sleep(0.05)
+        await lag.stop()
+        self.assertGreater(lag.as_dict()["worst_minute"], 0.1)
 
     async def test_counts_in_all_by_file_and_by_job(self):
         data = os.urandom(2 * CHUNK + 10)

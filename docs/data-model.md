@@ -35,6 +35,7 @@ erDiagram
         TEXT state "uploading | ready"
         INTEGER created_at
         BLOB info_enc "file details as JSON, sealed with the file key; NULL if none"
+        INTEGER trashed_at "set on an item in the trash (not on what is under it); NULL otherwise"
     }
     webdav {
         TEXT drive_id PK,FK
@@ -145,7 +146,23 @@ erDiagram
         INTEGER last_used_at
         BLOB use_enc "addresses and app name, sealed"
     }
+    uploads {
+        TEXT node_id PK,FK "a node in state uploading"
+        INTEGER size
+        INTEGER modified "the browser's last-modified time"
+        TEXT job "the server's download sending it, or NULL"
+    }
+    jobs {
+        TEXT id PK
+        TEXT kind "import | torrent"
+        TEXT drive_id FK
+        BLOB setup_enc "what it was given, sealed with the drive's key"
+        BLOB state_enc "its progress, sealed with the drive's key"
+        INTEGER created_at
+    }
     drives ||--o{ nodes : "ON DELETE CASCADE"
+    nodes ||--o| uploads : "ON DELETE CASCADE"
+    drives ||--o{ jobs : "ON DELETE CASCADE"
     drives ||--o| webdav : "ON DELETE CASCADE"
     drives ||--o| music_library : "ON DELETE CASCADE"
     drives ||--o{ plays : "ON DELETE CASCADE"
@@ -229,6 +246,18 @@ Nothing in `chunks` points at them any more, but the snapshot in the
 channel may, so each is deleted only after a snapshot taken after it was
 replaced has been uploaded (`Storage.backup`).
 
+**`uploads`** has a row for each resumable upload not finished yet,
+written with its node by `start_upload` and deleted by `_finish`. With it
+and the upload's `chunks` rows, `cleanup_incomplete()` builds the upload
+again after a restart. A node in `uploading` without one was a
+single-request upload, and is purged. `job` is set when the server's own
+download sends it.
+
+**`jobs`** keeps the server's own downloads, links and torrents, until
+they finish, are cancelled or are dismissed, so a restart carries on with
+them (see [backend.md](backend.md#kept-jobs)). Both parts are sealed with
+the drive's key: a link can carry cookies. Snapshots leave the table out.
+
 **`music_library`** has a row for each drive with a music library: the
 folders it covers (`""` for the whole drive) and how tags are split, as JSON sealed with
 `DriveKeys.seal_music`, so even the chosen folders' ids don't show. The
@@ -288,7 +317,7 @@ stateDiagram-v2
     [*] --> uploading: upload() / start_upload()<br/>row inserted, name reserved
     uploading --> uploading: chunk stored<br/>(chunks row inserted right after the Telegram send)
     uploading --> ready: last chunk stored<br/>_finish() sets size, state
-    uploading --> [*]: cancelled, client gone (single-request upload),<br/>idle 1 h, or server restart<br/>→ _purge()
+    uploading --> [*]: cancelled, client gone (single-request upload),<br/>idle 1 h, or restart (single-request upload)<br/>→ _purge()
     ready --> [*]: deleted → _detach() then discard()
     ready --> ready: rename / move
 ```
@@ -302,8 +331,9 @@ Two ordering rules keep the database and the channel consistent:
 1. **When storing**, the Telegram message is sent first and the `chunks` row
    is written immediately after. A crash in between leaves at worst an
    orphaned, unreadable message in the channel, never a row pointing at
-   nothing. On restart, `cleanup_incomplete()` purges every node still in
-   `uploading`.
+   nothing. On restart, `cleanup_incomplete()` picks up every node still
+   in `uploading` that has an `uploads` row from the chunks it has, and
+   purges the rest.
 2. **When deleting**, `_detach()` removes the rows first (collecting the
    message references with a recursive CTE over the subtree) and the
    messages are deleted afterwards, in the background. A crash part-way
@@ -315,7 +345,7 @@ Two ordering rules keep the database and the channel consistent:
 |---|---|---|
 | The session, the unlocked vault key, unlocked drives | `Sessions._session` | Everyone logs in again |
 | The upload line every device shares | `UploadQueue` | Tabs report their uploads again (`resend`) |
-| Resumable upload progress (`UploadState`) | `Storage._uploads` | The `uploading` node is purged; the browser starts that file again |
+| Resumable upload progress (`UploadState`) | `Storage._uploads` | Nothing: built again from `uploads` and `chunks`; the browser resumes from `stored` |
 | Wrong-password counters | `LoginThrottle._fails` | Counters reset |
 | "Thumbnail could not be made" set | `Storage._thumb_failed` | One more attempt per image |
 | Thumbnails waiting for their pack | `Storage._thumb_queue` | Nothing: `resume_thumbnails()` finds them in the cache again |

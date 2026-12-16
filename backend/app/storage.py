@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -11,14 +13,18 @@ import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Callable
+from typing import AsyncIterator, Awaitable, Callable
 
 from . import crypto, db, thumbs
 from .chunkcache import DiskCache
-from .transport import BlobRef, Transport, Wait, on_wait
+from .transport import BACKGROUND, UPLOAD, BlobRef, Transport, Wait, labelled, on_wait, prioritized
 
 CHUNK_SIZE = 16 * 1024 * 1024  # plaintext bytes per Telegram message
 THUMB_PACK_BYTES = 4 * 1024 * 1024   # a pack of thumbnails: a few hundred, cheap to fetch whole
+#: Full packs of small files go out in the background; past this many packs'
+#: worth waiting, a new small file waits for them, and is refused while
+#: Telegram can't take them, rather than filling the disk.
+PACK_BACKLOG = 4
 THUMB_BACKLOG_GAP = 10.0       # seconds between full thumbnail packs, leaving Telegram's limit to uploads
 
 log = logging.getLogger("tgdrive.storage")
@@ -69,6 +75,20 @@ def read_snapshot_mark(path: str | None) -> tuple[str | None, bool]:
     except FileNotFoundError:
         return None, False
     return lines[0].strip() or None, "unsaved" in lines[1:]
+
+
+def newer_snapshot(pinned: str | None, mine: str) -> bool:
+    """Whether the pinned snapshot was stored after this database's own last
+    one, so by another server. Telegram's message ids only go up, so a
+    pinned one older than ours, or none, is a stale or tidied-up view of
+    the channel (Telegram can answer with the pin as it was a moment ago),
+    not another server's work. Ids that aren't numbers can only be told
+    apart."""
+    if pinned is None or pinned == mine:
+        return False
+    if pinned.isdigit() and mine.isdigit():
+        return int(pinned) > int(mine)
+    return True
 
 
 def write_snapshot_mark(path: str | None, sid: str | None, unsaved: bool = False) -> None:
@@ -124,8 +144,9 @@ class Entry:
 
 @dataclass
 class UploadState:
-    """A resumable upload in progress. Lives in memory: a restart discards
-    every unfinished upload (cleanup_incomplete), so nothing is lost by it.
+    """A resumable upload in progress. Lives in memory; the uploads table
+    keeps its size, so after a restart cleanup_incomplete builds it again
+    from the chunks stored, and the upload carries on from there.
 
     phase: 'idle'      nobody is sending
            'receiving' reading the next chunk from the client
@@ -134,8 +155,12 @@ class UploadState:
     size: int
     chunks: int            # how many the finished file has
     modified: int | None = None   # the client's last-modified time, to know the file again
+    job: str | None = None        # the server's own download sending it, if one is
     stored: int = 0        # bytes safely in the transport; resume from here
-    next_idx: int = 0
+    next_idx: int = 0      # chunks safely in the transport, from the start (all of `stored`)
+    #: Chunks stored past next_idx: several go at once, and one can finish
+    #: before an earlier one. A resumed upload skips them.
+    ahead: set[int] = field(default_factory=set)
     phase: str = "idle"
     wait: Wait | None = None
     wait_until: float = 0.0
@@ -208,6 +233,25 @@ FETCH_NEAR = 2 * 1024 * 1024
 #: once cost whole chunks: a player reads a little after each seek and goes
 #: away, and by then Telegram has sent much of what was asked.
 RANGE_WINDOW = 512 * 1024
+#: The largest window: a reader that stops early leaves at most this unread.
+RANGE_WINDOW_MAX = 8 * 1024 * 1024
+
+#: A download that has read this much in one request reads on, not around
+#: (a file being saved, a video playing): from then on the chunk after the
+#: one it is reading is fetched alongside, into the chunk cache, so the two
+#: downloads from Telegram overlap and there is no wait at the boundary.
+#: Less than this is a player looking around after a seek, which would
+#: waste the chunk ahead.
+READ_AHEAD_AFTER = 4 * 1024 * 1024
+
+
+class _Window:
+    """How much a ranged read asks for next, carried from one chunk to the
+    next by a reader going through them in order, so each chunk doesn't
+    start again at RANGE_WINDOW."""
+
+    def __init__(self) -> None:
+        self.size = RANGE_WINDOW
 
 
 class _Fetch:
@@ -290,6 +334,55 @@ async def iter_file(path: str, block: int = 1024 * 1024) -> AsyncIterator[bytes]
             yield data
 
 
+class _Sends:
+    """The chunks of one file being stored at once, each its own task: at
+    most `window`, so the next chunk is read (and encrypted) while earlier
+    ones are still on their way to Telegram. Holds window + 1 chunks in
+    memory at most, counting the one being read."""
+
+    def __init__(self, window: int):
+        self.window = max(1, window)
+        self.running: dict[asyncio.Future, int] = {}
+
+    def start(self, idx: int, send: Awaitable[None]) -> None:
+        self.running[asyncio.ensure_future(send)] = idx
+
+    @property
+    def full(self) -> bool:
+        return len(self.running) >= self.window
+
+    def collect(self) -> list[tuple[int, BaseException | None]]:
+        """The sends that have finished, as (chunk, its error or None)."""
+        out = []
+        for task in [t for t in self.running if t.done()]:
+            idx = self.running.pop(task)
+            out.append((idx, asyncio.CancelledError() if task.cancelled() else task.exception()))
+        return out
+
+    async def room(self) -> list[tuple[int, BaseException | None]]:
+        """Waits until another send can start; returns those that finished."""
+        if self.full:
+            await asyncio.wait(self.running, return_when=asyncio.FIRST_COMPLETED)
+        return self.collect()
+
+    async def settle(self) -> list[tuple[int, BaseException | None]]:
+        """Waits for every send still going, however each ends. If this
+        is cancelled meanwhile, so are they."""
+        try:
+            if self.running:
+                await asyncio.wait(self.running)
+        except BaseException:
+            await self.cancel()
+            raise
+        return self.collect()
+
+    async def cancel(self) -> None:
+        for task in self.running:
+            task.cancel()
+        await asyncio.gather(*self.running, return_exceptions=True)
+        self.running.clear()
+
+
 class Storage:
     """All database access happens on the event loop thread. Only pure crypto
     is pushed to worker threads, so the SQLite connection is never shared.
@@ -334,12 +427,14 @@ class Storage:
                  blob_cache_bytes: int = 0, pack_dir: str | None = None,
                  pack_max_file: int = 0, pack_wait: float = 5.0, thumb_pack_wait: float = 60.0,
                  reformat_on_read: bool = False, disk_cache: DiskCache | None = None,
-                 snapshot_mark: str | None = None):
+                 snapshot_mark: str | None = None, upload_parallel: int = 2):
         if crypto.sealed_size(2, chunk_size) > transport.max_blob_size:
             raise ValueError("chunk_size too large for this transport")
         self.conn = conn
         self.transport = transport
         self.chunk_size = chunk_size
+        #: Chunks of one file being sent at once (see _Sends).
+        self.upload_parallel = max(1, upload_parallel)
         self.backup_passphrase = backup_passphrase
         #: File holding the id of the last snapshot stored from this
         #: database. None: no check (tests, and a transport of its own).
@@ -350,6 +445,9 @@ class Storage:
         self._unsaved_noted = read_snapshot_mark(snapshot_mark)[1]
         #: The last conflict found, for the UI; None once a snapshot is stored.
         self.conflict: SnapshotConflict | None = None
+        #: Held while a snapshot is stored, until its id is in the mark: a
+        #: check then would see this server's own new snapshot as another's.
+        self._snapshotting = asyncio.Lock()
         self.thumb_dir = thumb_dir
         self.thumb_cache_bytes = thumb_cache_bytes
         self._thumb_total = 0
@@ -368,6 +466,9 @@ class Storage:
         self._thumb_gate = asyncio.Semaphore(2)  # decoding a large image takes a lot of memory
         self._thumb_locks: dict[str, asyncio.Lock] = {}
         self._uploads: dict[str, UploadState] = {}
+        self.resumed_uploads = 0   # how many cleanup_incomplete picked up again
+        #: Called with each drive opened (by password, recovery key or the vault).
+        self.on_drive_opened: list[Callable[[Drive], None]] = []
         self._thumb_failed: set[str] = set()
         self.blob_cache_bytes = blob_cache_bytes
         #: Keyed by (chat id, message id, where the chunk starts in the message).
@@ -398,6 +499,7 @@ class Storage:
         self._waiting: dict[str, _Waiting] = {}   # those, and any being sent right now
         self._pack_lock = asyncio.Lock()
         self._pack_timer: asyncio.Task | None = None
+        self._pack_drain: asyncio.Task | None = None
         self.thumb_pack_wait = thumb_pack_wait
         self._thumb_pack_limit = min(THUMB_PACK_BYTES, transport.max_blob_size)
         #: Cached thumbnails not in Telegram yet, oldest first: node id -> (generation, bytes).
@@ -408,6 +510,8 @@ class Storage:
         self._thumb_send_lock = asyncio.Lock()
         self._thumb_timer: asyncio.Task | None = None
         self._thumb_pack_fetches: dict[tuple[str, int], asyncio.Lock] = {}
+        #: The last snapshot stored, for the debug panel: when, how big, how long it took.
+        self.last_snapshot: dict | None = None
 
     async def _kdf(self, fn, *args):
         async with self._kdf_gate:
@@ -507,13 +611,18 @@ class Storage:
             raise Conflict(f"drive already exists: {name}") from None
         return Drive(drive_id, name, crypto.DriveKeys(master), password is not None), recovery_key
 
+    def drives_opened_by_vault(self, ids: set[str]) -> list[str]:
+        """The names of those of these drives that have no password of their own."""
+        return [r["name"] for r in self.conn.execute("SELECT id, name FROM drives WHERE mode = 'open'")
+                if r["id"] in ids]
+
     def open_drive(self, vault: crypto.VaultKeys, name: str) -> Drive:
         """Open a drive that has no password of its own."""
         row = self._drive_row(name)
         if row["mode"] != "open":
             raise StorageError("this drive has a password")
         master = vault.unwrap_open(row["id"], row["wrapped_key"])
-        return Drive(row["id"], row["name"], crypto.DriveKeys(master), protected=False)
+        return self._opened(Drive(row["id"], row["name"], crypto.DriveKeys(master), protected=False))
 
     async def unlock(self, vault: crypto.VaultKeys, name: str, password: str) -> Drive:
         row = self._drive_row(name)
@@ -529,14 +638,24 @@ class Storage:
             # Made before the vault existed: from now on it also needs the vault.
             await self.set_password(vault, drive, password)
             self.on_change()
-        return drive
+        return self._opened(drive)
 
     def unlock_with_recovery(self, name: str, recovery_key: str) -> Drive:
         row = self._drive_row(name)
         if row["recovery_wrapped_key"] is None:
             raise StorageError("this drive has no password, so it has no recovery key")
         master = crypto.unwrap_with_recovery(row["id"], recovery_key, row["recovery_wrapped_key"])
-        return Drive(row["id"], row["name"], crypto.DriveKeys(master))
+        return self._opened(Drive(row["id"], row["name"], crypto.DriveKeys(master)))
+
+    def _opened(self, drive: Drive) -> Drive:
+        """Tells those watching that a drive's key is at hand: the server's
+        own downloads in it carry on from before a restart."""
+        for watch in list(self.on_drive_opened):
+            try:
+                watch(drive)
+            except Exception:
+                log.warning("after opening drive %s", drive.name, exc_info=True)
+        return drive
 
     async def set_password(self, vault: crypto.VaultKeys, drive: Drive, new_password: str | None) -> str | None:
         """Adds, changes or (with None) removes the drive's password. Only the
@@ -653,7 +772,7 @@ class Storage:
     def list(self, drive: Drive, parent_id: str | None = None) -> list[Entry]:
         self._dir(drive, parent_id)
         rows = self.conn.execute(
-            "SELECT * FROM nodes WHERE drive_id = ? AND parent_id IS ? AND state = 'ready'",
+            "SELECT * FROM nodes WHERE drive_id = ? AND parent_id IS ? AND state = 'ready' AND trashed_at IS NULL",
             (drive.id, parent_id),
         ).fetchall()
         return sorted((self._entry(drive, r) for r in rows), key=lambda e: (e.kind != "dir", e.name.lower()))
@@ -700,14 +819,14 @@ class Storage:
             return [], 0
         rows = self.conn.execute(
             "SELECT id, parent_id, kind, name_enc, size, created_at FROM nodes "
-            "WHERE drive_id = ? AND state = 'ready'", (drive.id,)).fetchall()
-        if parent_id is not None:
-            children: dict[str | None, list[sqlite3.Row]] = {}
-            for r in rows:
-                children.setdefault(r["parent_id"], []).append(r)
-            rows = list(children.get(parent_id, ()))
-            for r in rows:  # grows as it goes, down to the last folder
-                rows += children.get(r["id"], ())
+            "WHERE drive_id = ? AND state = 'ready' AND trashed_at IS NULL", (drive.id,)).fetchall()
+        # Down from parent_id (or the top), so what is under a trashed folder is left out.
+        children: dict[str | None, list[sqlite3.Row]] = {}
+        for r in rows:
+            children.setdefault(r["parent_id"], []).append(r)
+        rows = list(children.get(parent_id, ()))
+        for r in rows:  # grows as it goes, down to the last folder
+            rows += children.get(r["id"], ())
         names = {r["id"]: drive.keys.decrypt_name(r["id"], r["name_enc"]) for r in rows}
         parents = {r["id"]: r["parent_id"] for r in rows}
         above = [(e.id, e.name) for e in self.path(drive, parent_id)]
@@ -744,8 +863,10 @@ class Storage:
 
     def _names_in(self, drive: Drive, parent_id: str | None) -> set[str]:
         # In-flight uploads count too, so two uploads can't claim one name.
+        # Trashed items don't: their names are free until they are restored.
         rows = self.conn.execute(
-            "SELECT id, name_enc FROM nodes WHERE drive_id = ? AND parent_id IS ?", (drive.id, parent_id))
+            "SELECT id, name_enc FROM nodes WHERE drive_id = ? AND parent_id IS ? AND trashed_at IS NULL",
+            (drive.id, parent_id))
         return {drive.keys.decrypt_name(r["id"], r["name_enc"]) for r in rows}
 
     def free_name(self, drive: Drive, parent_id: str | None, name: str) -> str:
@@ -883,23 +1004,46 @@ class Storage:
             )
         total = 0
         idx = 0
+        sends = _Sends(self.upload_parallel)
         try:
             async for data, final in _rechunk(source, self.chunk_size):
-                await self._store_chunk(file_key, node_id, idx, final, data)
+                for _, error in await sends.room():
+                    if error is not None:
+                        raise error
+                sends.start(idx, self._send_chunk(file_key, node_id, idx, final, data))
                 total += len(data)
                 idx += 1
+            for _, error in await sends.settle():
+                if error is not None:
+                    raise error
         except BaseException:
+            await sends.cancel()
             await self._purge(node_id)
             raise
         self._finish(node_id, total)
         return node_id
+
+    async def _send_chunk(self, file_key: bytes, node_id: str, idx: int, final: bool, data: bytes) -> None:
+        """_store_chunk, with its failures in the words callers act on:
+        Gone when the file was deleted meanwhile, TransportUnavailable
+        when Telegram gave up (try again later)."""
+        try:
+            await self._store_chunk(file_key, node_id, idx, final, data)
+        except sqlite3.IntegrityError:
+            raise Gone("upload was cancelled") from None   # the node was deleted under us
+        except StorageError:
+            raise
+        except Exception as e:
+            log.warning("storing chunk %d of %s failed", idx, node_id, exc_info=True)
+            raise TransportUnavailable(f"could not store the file in Telegram: {e}") from e
 
     async def _store_chunk(self, file_key: bytes, node_id: str, idx: int, final: bool, data: bytes) -> None:
         blob = await asyncio.to_thread(crypto.encrypt_segments, file_key, node_id, idx, final, data)
         if self.pack_max_file and idx == 0 and final and len(data) <= self.pack_max_file:
             await self._wait_for_pack(_Waiting(node_id, len(data), blob))
             return
-        ref = await self.transport.put(blob)
+        with labelled(kind="chunk", node=node_id, idx=idx):
+            ref = await self.transport.put(blob)
         # Recorded immediately, so a crash never leaves a blob we can't find.
         with self.conn:
             self.conn.execute(
@@ -911,6 +1055,7 @@ class Storage:
     def _finish(self, node_id: str, size: int) -> None:
         with self.conn:
             self.conn.execute("UPDATE nodes SET size = ?, state = 'ready' WHERE id = ?", (size, node_id))
+            self.conn.execute("DELETE FROM uploads WHERE node_id = ?", (node_id,))
         self.version += 1
 
     # --- packs --------------------------------------------------------------
@@ -920,9 +1065,14 @@ class Storage:
 
     async def _wait_for_pack(self, item: _Waiting) -> None:
         """Keeps a small file on local disk until it goes out in a pack. It
-        counts as stored from here on."""
-        if self._pack_bytes + len(item.blob) > self._pack_limit:
-            await self._send_pack()   # full: send it before starting the next
+        counts as stored from here on. A full pack is sent in the background,
+        so the upload that filled it doesn't wait for Telegram."""
+        backlog = PACK_BACKLOG * self._pack_limit
+        if self._pack_bytes > backlog:
+            self._drain_packs()
+            await asyncio.shield(self._pack_drain)
+            if self._pack_bytes > backlog:
+                raise TransportUnavailable("small files are waiting for Telegram, which isn't taking them")
         await asyncio.to_thread(_write_durably, self._waiting_path(item.node_id, item.format), item.blob)
         if not self.conn.execute("SELECT 1 FROM nodes WHERE id = ?", (item.node_id,)).fetchone():
             self._unlink_waiting(item.node_id)
@@ -930,7 +1080,24 @@ class Storage:
         self._pack.append(item)
         self._pack_bytes += len(item.blob)
         self._waiting[item.node_id] = item
+        if self._pack_bytes > self._pack_limit:
+            self._drain_packs()
         self._arm_pack_timer()
+
+    def _drain_packs(self) -> None:
+        """Starts sending full packs in the background, if that isn't going already."""
+        if self._pack_drain is None or self._pack_drain.done():
+            # A context of its own: not the upload's that happened to fill it,
+            # whose retries it would report.
+            self._pack_drain = asyncio.get_running_loop().create_task(
+                self._drain_full_packs(), context=contextvars.Context())
+
+    async def _drain_full_packs(self) -> None:
+        try:
+            while self._pack_bytes > self._pack_limit:
+                await self._send_pack()
+        except Exception:
+            log.warning("could not send a full pack of small files; will retry", exc_info=True)
 
     async def _send_pack(self) -> None:
         """Sends the oldest waiting files that fit in one message. When the
@@ -947,7 +1114,8 @@ class Storage:
             del self._pack[:take]
             self._pack_bytes -= total
             try:
-                ref = await self.transport.put(b"".join(i.blob for i in items))
+                with labelled(kind="pack", nodes=[i.node_id for i in items]), prioritized(UPLOAD):
+                    ref = await self.transport.put(b"".join(i.blob for i in items))
             except BaseException:
                 # Back to the front, less any deleted meanwhile.
                 self._pack[:0] = [i for i in items if self._waiting.get(i.node_id) is i]
@@ -1001,7 +1169,7 @@ class Storage:
         """Before shutting down: sends what is waiting. Anything that can't be
         sent stays in pack_dir (or the thumbnail cache) for resume_packs
         (or resume_thumbnails)."""
-        for timer in (self._pack_timer, self._thumb_timer):
+        for timer in (self._pack_timer, self._thumb_timer, self._pack_drain):
             if timer is not None:
                 timer.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1064,7 +1232,8 @@ class Storage:
     # from upload_state().stored. At most one chunk is ever sent twice.
 
     def start_upload(self, drive: Drive, parent_id: str | None, name: str, size: int,
-                     modified: int | None = None) -> str:
+                     modified: int | None = None, job: str | None = None) -> str:
+        """`job` is the id of the server's own download sending it, if one is."""
         if size < 0:
             raise StorageError("invalid size")
         self._check_target(drive, parent_id, name)
@@ -1077,7 +1246,9 @@ class Storage:
                 (node_id, drive.id, parent_id, drive.keys.encrypt_name(node_id, name),
                  wrapped, self.chunk_size, int(time.time())),
             )
-        self._uploads[node_id] = UploadState(size, max(1, -(-size // self.chunk_size)), modified)
+            self.conn.execute("INSERT INTO uploads (node_id, size, modified, job) VALUES (?, ?, ?, ?)",
+                              (node_id, size, modified, job))
+        self._uploads[node_id] = UploadState(size, max(1, -(-size // self.chunk_size)), modified, job=job)
         return node_id
 
     def find_upload(self, drive: Drive, parent_id: str | None, name: str, size: int,
@@ -1090,7 +1261,8 @@ class Storage:
             (drive.id, parent_id))
         for r in rows:
             state = self._uploads.get(r["id"])
-            if (state is not None and not state.gone and state.size == size and state.modified == modified
+            if (state is not None and not state.gone and state.job is None
+                    and state.size == size and state.modified == modified
                     and drive.keys.decrypt_name(r["id"], r["name_enc"]) == name):
                 return r["id"]
         return None
@@ -1104,8 +1276,8 @@ class Storage:
         found = []
         for r in rows:
             state = self._uploads.get(r["id"])
-            if state is None or state.gone:
-                continue   # a single-request upload, or one being purged
+            if state is None or state.gone or state.job is not None:
+                continue   # a single-request upload, one being purged, or the server's own
             found.append((r["id"], drive.keys.decrypt_name(r["id"], r["name_enc"]),
                           self.path(drive, r["parent_id"]), state))
         return found
@@ -1121,9 +1293,10 @@ class Storage:
         """`source` is the file from `offset` on. Bytes already stored are
         skipped, so an offset that is behind is fine. Stops at the end of
         `source`: a partial chunk at the end is dropped, to be sent again.
-        Returns whether the file is now complete."""
+        Up to upload_parallel chunks go to Telegram at once while the next
+        is read. Returns whether the file is now complete."""
         state = self.upload_state(drive, node_id)
-        # A dropped connection may still be finishing its chunk: wait for it.
+        # A dropped connection may still be finishing its chunks: wait for it.
         async with state.lock:
             if state.gone:
                 raise Gone("upload was cancelled")
@@ -1132,19 +1305,32 @@ class Storage:
             file_key = drive.keys.unwrap_file_key(node_id, self._node(drive, node_id)["wrapped_key"])
             skip = state.stored - offset
             buf = bytearray()
+            sends = _Sends(self.upload_parallel)
+            taken = state.next_idx   # the chunk buf starts at
             token = on_wait.set(state.waiting)
             try:
-                state.phase = "receiving"
-                await self._flush_upload(state, file_key, node_id, buf)
-                async for piece in source:
-                    state.touched = time.monotonic()
-                    if skip:
-                        cut = min(skip, len(piece))
-                        piece, skip = piece[cut:], skip - cut
-                    buf += piece
-                    if state.stored + len(buf) > state.size:
-                        raise StorageError("more data than the upload's size")
-                    await self._flush_upload(state, file_key, node_id, buf)
+                try:
+                    state.phase = "receiving"
+                    taken = await self._dispatch(state, sends, file_key, node_id, buf, taken)
+                    async for piece in source:
+                        state.touched = time.monotonic()
+                        if skip:
+                            cut = min(skip, len(piece))
+                            piece, skip = piece[cut:], skip - cut
+                        buf += piece
+                        if min(taken * self.chunk_size, state.size) + len(buf) > state.size:
+                            raise StorageError("more data than the upload's size")
+                        taken = await self._dispatch(state, sends, file_key, node_id, buf, taken)
+                except asyncio.CancelledError:
+                    await sends.cancel()
+                    raise
+                except BaseException:
+                    # The client went away, or a send failed: the others still
+                    # count, so a resume needn't send them again.
+                    self._landed(state, await sends.settle(), quiet=True)
+                    raise
+                state.phase = "storing"
+                self._landed(state, await sends.settle())
             finally:
                 on_wait.reset(token)
                 state.phase, state.wait = "idle", None
@@ -1155,25 +1341,49 @@ class Storage:
             self._uploads.pop(node_id, None)
             return True
 
-    async def _flush_upload(self, state: UploadState, file_key: bytes, node_id: str, buf: bytearray) -> None:
-        """Stores every whole chunk in buf (and the last one, which may be short or empty)."""
-        while state.next_idx < state.chunks:
-            take = min(self.chunk_size, state.size - state.stored)
-            if len(buf) < take:
-                return
-            data = bytes(buf[:take])
-            state.phase = "storing"
-            try:
-                await self._store_chunk(file_key, node_id, state.next_idx, state.next_idx == state.chunks - 1, data)
-            except sqlite3.IntegrityError:
-                raise Gone("upload was cancelled") from None   # the node was deleted under us
-            except Exception as e:
-                log.warning("storing chunk %d of %s failed", state.next_idx, node_id, exc_info=True)
-                raise TransportUnavailable(f"could not store the file in Telegram: {e}") from e
-            del buf[:take]
-            state.stored += take
+    def _chunk_length(self, state: UploadState, idx: int) -> int:
+        return min(self.chunk_size, state.size - idx * self.chunk_size)
+
+    async def _dispatch(self, state: UploadState, sends: _Sends, file_key: bytes, node_id: str,
+                        buf: bytearray, taken: int) -> int:
+        """Starts storing every whole chunk in buf (and the last one, which
+        may be short or empty), from chunk `taken`; returns the chunk buf
+        starts at now. Waits for room when `sends` is full."""
+        while taken < state.chunks:
+            length = self._chunk_length(state, taken)
+            if len(buf) < length:
+                break
+            data = bytes(buf[:length])
+            del buf[:length]
+            if taken not in state.ahead:   # stored by an earlier try already
+                if sends.full:
+                    state.phase = "storing"
+                self._landed(state, await sends.room())
+                state.phase = "receiving"
+                sends.start(taken, self._send_chunk(file_key, node_id, taken, taken == state.chunks - 1, data))
+            taken += 1
+        self._landed(state, sends.collect())
+        return taken
+
+    def _landed(self, state: UploadState, ended: list[tuple[int, BaseException | None]],
+                quiet: bool = False) -> None:
+        """Sends that have ended. Every one stored is recorded first, and
+        `stored` moves up past every chunk now stored without a gap; then
+        the first failure is raised, unless `quiet` (already on the way out
+        for another reason)."""
+        failed = None
+        for idx, error in ended:
+            if error is None:
+                state.ahead.add(idx)
+                state.wait = None
+            elif failed is None:
+                failed = error
+        while state.next_idx in state.ahead:
+            state.ahead.discard(state.next_idx)
+            state.stored += self._chunk_length(state, state.next_idx)
             state.next_idx += 1
-            state.phase, state.wait = "receiving", None
+        if failed is not None and not quiet:
+            raise failed
 
     async def cancel_upload(self, drive: Drive, node_id: str) -> None:
         state = self.upload_state(drive, node_id)
@@ -1182,9 +1392,12 @@ class Storage:
             await self._purge(node_id)
 
     async def expire_uploads(self, idle_seconds: float) -> int:
-        """Discards uploads nobody has sent to for `idle_seconds`."""
+        """Discards uploads nobody has sent to for `idle_seconds`, except
+        those of the server's own downloads still kept (see jobs)."""
         now = time.monotonic()
-        stale = [n for n, s in self._uploads.items() if not s.lock.locked() and now - s.touched > idle_seconds]
+        jobs = {r[0] for r in self.conn.execute("SELECT id FROM jobs")}
+        stale = [n for n, s in self._uploads.items()
+                 if not s.lock.locked() and now - s.touched > idle_seconds and s.job not in jobs]
         for node_id in stale:
             await self._purge(node_id)
         return len(stale)
@@ -1216,20 +1429,40 @@ class Storage:
             return
         first = start // cs
         last = max(first, (end - 1) // cs)
+        window = _Window()
+        read = 0
+        ahead = first   # the last chunk read or fetched ahead
         for idx in range(first, last + 1):
             base = idx * cs
             async with contextlib.aclosing(self._read_chunk(
                     drive, file_key, node_id, idx, idx == count - 1,
-                    max(start - base, 0), min(end - base, cs))) as pieces:
+                    max(start - base, 0), min(end - base, cs), window)) as pieces:
                 async for piece in pieces:
+                    read += len(piece)
+                    if ahead <= idx < last and read >= READ_AHEAD_AFTER:
+                        ahead = idx + 1
+                        self._read_ahead(node_id, ahead)
                     yield piece
 
     def _chunk_row(self, node_id: str, idx: int) -> sqlite3.Row | None:
         return self.conn.execute(
             "SELECT * FROM chunks WHERE node_id = ? AND idx = ?", (node_id, idx)).fetchone()
 
+    def _read_ahead(self, node_id: str, idx: int) -> None:
+        """Starts fetching chunk `idx` whole into the chunk cache for a reader
+        on its way there, if it isn't here or coming already and the cache
+        has room for it beside the chunk being read."""
+        row = self._chunk_row(node_id, idx)
+        if row is None:
+            return
+        key = (row["chat_id"], row["message_id"], row["pack_offset"] or 0)
+        sealed = crypto.sealed_size(row["format"], row["size"])
+        if self._has_blob(key) or key in self._fetches or self.blob_cache_bytes < 2 * sealed:
+            return
+        self._start_fetch(BlobRef(row["chat_id"], row["message_id"], row["file_id"]), key, sealed)
+
     async def _read_chunk(self, drive: Drive, file_key: bytes, node_id: str, idx: int, final: bool,
-                          lo: int, hi: int) -> AsyncIterator[bytes]:
+                          lo: int, hi: int, window: _Window | None = None) -> AsyncIterator[bytes]:
         """Bytes [lo, hi) of one chunk. Its row is read only now, so a chunk
         rewritten since the download began is read from its new message; and
         if the message goes away mid-read, the read carries on from the new
@@ -1240,7 +1473,8 @@ class Storage:
         retried = False
         while True:
             try:
-                async with contextlib.aclosing(self._read_chunk_from(drive, file_key, node_id, row, final, lo, hi)) as pieces:
+                async with contextlib.aclosing(
+                        self._read_chunk_from(drive, file_key, node_id, row, final, lo, hi, window)) as pieces:
                     async for piece in pieces:
                         lo += len(piece)
                         yield piece
@@ -1254,7 +1488,8 @@ class Storage:
                 row, retried = fresh, True
 
     async def _read_chunk_from(self, drive: Drive, file_key: bytes, node_id: str, row: sqlite3.Row,
-                               final: bool, lo: int, hi: int) -> AsyncIterator[bytes]:
+                               final: bool, lo: int, hi: int,
+                               window: _Window | None = None) -> AsyncIterator[bytes]:
         fmt, idx, packed = row["format"], row["idx"], row["pack_offset"] is not None
         ref = BlobRef(row["chat_id"], row["message_id"], row["file_id"])
         offset = row["pack_offset"] or 0
@@ -1291,9 +1526,9 @@ class Storage:
             if a < len(head):
                 # Its start was fetched ahead: that goes out at once, the rest streams in behind.
                 source = (_just(head[a:b]) if b <= len(head)
-                          else _chain(_just(head[a:]), self._windowed(ref, offset + len(head), offset + b)))
+                          else _chain(_just(head[a:]), self._windowed(ref, offset + len(head), offset + b, window)))
             else:
-                source = self._windowed(ref, offset + a, offset + b)
+                source = self._windowed(ref, offset + a, offset + b, window)
             if a == 0 and b == length and length <= self.blob_cache_bytes:
                 keep = []   # the whole chunk is coming anyway: keep it for the next reader
 
@@ -1318,16 +1553,18 @@ class Storage:
         if keep is not None:
             self._remember_blob(key, b"".join(keep))
 
-    async def _windowed(self, ref: BlobRef, start: int, end: int) -> AsyncIterator[bytes]:
+    async def _windowed(self, ref: BlobRef, start: int, end: int,
+                        window: _Window | None = None) -> AsyncIterator[bytes]:
         """Bytes [start, end) of the blob, asked of the transport a window at a
         time (see RANGE_WINDOW), the next only once the reader has taken the
-        last: a reader that stops early leaves at most one window unread."""
+        last: a reader that stops early leaves at most one window unread.
+        `window` carries the size reached on to the next chunk."""
         if not self.transport.ranges:   # it would fetch the whole blob for every window
             async with contextlib.aclosing(self.transport.stream(ref, start, end)) as pieces:
                 async for piece in pieces:
                     yield piece
             return
-        pos, size = start, RANGE_WINDOW
+        pos, size = start, window.size if window is not None else RANGE_WINDOW
         while pos < end:
             stop = min(pos + size, end)
             async with contextlib.aclosing(self.transport.stream(ref, pos, stop)) as pieces:
@@ -1336,7 +1573,9 @@ class Storage:
                     yield piece
             if pos < stop:
                 return   # came back short: the reader finds the chunk shorter than recorded
-            size *= 2
+            size = min(size * 2, RANGE_WINDOW_MAX)
+            if window is not None:
+                window.size = size
 
     # --- the chunk cache ------------------------------------------------------
     #
@@ -1472,6 +1711,11 @@ class Storage:
             fetch = self._start_fetch(ref, key, crypto.sealed_size(row["format"], row["size"]), persist=True)
             try:
                 await fetch.whole()
+                if fetch.task is not None:
+                    # Its bytes are here; wait for its write to disk too, so that
+                    # once this is done the file is all on disk. Shielded: the
+                    # fetch is shared and lands whoever stops waiting for it.
+                    await asyncio.shield(fetch.task)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1585,7 +1829,8 @@ class Storage:
         # json_each or sub, SQLite may otherwise scan the whole drive instead.
         return ("WITH RECURSIVE sub(id) AS (SELECT n.id FROM json_each(?) j CROSS JOIN nodes n "
                 "ON n.id = j.value AND n.drive_id = ? "
-                "UNION SELECT c.id FROM sub CROSS JOIN nodes c ON c.drive_id = ? AND c.parent_id = sub.id) ",
+                "UNION SELECT c.id FROM sub CROSS JOIN nodes c ON c.drive_id = ? AND c.parent_id = sub.id "
+                "WHERE c.trashed_at IS NULL) ",
                 "FROM sub CROSS JOIN nodes n ON n.id = sub.id "
                 "WHERE n.kind = 'file' AND n.state = 'ready'",
                 (json.dumps(node_ids), drive.id, drive.id))
@@ -1606,7 +1851,7 @@ class Storage:
                 UNION
                 SELECT c.id, c.kind, c.size, c.state FROM sub
                 CROSS JOIN nodes c ON c.drive_id = ? AND c.parent_id = sub.id
-                WHERE sub.kind = 'dir'
+                WHERE sub.kind = 'dir' AND c.trashed_at IS NULL
             )
             SELECT COUNT(*) FILTER (WHERE kind = 'file' AND state = 'ready') AS files,
                    COUNT(*) FILTER (WHERE kind = 'dir') AS folders,
@@ -1786,6 +2031,88 @@ class Storage:
         ]
         return out
 
+    def waiting_to_send(self) -> dict:
+        """What waits on this server's disk for Telegram: small files for
+        their pack (`sending`: in a pack going out now), and thumbnails."""
+        return {"files": len(self._waiting), "bytes": sum(len(i.blob) for i in self._waiting.values()),
+                "sending": len(self._waiting) - len(self._pack), "thumbs": len(self._thumb_queue)}
+
+    def drive_names(self) -> dict[str, str]:
+        """Every drive's name, by id."""
+        return {r["id"]: r["name"] for r in self.conn.execute("SELECT id, name FROM drives")}
+
+    def debug_stats(self) -> dict:
+        """What is in memory and waiting right now, for the debug panel. Reads
+        nothing from Telegram, and of the database only counts."""
+        now = time.monotonic()
+        disk = self.disk
+        caching = self._caching[0] if self._caching is not None and not self._caching[1].done() else None
+        return {
+            "chunk_size": self.chunk_size,
+            "max_blob": self.transport.max_blob_size,
+            "memory_cache": {"chunks": len(self._blobs), "bytes": self._blob_total, "limit": self.blob_cache_bytes,
+                             "heads": len(self._heads), "head_bytes": self._head_total},
+            "disk_cache": None if disk is None else {"chunks": len(disk._files), "bytes": disk.total,
+                                                     "limit": disk.limit},
+            "thumb_cache": {"bytes": self._thumb_total, "limit": self.thumb_cache_bytes,
+                            "waiting": len(self._thumb_queue)},
+            "fetching": len(self._fetches) + len(self._head_fetches),
+            "caching_file": caching,
+            "pack": {"files": len(self._pack), "bytes": self._pack_bytes, "limit": self._pack_limit,
+                     "sending": len(self._waiting) - len(self._pack)},
+            "background": len(self._background),
+            "reformat_queued": len(self._reformat_pending),
+            "retired": self.retired_count(),
+            "unsaved": self._unsaved,
+            "conflict": self.conflict is not None,
+            "snapshot": self.last_snapshot,
+            "uploads": [{"id": node_id, "size": st.size, "stored": st.stored, "chunk": st.next_idx,
+                         "chunks": st.chunks, "ahead": len(st.ahead), "phase": st.phase, "idle": now - st.touched,
+                         "wait": None if st.wait is None else {"reason": st.wait.reason, "retry_in": st.retry_in,
+                                                               "attempt": st.wait.attempt,
+                                                               "attempts": st.wait.attempts}}
+                        for node_id, st in self._uploads.items() if not st.gone],
+        }
+
+    def describe_messages(self, messages: set[tuple[str, int]]) -> dict[tuple[str, int], dict]:
+        """What each Telegram message holds: file chunks (node id, idx), or
+        thumbnails and preview sheets. Uses the by-message indexes."""
+        out: dict[tuple[str, int], dict] = {}
+        for chat_id, message_id in messages:
+            chunks = self.conn.execute(
+                "SELECT node_id, idx FROM chunks WHERE chat_id = ? AND message_id = ? LIMIT 50",
+                (str(chat_id), message_id)).fetchall()
+            if chunks:
+                out[(chat_id, message_id)] = {"kind": "pack" if len(chunks) > 1 else "chunk",
+                                              "nodes": [r["node_id"] for r in chunks], "idx": chunks[0]["idx"]}
+                continue
+            thumbs = self.conn.execute(
+                "SELECT (SELECT COUNT(*) FROM thumbs WHERE chat_id = ?1 AND message_id = ?2) + "
+                "(SELECT COUNT(*) FROM sheets WHERE chat_id = ?1 AND message_id = ?2)",
+                (str(chat_id), message_id)).fetchone()[0]
+            if thumbs:
+                out[(chat_id, message_id)] = {"kind": "thumbnails", "count": thumbs}
+        return out
+
+    def describe_nodes(self, drives: list[Drive], node_ids: set[str]) -> dict[str, dict]:
+        """Names of the given files, where their drive is among `drives` (the
+        ones unlocked); the rest by id only."""
+        by_id = {d.id: d for d in drives}
+        out: dict[str, dict] = {}
+        ids = list(node_ids)
+        for i in range(0, len(ids), 500):
+            batch = ids[i:i + 500]
+            rows = self.conn.execute(
+                f"SELECT id, drive_id, name_enc, size FROM nodes WHERE id IN ({','.join('?' * len(batch))})", batch)
+            for r in rows:
+                drive = by_id.get(r["drive_id"])
+                name = None
+                if drive is not None:
+                    with contextlib.suppress(Exception):
+                        name = drive.keys.decrypt_name(r["id"], r["name_enc"])
+                out[r["id"]] = {"name": name, "drive": drive.name if drive else None, "size": r["size"]}
+        return out
+
     def file_key(self, drive: Drive, node_id: str) -> bytes:
         return self._file_key(drive, node_id)
 
@@ -1869,7 +2196,8 @@ class Storage:
             if now is None or now["format"] != 1 or now["message_id"] != row["message_id"]:
                 return False
             blob = await asyncio.to_thread(crypto.encrypt_segments, file_key, node_id, row["idx"], final, data)
-            ref = await self.transport.put(blob)
+            with labelled(kind="rewrite", node=node_id, idx=row["idx"]), prioritized(BACKGROUND):
+                ref = await self.transport.put(blob)
             old = (row["chat_id"], row["message_id"])
             with self.conn:
                 swapped = self.conn.execute(
@@ -1957,7 +2285,8 @@ class Storage:
             if offset > self.transport.max_blob_size:   # only a pack near the limit grows past it
                 log.warning("pack %s/%s would be too large rewritten; left as it is", *pack)
                 return 0, failed
-            ref = await self.transport.put(b"".join(parts))
+            with labelled(kind="rewrite pack", nodes=list(keys)), prioritized(BACKGROUND):
+                ref = await self.transport.put(b"".join(parts))
             with self.conn:
                 moved = 0
                 for r, new_offset, length, fmt in plan:
@@ -2009,6 +2338,70 @@ class Storage:
         if self._background:
             await asyncio.gather(*self._background, return_exceptions=True)
 
+    # --- trash --------------------------------------------------------------
+
+    def trash(self, drive: Drive, node_ids: list[str]) -> None:
+        """Puts the items in the trash: they stay where they are, with what is
+        under them, but hidden, and their names are free for others."""
+        node_ids = list(dict.fromkeys(node_ids))
+        for node_id in node_ids:
+            self.stat(drive, node_id)
+        with self.conn:
+            self.conn.executemany(
+                "UPDATE nodes SET trashed_at = ? WHERE id = ? AND trashed_at IS NULL",
+                [(int(time.time()), n) for n in node_ids])
+        self.version += 1
+
+    def _in_trash(self, drive: Drive, node_id: str | None) -> bool:
+        """Whether the node or a folder above it is in the trash."""
+        while node_id is not None:
+            row = self._node(drive, node_id)
+            if row["trashed_at"] is not None:
+                return True
+            node_id = row["parent_id"]
+        return False
+
+    def trashed(self, drive: Drive) -> list[tuple[Entry, int, list[Entry]]]:
+        """What is in the trash, newest first: each item, when it was trashed,
+        and the folders it was in (which may be in the trash too)."""
+        rows = self.conn.execute(
+            "SELECT * FROM nodes WHERE drive_id = ? AND trashed_at IS NOT NULL AND state = 'ready' "
+            "ORDER BY trashed_at DESC", (drive.id,)).fetchall()
+        return [(self._entry(drive, r), r["trashed_at"], self.path(drive, r["parent_id"])) for r in rows]
+
+    def restore(self, drive: Drive, node_ids: list[str]) -> None:
+        """Takes the items out of the trash, back where they were, or to the
+        top of the drive if that folder is in the trash itself. One whose name
+        was taken meanwhile gets a free one ("name (2)")."""
+        for node_id in dict.fromkeys(node_ids):
+            row = self._node(drive, node_id)
+            if row["trashed_at"] is None:
+                continue
+            parent_id = row["parent_id"]
+            if self._in_trash(drive, parent_id):
+                parent_id = None
+            name = self.free_name(drive, parent_id, drive.keys.decrypt_name(node_id, row["name_enc"]))
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE nodes SET trashed_at = NULL, parent_id = ?, name_enc = ? WHERE id = ?",
+                    (parent_id, drive.keys.encrypt_name(node_id, name), node_id))
+        self.version += 1
+
+    def empty_trash(self, drive: Drive) -> list[BlobRef]:
+        """Deletes everything in the trash for good; returns the blobs to discard."""
+        rows = self.conn.execute(
+            "SELECT id FROM nodes WHERE drive_id = ? AND trashed_at IS NOT NULL", (drive.id,)).fetchall()
+        return self._detach([r["id"] for r in rows]) if rows else []
+
+    async def expire_trash(self, max_age_seconds: float) -> int:
+        """Deletes for good what has been in the trash, in any drive, longer than that."""
+        rows = self.conn.execute(
+            "SELECT id FROM nodes WHERE trashed_at IS NOT NULL AND trashed_at < ?",
+            (int(time.time() - max_age_seconds),)).fetchall()
+        if rows:
+            await self.discard(self._detach([r["id"] for r in rows]))
+        return len(rows)
+
     # --- deleting -----------------------------------------------------------
 
     def delete_nodes(self, drive: Drive, node_ids: list[str]) -> list[BlobRef]:
@@ -2022,11 +2415,38 @@ class Storage:
         await self.discard(self.delete_nodes(drive, [node_id]))
 
     async def cleanup_incomplete(self) -> int:
-        """Remove uploads that were cut off by a crash or restart."""
-        rows = self.conn.execute("SELECT id FROM nodes WHERE state = 'uploading'").fetchall()
+        """After a crash or restart: picks up every resumable upload again
+        from the chunks it has stored (see resumed_uploads), and removes the
+        rest, single-request uploads cut off part-way. Returns how many went."""
+        rows = self.conn.execute(
+            "SELECT n.id, n.chunk_size, u.size, u.modified, u.job FROM nodes n "
+            "LEFT JOIN uploads u ON u.node_id = n.id WHERE n.state = 'uploading'").fetchall()
+        removed = 0
         for r in rows:
-            await self._purge(r["id"])
-        return len(rows)
+            state = self._resumed_upload(r) if r["size"] is not None else None
+            if state is None:
+                await self._purge(r["id"])
+                removed += 1
+            elif state.next_idx == state.chunks:   # every chunk was stored: only the last step was left
+                self._finish(r["id"], state.size)
+            else:
+                self._uploads[r["id"]] = state
+        self.resumed_uploads = len(self._uploads)
+        return removed
+
+    def _resumed_upload(self, row) -> UploadState | None:
+        """The state of an upload from before the restart, or None when it
+        can't go on (the chunk size has been changed since)."""
+        size = row["size"]
+        if row["chunk_size"] != self.chunk_size:
+            return None
+        state = UploadState(size, max(1, -(-size // self.chunk_size)), row["modified"], job=row["job"])
+        for c in self.conn.execute("SELECT idx, size FROM chunks WHERE node_id = ?", (row["id"],)):
+            if not 0 <= c["idx"] < state.chunks or c["size"] != self._chunk_length(state, c["idx"]):
+                return None
+            state.ahead.add(c["idx"])
+        self._landed(state, [])
+        return state
 
     async def _purge(self, node_id: str) -> None:
         await self.discard(self._detach([node_id]))
@@ -2472,7 +2892,8 @@ class Storage:
                 total += len(blob)
             if not items:
                 return
-            ref = await self.transport.put(b"".join(blobs))
+            with labelled(kind="thumbnails", count=len(items)), prioritized(BACKGROUND):
+                ref = await self.transport.put(b"".join(blobs))
             # Not deleted or replaced while it was sent.
             sent = [(slot, offset, length) for slot, generation, offset, length in items
                     if self._thumb_queue.get(slot, (None,))[0] == generation]
@@ -2554,21 +2975,52 @@ class Storage:
         """The conflict `backup()` would refuse with, if any, also kept in
         `conflict`. A database with no mark yet (from before marks, or copied
         in by hand) has none: it takes the pinned snapshot as its own, as
-        servers did before."""
+        servers did before. While a snapshot is being stored, the last
+        answer stands: the channel and the mark disagree until it is done."""
+        if self._snapshotting.locked():
+            return self.conflict
+        async with self._snapshotting:
+            return await self._check_conflict()
+
+    async def _check_conflict(self) -> SnapshotConflict | None:
         mine = read_snapshot_mark(self.snapshot_mark)[0]
         if mine is None:
             self.conflict = None
             return None
         pinned = await self.transport.snapshot_id()
-        self.conflict = None if pinned == mine else SnapshotConflict(mine, pinned)
+        self.conflict = SnapshotConflict(mine, pinned) if newer_snapshot(pinned, mine) else None
         return self.conflict
+
+    async def _send_snapshot_parts(self, blob: bytes) -> list[tuple[BlobRef, int]]:
+        """A snapshot too big for one message goes out in parts first, as
+        ordinary messages; none when it fits. Each part is retired as soon as
+        it is sent: deleted once the snapshot after this one is up, as by then
+        nothing points at it (and if this one never makes it, sooner)."""
+        limit = self.transport.max_blob_size
+        if len(blob) <= limit:
+            return []
+        count = -(-len(blob) // limit)
+        parts = []
+        for i in range(count):
+            piece = blob[i * limit:(i + 1) * limit]
+            with labelled(kind="snapshot part", part=i + 1, parts=count):
+                ref = await self.transport.put(piece)
+            with self.conn:
+                self.conn.execute("INSERT INTO retired (chat_id, message_id, file_id) VALUES (?, ?, ?)",
+                                  (ref.chat_id, ref.message_id, ref.file_id))
+            parts.append((ref, len(piece)))
+        return parts
 
     async def backup(self, force: bool = False) -> int:
         """Stores a snapshot of the database. Refuses with SnapshotConflict
         if another server has stored one since this one last did, unless
         `force`."""
+        async with self._snapshotting:
+            return await self._backup(force)
+
+    async def _backup(self, force: bool) -> int:
         if not force:
-            conflict = await self.snapshot_conflict()
+            conflict = await self._check_conflict()
             if conflict:
                 raise conflict
         # The snapshot leaves out files not yet in Telegram, so send them
@@ -2581,16 +3033,62 @@ class Storage:
         # no await between the two, none can slip in unseen.
         retired_upto = self.conn.execute("SELECT MAX(id) FROM retired").fetchone()[0]
         covered = self._unsaved   # changes noted from here on aren't in this snapshot
-        blob = crypto.seal_snapshot(db.snapshot(self.conn), self.backup_passphrase)
-        if len(blob) > self.transport.max_blob_size:
-            raise StorageError("database snapshot is too large for a single message")
-        sid = await self.transport.put_snapshot(blob)
+        began = time.monotonic()
+        raw = db.snapshot_raw(self.conn)   # the copy is taken here, before any await
+        # Compressing (and with a passphrase, Argon2id) takes seconds on a big
+        # database: off the event loop, so streams and uploads don't stall.
+        passphrase = self.backup_passphrase
+        blob = await asyncio.to_thread(lambda: crypto.seal_snapshot(db.compress_snapshot(raw), passphrase))
+        raw_size = len(raw)
+        del raw
+        packed = time.monotonic()
+        parts = await self._send_snapshot_parts(blob)
+        sid = await self.transport.put_snapshot(
+            blob if not parts else _snapshot_manifest(blob, parts))
+        self.last_snapshot = {"at": time.time(), "raw": raw_size, "bytes": len(blob), "parts": max(1, len(parts)),
+                              "pack_seconds": packed - began, "send_seconds": time.monotonic() - packed}
         self._unsaved_noted = self._unsaved != covered
         write_snapshot_mark(self.snapshot_mark, sid, unsaved=self._unsaved_noted)
         self.conflict = None
         if retired_upto is not None:
             await self._delete_retired(retired_upto)
         return len(blob)
+
+
+#: The pinned snapshot is this and a manifest when the database is too big
+#: for one message: its parts are ordinary messages, listed in the manifest.
+#: (A snapshot that fits in one message is sealed bytes, as it always was.)
+SNAPSHOT_PARTS = b"TGDP"
+
+
+def _snapshot_manifest(blob: bytes, parts: list[tuple[BlobRef, int]]) -> bytes:
+    return SNAPSHOT_PARTS + json.dumps({
+        "v": 1, "size": len(blob), "sha256": hashlib.sha256(blob).hexdigest(),
+        "parts": [{"chat_id": ref.chat_id, "message_id": ref.message_id, "file_id": ref.file_id, "size": size}
+                  for ref, size in parts],
+    }).encode()
+
+
+async def read_snapshot(transport: Transport) -> tuple[bytes, list[BlobRef]] | None:
+    """The sealed snapshot pinned in the channel, put back together from its
+    parts if it has any, and those parts' messages. None if there is none."""
+    blob = await transport.get_snapshot()
+    if blob is None:
+        return None
+    if not blob.startswith(SNAPSHOT_PARTS):
+        return blob, []
+    manifest = json.loads(blob[len(SNAPSHOT_PARTS):])
+    refs = [BlobRef(str(p["chat_id"]), int(p["message_id"]), p["file_id"]) for p in manifest["parts"]]
+    pieces = []
+    for ref, part in zip(refs, manifest["parts"]):
+        piece = await transport.get(ref)
+        if len(piece) != part["size"]:
+            raise StorageError(f"snapshot part {ref.message_id} is {len(piece)} bytes, not {part['size']}")
+        pieces.append(piece)
+    whole = b"".join(pieces)
+    if len(whole) != manifest["size"] or hashlib.sha256(whole).hexdigest() != manifest["sha256"]:
+        raise StorageError("the snapshot's parts don't match its manifest")
+    return whole, refs
 
 
 async def restore_database(transport: Transport, db_path: str,
@@ -2600,10 +3098,21 @@ async def restore_database(transport: Transport, db_path: str,
     # names the older one and the next backup refuses, rather than
     # overwriting a snapshot this database has never seen.
     sid = await transport.snapshot_id()
-    blob = await transport.get_snapshot()
-    if blob is None or sid is None:
+    found = await read_snapshot(transport)
+    if found is None or sid is None:
         raise NoSnapshot("no snapshot found")
+    blob, parts = found
     db.restore(db_path, crypto.open_snapshot(blob, backup_passphrase), overwrite=overwrite)
+    if parts:
+        # The database here never sent these, so it doesn't know them: it is
+        # told to delete them once its own next snapshot has replaced them.
+        conn = sqlite3.connect(db_path)
+        try:
+            with conn:
+                conn.executemany("INSERT INTO retired (chat_id, message_id, file_id) VALUES (?, ?, ?)",
+                                 [(r.chat_id, r.message_id, r.file_id) for r in parts])
+        finally:
+            conn.close()
     write_snapshot_mark(snapshot_mark, sid)
 
 
@@ -2617,8 +3126,8 @@ async def catch_up(transport: Transport, db_path: str, backup_passphrase: str | 
     if mine is None:
         return "current", None   # no mark yet: nothing to compare with
     pinned = await transport.snapshot_id()
-    if pinned is None or pinned == mine:
-        return "current", None
+    if not newer_snapshot(pinned, mine):
+        return "current", None   # never an older one: that would lose what this database has
     if unsaved:
         return "conflict", SnapshotConflict(mine, pinned)
     await restore_database(transport, db_path, backup_passphrase, overwrite=True, snapshot_mark=snapshot_mark)
