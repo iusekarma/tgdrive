@@ -1,4 +1,4 @@
-import { LayoutGrid, List, X, type LucideIcon } from "lucide-react";
+import { Grid2x2, Grid3x3, LayoutGrid, List, RectangleHorizontal, Square, X, type LucideIcon } from "lucide-react";
 import {
   useEffect,
   useId,
@@ -155,6 +155,46 @@ export function ViewToggle({
       options={[
         { value: "list", label: "List view", Icon: List },
         { value: "grid", label: "Grid view", Icon: LayoutGrid },
+      ]}
+    />
+  );
+}
+
+export type TileSize = "small" | "medium" | "large" | "xlarge";
+const TILE_SIZES: TileSize[] = ["small", "medium", "large", "xlarge"];
+
+/** How big the grid's tiles are, remembered in this browser under `key`. */
+export function useSavedTileSize(key: string): [TileSize, (size: TileSize) => void] {
+  const [size, setSize] = useState<TileSize>(() => {
+    try {
+      const saved = localStorage.getItem(key) as TileSize | null;
+      return saved && TILE_SIZES.includes(saved) ? saved : "large";
+    } catch {
+      return "large";
+    }
+  });
+  function change(next: TileSize) {
+    setSize(next);
+    try {
+      localStorage.setItem(key, next);
+    } catch {
+      /* private mode: the choice just isn't remembered */
+    }
+  }
+  return [size, change];
+}
+
+export function TileSizeToggle({ size, onChange }: { size: TileSize; onChange: (size: TileSize) => void }) {
+  return (
+    <Segmented
+      label="Tile size"
+      value={size}
+      onChange={onChange}
+      options={[
+        { value: "small", label: "Small tiles", Icon: Grid3x3 },
+        { value: "medium", label: "Medium tiles", Icon: Grid2x2 },
+        { value: "large", label: "Large tiles", Icon: Square },
+        { value: "xlarge", label: "Extra large tiles", Icon: RectangleHorizontal },
       ]}
     />
   );

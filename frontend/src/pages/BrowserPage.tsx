@@ -50,7 +50,7 @@ import { DeleteMenuItem, Menu, MENU_ROW, MenuDivider, MenuItem } from "../compon
 import { Dock, Page, scrollToTop, Toast, Topbar } from "../components/shell";
 import { SortMenu } from "../components/SortMenu";
 import { Viewer } from "../components/viewer";
-import { Button, ErrorNote, ICON_BUTTON, useSavedView, ViewToggle } from "../components/ui";
+import { Button, ErrorNote, ICON_BUTTON, TileSizeToggle, useSavedTileSize, useSavedView, ViewToggle } from "../components/ui";
 import { LinksDialog } from "../components/LinksDialog";
 import { pickedFromInput, readDropped, useUploads, type Picked } from "../components/uploads";
 import { category, countCategories, type Category } from "../filters";
@@ -150,6 +150,7 @@ export default function BrowserPage() {
   /** The cards for adding files are in view, so the top bar needn't offer it too. */
   const [cardsInView, setCardsInView] = useState(true);
   const [view, changeView] = useSavedView("tgdrive.view");
+  const [tileSize, changeTileSize] = useSavedTileSize("tgdrive.tileSize");
   const [folderSort, setFolderSort] = useSavedSort();
   /** Search results come ranked by relevance (null) unless a sort is picked; that choice lasts the search. */
   const [searchSort, setSearchSort] = useState<Sort | null>(null);
@@ -1285,6 +1286,7 @@ export default function BrowserPage() {
                 }}
               />
               <SortMenu sort={sort} onChange={changeSort} relevance={searching} onRelevance={() => setSearchSort(null)} />
+              {view === "grid" && <TileSizeToggle size={tileSize} onChange={changeTileSize} />}
               <ViewToggle view={view} onChange={changeView} />
             </div>
           )}
@@ -1311,7 +1313,7 @@ export default function BrowserPage() {
             />
           )}
 
-          {entries.length > 0 && view === "grid" && <GridView {...listingProps} />}
+          {entries.length > 0 && view === "grid" && <GridView {...listingProps} size={tileSize} />}
         </main>
 
         <Dock>
