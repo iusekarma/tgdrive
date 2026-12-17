@@ -729,8 +729,173 @@ class TelegramStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(got, blob[100:20_100])
         self.assertEqual(calls["ranges"], [(100, 20_099), (1100, 20_099)])   # picked up where it stopped
         self.assertEqual(await t.get_range(ref, 0, 10), blob[:10])
-        self.assertEqual(calls["getFile"], 2)   # once more after the failure, then the link is reused
+        self.assertEqual(calls["getFile"], 1)   # a dropped connection keeps the link, and it is reused
         await t.close()
+
+    async def _run(self, handler, start=0, end=4000):
+        """Streams [start, end) with sleeps recorded, not slept, and the waits reported."""
+        from app.transport import base
+        t = self.make(handler)
+        waits, sleeps = [], []
+        base.wait_watchers.append(waits.append)
+
+        async def sleep(s):
+            sleeps.append(s)
+        try:
+            with mock.patch("app.transport.telegram.asyncio.sleep", sleep):
+                got = b"".join([p async for p in t.stream(BlobRef("-100", 1, "f"), start, end)])
+        finally:
+            base.wait_watchers.remove(waits.append)
+            await t.close()
+        return got, waits, sleeps
+
+    @staticmethod
+    def _get_file(request, calls=None):
+        if calls is not None:
+            calls["getFile"] += 1
+        return httpx.Response(200, json={"ok": True, "result": {"file_path": "documents/x.bin"}})
+
+    async def test_dropped_connection_retries_at_once(self):
+        blob = os.urandom(5000)
+        tries = {"n": 0}
+
+        def handler(request: httpx.Request):
+            if request.url.path.endswith("/getFile"):
+                return self._get_file(request)
+            tries["n"] += 1
+            if tries["n"] <= 2:   # a stale kept-alive connection, then once more at the same place
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            return httpx.Response(206, content=blob[:4000])
+
+        got, waits, sleeps = await self._run(handler)
+        self.assertEqual(got, blob[:4000])
+        self.assertEqual([(w.reason, w.seconds) for w in waits], [("unreachable", 0.0), ("unreachable", 1.0)])
+        self.assertIn("RemoteProtocolError", waits[0].error)
+        self.assertEqual(sleeps, [1.0])   # the first retry didn't wait
+
+    async def test_429_waits_as_told_and_holds_others(self):
+        blob = os.urandom(5000)
+        tries = {"n": 0}
+
+        def handler(request: httpx.Request):
+            if request.url.path.endswith("/getFile"):
+                return self._get_file(request)
+            tries["n"] += 1
+            if tries["n"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "7"})
+            return httpx.Response(206, content=blob[:4000])
+
+        got, waits, sleeps = await self._run(handler)
+        self.assertEqual(got, blob[:4000])
+        self.assertEqual([(w.reason, w.seconds, w.error) for w in waits], [("rate_limited", 7.5, "HTTP 429")])
+        self.assertEqual(sleeps, [7.5])
+
+    async def test_429_retry_after_in_body(self):
+        tries = {"n": 0}
+
+        def handler(request: httpx.Request):
+            if request.url.path.endswith("/getFile"):
+                return self._get_file(request)
+            tries["n"] += 1
+            if tries["n"] == 1:
+                return httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 3}})
+            return httpx.Response(206, content=b"x" * 10)
+
+        _, waits, _ = await self._run(handler, 0, 10)
+        self.assertEqual(waits[0].seconds, 3.5)
+
+    async def test_http_error_gets_a_fresh_link(self):
+        calls = {"getFile": 0}
+        tries = {"n": 0}
+
+        def handler(request: httpx.Request):
+            if request.url.path.endswith("/getFile"):
+                return self._get_file(request, calls)
+            tries["n"] += 1
+            if tries["n"] == 1:
+                return httpx.Response(404)
+            if tries["n"] == 2:
+                return httpx.Response(502)
+            return httpx.Response(206, content=b"y" * 10)
+
+        got, waits, sleeps = await self._run(handler, 0, 10)
+        self.assertEqual(got, b"y" * 10)
+        self.assertEqual([(w.reason, w.error) for w in waits], [("server_error", "HTTP 404"), ("server_error", "HTTP 502")])
+        self.assertEqual(sleeps, [1.0, 2.0])
+        self.assertEqual(calls["getFile"], 2)   # a new link after the 404, not after the 502
+
+    async def _get_whole(self, handler, t=None):
+        """get() of a whole message, with sleeps recorded and waits reported."""
+        from app.transport import base
+        t = t or self.make(handler)
+        waits, sleeps = [], []
+        base.wait_watchers.append(waits.append)
+
+        async def sleep(s):
+            sleeps.append(s)
+        try:
+            with mock.patch("app.transport.telegram.asyncio.sleep", sleep):
+                got = await t.get(BlobRef("-100", 1, "f"))
+        finally:
+            base.wait_watchers.remove(waits.append)
+            await t.close()
+        return got, waits, sleeps
+
+    async def test_whole_download_dropped_connection(self):
+        blob = os.urandom(3000)
+        calls = {"getFile": 0}
+        tries = {"n": 0}
+
+        def handler(request: httpx.Request):
+            if request.url.path.endswith("/getFile"):
+                return self._get_file(request, calls)
+            tries["n"] += 1
+            if tries["n"] <= 2:
+                raise httpx.ReadError("connection reset")
+            return httpx.Response(200, content=blob)
+
+        got, waits, sleeps = await self._get_whole(handler)
+        self.assertEqual(got, blob)
+        self.assertEqual([(w.reason, w.seconds) for w in waits], [("unreachable", 0.0), ("unreachable", 1.0)])
+        self.assertIn("ReadError", waits[0].error)
+        self.assertEqual(sleeps, [1.0])
+        self.assertEqual(calls["getFile"], 1)   # the link is kept through dropped connections
+
+    async def test_whole_download_429_and_404(self):
+        blob = os.urandom(3000)
+        calls = {"getFile": 0}
+        tries = {"n": 0}
+
+        def handler(request: httpx.Request):
+            if request.url.path.endswith("/getFile"):
+                return self._get_file(request, calls)
+            tries["n"] += 1
+            if tries["n"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "4"})
+            if tries["n"] == 2:
+                return httpx.Response(404)
+            return httpx.Response(200, content=blob)
+
+        got, waits, sleeps = await self._get_whole(handler)
+        self.assertEqual(got, blob)
+        self.assertEqual([(w.reason, w.seconds, w.error) for w in waits],
+                         [("rate_limited", 4.5, "HTTP 429"), ("server_error", 1.0, "HTTP 404")])
+        self.assertEqual(sleeps, [4.5, 1.0])
+        self.assertEqual(calls["getFile"], 2)   # a new link after the 404 only
+
+    async def test_429_holds_other_downloads(self):
+        def handler(request: httpx.Request):
+            if request.url.path.endswith("/getFile"):
+                return self._get_file(request)
+            return httpx.Response(200, content=b"z" * 10)
+
+        t = self.make(handler)
+        t._files_after = time.monotonic() + 30   # another download got a 429
+        got, waits, sleeps = await self._get_whole(handler, t)
+        self.assertEqual(got, b"z" * 10)
+        self.assertEqual([(w.reason, w.error) for w in waits], [("rate_limited", "held by another 429")])
+        self.assertEqual(len(sleeps), 1)
+        self.assertGreater(sleeps[0], 29)
 
     async def test_range_ignored(self):
         blob = os.urandom(5000)
