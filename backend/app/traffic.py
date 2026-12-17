@@ -109,7 +109,8 @@ class Traffic:
 
     def note_wait(self, wait: Wait) -> None:
         self.waits.append({"at": time.time(), "reason": wait.reason, "seconds": wait.seconds,
-                           "attempt": wait.attempt, "attempts": wait.attempts, "what": put_label.get()})
+                           "attempt": wait.attempt, "attempts": wait.attempts, "error": wait.error,
+                           "what": put_label.get()})
 
     def watch_waits(self) -> None:
         if self.note_wait not in wait_watchers:

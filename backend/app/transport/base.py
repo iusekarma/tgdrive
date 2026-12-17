@@ -24,6 +24,7 @@ class Wait:
     seconds: float
     attempt: int   # the attempt that just failed, from 1
     attempts: int  # how many it makes before giving up
+    error: str = ""   # what went wrong, for the debug panel: an exception or an HTTP status
 
 
 #: Set by whoever awaits a transport call and wants to hear about its retries.

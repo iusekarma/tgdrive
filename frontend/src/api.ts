@@ -187,7 +187,7 @@ export type DebugTransfer = {
   /** "stopped": the reader went away first, which is no failure. */
   error: string | null;
 };
-export type DebugWait = { at: number; reason: string; seconds: number; attempt: number; attempts: number; what: DebugTransfer["what"] };
+export type DebugWait = { at: number; reason: string; seconds: number; attempt: number; attempts: number; error?: string; what: DebugTransfer["what"] };
 export type DebugUpload = {
   id: string; size: number; stored: number; chunk: number; chunks: number; ahead: number; phase: string; idle: number;
   wait: { reason: string; retry_in: number; attempt: number; attempts: number } | null;

@@ -96,11 +96,12 @@ function Activity({ d, rates }: { d: DebugActivity; rates: { up: number; down: n
 
       {d.waits.length > 0 && (
         <Section title="Retries Telegram asked for" aside="newest first">
-          <Table head={["When", "Why", "Waited", "Attempt", "Of"]}>
+          <Table head={["When", "Why", "Error", "Waited", "Attempt", "Of"]}>
             {d.waits.map((w, i) => (
               <tr key={i}>
                 <Td>{ago(d.now - w.at)}</Td>
                 <Td>{w.reason.replace("_", " ")}</Td>
+                <Td mono>{w.error || "—"}</Td>
                 <Td>{w.seconds.toFixed(1)} s</Td>
                 <Td>{w.attempt} of {w.attempts}</Td>
                 <Td>{w.what ? describe(w.what, name) : "a read or other call"}</Td>
