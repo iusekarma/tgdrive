@@ -20,6 +20,7 @@ import { dropWarmVideo, warmVideo } from "../player/bytes";
 import { sidecarTag } from "../player/subtitles";
 import { EntryDetails, KindIcon } from "./details";
 import { fade, useIdle } from "./idle";
+import { ImageView } from "./ImageView";
 import { Loading } from "./loading";
 import { Menu, MenuDivider, MenuHeading, MenuItem } from "./menu";
 import { VideoPlayer, type SubtitleFile } from "./player";
@@ -613,7 +614,7 @@ function ZipFile({ drive, archive, item, back }: { drive: string; archive: Entry
   else if (file.data.text !== null) body = <TextBody name={name} text={file.data.text} cut={item.size > TEXT_PREVIEW_LIMIT} />;
   else if (kind === "pdf") body = <iframe src={src} title={name} className="h-full w-full bg-white" />;
   else if (kind === "audio") body = <audio src={src} controls autoPlay className="w-[min(32rem,90%)]" />;
-  else if (kind === "image") body = <img src={src} alt={name} className="block h-full w-full object-contain" draggable={false} />;
+  else if (kind === "image") body = <ImageView key={src} src={src} alt={name} />;
   else body = <Unplayable what="file" />;
 
   return (
@@ -1759,10 +1760,10 @@ function Stage({
       return converted ? <Loading label="Converting…" /> : <Loading loaded={file.loaded} total={entry.size} />;
     }
     return (
-      <img
+      <ImageView
         src={file.src}
         alt={entry.name}
-        className="h-full w-full object-contain"
+        idle={idle}
         onError={() => setFailed(true)}
         onLoad={(e) => {
           const img = e.currentTarget;

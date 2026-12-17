@@ -22,13 +22,13 @@ import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } fro
 import { KindIcon } from "./details";
 import { scrollToRow, useVisibleRows } from "./rows";
 import { SheetFrame } from "./SheetFrame";
-import { ICON_BUTTON } from "./ui";
+import { ICON_BUTTON, type TileSize } from "./ui";
 
 /** A row scrolled straight past doesn't ask for its thumbnail. */
 const THUMB_DELAY = 100;
 
 /** Fetched once it has been in view for a moment, a few at a time; an icon until then or if there is none. */
-function Thumb({ drive, entry, large = false }: { drive: string; entry: Entry; large?: boolean }) {
+function Thumb({ drive, entry, large = false, size = "large" }: { drive: string; entry: Entry; large?: boolean; size?: TileSize }) {
   const wanted = hasThumbnail(entry);
   const [url, setUrl] = useState<string | null | undefined>(() => (wanted ? cachedThumbnail(drive, entry.id) : null));
   const version = useThumbnailVersion(drive, entry.id);
@@ -53,10 +53,10 @@ function Thumb({ drive, entry, large = false }: { drive: string; entry: Entry; l
       {url ? (
         <>
           <img src={url} alt="" className="h-full w-full object-contain" draggable={false} />
-          <KindBadge entry={entry} large={large} />
+          <KindBadge entry={entry} large={large && size !== "small"} />
         </>
       ) : (
-        <KindIcon entry={entry} size={large ? 38 : 17} className="shrink-0" />
+        <KindIcon entry={entry} size={large ? (size === "small" ? 26 : size === "medium" ? 32 : size === "xlarge" ? 48 : 38) : 17} className="shrink-0" />
       )}
       {large && entry.sheet && canSheet(entry) && <Scrub drive={drive} entry={entry} />}
     </span>
@@ -443,9 +443,14 @@ export function ListView({
   );
 }
 
-/** Both grids share their columns, so folders line up with the files below them. */
-const GRID =
-  "grid grid-cols-[repeat(auto-fill,minmax(8.75rem,1fr))] gap-3 @3xl:grid-cols-[repeat(auto-fill,minmax(12.5rem,1fr))]";
+/** Both grids share their columns, so folders line up with the files below them. Thumbnails are made
+ * 320px across, so even the largest tiles stay about that size. */
+const GRID: Record<TileSize, string> = {
+  small: "grid grid-cols-[repeat(auto-fill,minmax(5.5rem,1fr))] gap-2 @3xl:grid-cols-[repeat(auto-fill,minmax(7.5rem,1fr))]",
+  medium: "grid grid-cols-[repeat(auto-fill,minmax(7rem,1fr))] gap-2.5 @3xl:grid-cols-[repeat(auto-fill,minmax(9.75rem,1fr))]",
+  large: "grid grid-cols-[repeat(auto-fill,minmax(8.75rem,1fr))] gap-3 @3xl:grid-cols-[repeat(auto-fill,minmax(12.5rem,1fr))]",
+  xlarge: "grid grid-cols-[repeat(auto-fill,minmax(12rem,1fr))] gap-4 @3xl:grid-cols-[repeat(auto-fill,minmax(17rem,1fr))]",
+};
 
 /** How a grid is laid out now: its columns, how tall a tile is (they all are the
  * same), and from the top of one row to the top of the next. */
@@ -462,10 +467,12 @@ function gridShape(grid: HTMLElement): { columns: number; height: number; stride
 /** A grid of which only the rows in or near view are drawn. */
 function Grid({
   grid,
+  size,
   count,
   children,
 }: {
   grid: RefObject<HTMLUListElement | null>;
+  size: TileSize;
   count: number;
   children: (from: number, to: number) => ReactNode;
 }) {
@@ -483,14 +490,14 @@ function Grid({
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [grid]);
+  }, [grid, size]);
 
   const rows = Math.ceil(count / columns);
   const { from, to } = useVisibleRows(grid, rows, stride);
   return (
     <ul
       ref={grid}
-      className={`${GRID} [overflow-anchor:none]`}
+      className={`${GRID[size]} [overflow-anchor:none]`}
       style={{ paddingTop: from * stride, paddingBottom: (rows - to) * stride }}
     >
       {children(from * columns, Math.min(to * columns, count))}
@@ -499,7 +506,7 @@ function Grid({
 }
 
 /** Leading folders are small tiles, a name each; everything after them gets a picture. */
-export function GridView(props: ListingProps) {
+export function GridView({ size = "large", ...props }: ListingProps & { size?: TileSize }) {
   const { handle, entries, selected } = props;
   const firstOther = entries.findIndex((e) => e.kind !== "dir");
   const folders = firstOther < 0 ? entries.length : firstOther;
@@ -538,7 +545,7 @@ export function GridView(props: ListingProps) {
   return (
     <div className="space-y-5 pt-3">
       {folders > 0 && (
-        <Grid key="folders" grid={folderGrid} count={folders}>
+        <Grid key="folders" grid={folderGrid} size={size} count={folders}>
           {(from, to) =>
             entries
               .slice(from, to)
@@ -549,12 +556,12 @@ export function GridView(props: ListingProps) {
         </Grid>
       )}
       {folders < entries.length && (
-        <Grid key="files" grid={fileGrid} count={entries.length - folders}>
+        <Grid key="files" grid={fileGrid} size={size} count={entries.length - folders}>
           {(from, to) =>
             entries
               .slice(folders + from, folders + to)
               .map((entry, n) => (
-                <Tile key={entry.id} {...props} entry={entry} index={folders + from + n} selecting={selecting} />
+                <Tile key={entry.id} {...props} entry={entry} index={folders + from + n} selecting={selecting} size={size} />
               ))
           }
         </Grid>
@@ -607,8 +614,10 @@ function FolderTile({ drive, entries, entry, index, selecting, selected, cursor,
   );
 }
 
-function Tile({ drive, entries, entry, index, selecting, selected, cursor, claimClick, onToggle, onPreview, locationOf, menu }: TileProps) {
+function Tile({ drive, entries, entry, index, selecting, selected, cursor, claimClick, onToggle, onPreview, locationOf, menu, size }: TileProps & { size: TileSize }) {
   const isSelected = selected.has(entry.id);
+  // Too narrow for the menu beside the name: it sits on the picture, and the name goes alone.
+  const small = size === "small";
   return (
     <li
       data-entry={entry.id}
@@ -624,18 +633,26 @@ function Tile({ drive, entries, entry, index, selecting, selected, cursor, claim
         onPreview={() => onPreview(entry)}
         className="block w-full rounded-xl"
       >
-        <Thumb drive={drive} entry={entry} large />
-        <span className="block py-2 pl-3 pr-10">
-          <span className="block truncate text-[13px]">{entry.name}</span>
-          <span className="block truncate text-xs text-muted">
-            {locationOf(entry) ?? (entry.kind === "file" ? formatSize(entry.size) : "Folder")}
-          </span>
+        <Thumb drive={drive} entry={entry} large size={size} />
+        <span className={`block ${small ? "px-2 py-1.5" : size === "medium" ? "py-1.5 pl-2.5 pr-9" : "py-2 pl-3 pr-10"}`}>
+          <span className={`block truncate ${small ? "text-xs" : "text-[13px]"}`}>{entry.name}</span>
+          {!small && (
+            <span className="block truncate text-xs text-muted">
+              {locationOf(entry) ?? (entry.kind === "file" ? formatSize(entry.size) : "Folder")}
+            </span>
+          )}
         </span>
       </Opener>
-      <span className={`absolute left-2 top-2 flex rounded-md bg-surface/90 p-1 shadow-sm ${selecting ? "" : ON_HOVER}`}>
+      <span className={`absolute flex rounded-md bg-surface/90 shadow-sm ${small ? "left-1.5 top-1.5 p-0.5" : "left-2 top-2 p-1"} ${selecting ? "" : ON_HOVER}`}>
         <SelectBox entry={entry} checked={isSelected} onToggle={(range) => onToggle(index, range)} />
       </span>
-      <span className="absolute bottom-2.5 right-1.5">{menu(entry)}</span>
+      {small ? (
+        <span className={`absolute right-1 top-1 flex rounded-md bg-surface/90 shadow-sm ${ON_HOVER} has-[[aria-expanded=true]]:opacity-100`}>
+          {menu(entry)}
+        </span>
+      ) : (
+        <span className={`absolute right-1.5 ${size === "medium" ? "bottom-2" : "bottom-2.5"}`}>{menu(entry)}</span>
+      )}
     </li>
   );
 }
