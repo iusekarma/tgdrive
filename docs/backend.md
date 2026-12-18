@@ -580,11 +580,40 @@ read bump the version too, so new dates show. `page()` reads the rows of
 just the page asked for, so names, stars and thumbnails are always current.
 `months()` counts per month for the headings.
 
+Folders can be hidden from the gallery (`gallery_settings`, sealed with
+`DriveKeys.seal_gallery`): `Item.hidden` marks what is in one, at any
+depth. The timeline leaves them out; an album's page and a folder's own
+page don't. `folders()` lists every folder with photos or videos right in
+it (`"root"` for the top of the drive), with its count, newest file as the
+cover, and whether it is hidden; `select(folder=...)` is what is right in
+one folder, not in the folders inside it.
+
+`select(starred=True)` keeps what is starred, or in a starred folder at any
+depth (`_under`); on the timeline that includes hidden folders, as an album
+does. Stars are read at each request, so starring needs no rebuild.
+
+`Item.undated` marks a file whose date isn't when it was taken and that
+hasn't been read for one (`dated` in its details).
+
 Albums (`albums`, `album_items`) hold photos and videos only: `add()`
 leaves out anything else and says how many were new. The name is sealed
 with `DriveKeys.seal_album`. `albums()` counts only what the index has, so
 items in the trash aren't counted; the cover is the one chosen, else the
 newest.
+
+## photodates.py
+
+Reads when photos and videos were taken, on the server, in the background:
+`DateScanner` is the music `TagScanner` (one job per drive in memory, three
+files at a time, paused on a Telegram failure, held with other background
+work, listed in Tasks as `dates`) with another `read`. A photo's date is
+`thumbs.describe` of its first 256 KB, where a JPEG keeps its EXIF; one with
+no date there is read whole, up to 32 MB (HEIC, PNG and WebP may keep it
+anywhere). An MP4 or MOV video's is its `mvhd` creation time (UTC, from
+1904): the top-level box headers are read one by one until `moov`, so a
+video with `moov` at its end costs a few small reads, not the whole file.
+Either way the details get `dated: 1`, so a file with no date in it isn't
+read again. `POST /gallery/dates` with no ids queues every undated file.
 
 ## music/
 
@@ -1216,6 +1245,9 @@ The FastAPI application. Sections in the file:
    `^[A-Za-z0-9][A-Za-z0-9 _.-]*$`; new passwords are at least 8 characters.
 2. **Dependencies**: `get_store`, `get_session`, `unlocked_vault`,
    `unlocked_drive` (see [architecture.md](architecture.md#request-handling)),
+   all `async`, as every route is: the one database connection isn't safe
+   to use from two threads at once, and FastAPI runs a plain `def`
+   dependency in a worker thread (`tests/test_threads.py` checks it),
    `_session_for` (creates the session and sets the cookie on first
    unlock), `_throttled` (password check with backoff), `_changed` (mark
    for backup), `_discard_later` (delete Telegram messages in a background

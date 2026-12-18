@@ -1,7 +1,11 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  CalendarClock,
   Check,
   ChevronLeft,
+  Eye,
+  EyeOff,
+  Folder,
   FolderInput,
   Image as ImageIcon,
   ImageOff,
@@ -18,14 +22,18 @@ import {
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
-import { api, ApiError, type PhotoAlbum, type Entry, type GalleryEntry } from "../api";
-import { AddToAlbumDialog, albumsKey, countText, DeleteAlbumDialog, Picture } from "../components/albums";
+import { api, ApiError, type PhotoAlbum, type Entry, type GalleryEntry, type GalleryFolder } from "../api";
+import {
+  AddToAlbumDialog, albumsKey, countText, DeleteAlbumDialog, foldersKey, hiddenKey, Picture, useHideFolder,
+} from "../components/albums";
 import { NameDialog } from "../components/fileDialogs";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
 import { Dock, Page, Toast, Topbar } from "../components/shell";
 import { Button, ErrorNote, ICON_BUTTON, Segmented, TileSizeToggle, useSavedTileSize, type TileSize } from "../components/ui";
 import { Viewer } from "../components/viewer";
-import { albumsUrl, albumUrl, driveUrl, photosUrl } from "../format";
+import { useSavedFlag } from "../saved";
+import { compareNames } from "../sorting";
+import { albumsUrl, albumUrl, driveUrl, photoFoldersUrl, photoFolderUrl, photosUrl } from "../format";
 
 /** How many are fetched at a time, as the page nears the end of what it has. */
 const PAGE = 300;
@@ -45,15 +53,25 @@ const where = (drive: string, e: GalleryEntry) => [drive, ...e.path.map((c) => c
 
 /**
  * Every photo and video in a drive, newest first and by month (`photos`),
- * the drive's albums (`albums`), or one album (`album`).
+ * the folders they are in (`folders`) and one of them (`folder`), the
+ * drive's albums (`albums`) or one album (`album`).
  */
-export default function GalleryPage({ view }: { view: "photos" | "albums" | "album" }) {
-  const { drive = "", albumId = "" } = useParams();
-  return view === "albums" ? <AlbumsView drive={drive} /> : <PhotosView drive={drive} albumId={view === "album" ? albumId : null} />;
+export default function GalleryPage({ view }: { view: "photos" | "folders" | "folder" | "albums" | "album" }) {
+  const { drive = "", albumId = "", folderId = "" } = useParams();
+  if (view === "albums") return <AlbumsView drive={drive} />;
+  if (view === "folders") return <FoldersView drive={drive} />;
+  return (
+    <PhotosView
+      key={`${view}:${albumId}:${folderId}`}
+      drive={drive}
+      albumId={view === "album" ? albumId : null}
+      folderId={view === "folder" ? folderId : null}
+    />
+  );
 }
 
-/** Photos and Albums, as tabs under the title. */
-function Tabs({ drive, here }: { drive: string; here: "photos" | "albums" }) {
+/** Photos, Folders and Albums, as tabs under the title. */
+function Tabs({ drive, here }: { drive: string; here: "photos" | "folders" | "albums" }) {
   const tab = (on: boolean) =>
     `inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] transition-colors ${on ? "bg-ink/9 text-ink" : "text-muted hover:text-ink"}`;
   return (
@@ -61,6 +79,10 @@ function Tabs({ drive, here }: { drive: string; here: "photos" | "albums" }) {
       <Link to={photosUrl(drive)} aria-current={here === "photos" ? "page" : undefined} className={tab(here === "photos")}>
         <ImageIcon size={15} aria-hidden="true" />
         Photos
+      </Link>
+      <Link to={photoFoldersUrl(drive)} aria-current={here === "folders" ? "page" : undefined} className={tab(here === "folders")}>
+        <Folder size={15} aria-hidden="true" />
+        Folders
       </Link>
       <Link to={albumsUrl(drive)} aria-current={here === "albums" ? "page" : undefined} className={tab(here === "albums")}>
         <Images size={15} aria-hidden="true" />
@@ -70,15 +92,11 @@ function Tabs({ drive, here }: { drive: string; here: "photos" | "albums" }) {
   );
 }
 
-function Bar({ drive, title, back }: { drive: string; title: string; back?: string }) {
+function Bar({ drive, title, back }: { drive: string; title: string; back?: { to: string; label: string } }) {
+  const label = back?.label ?? `Back to ${drive}`;
   return (
     <Topbar>
-      <Link
-        to={back ?? driveUrl(drive)}
-        className={ICON_BUTTON}
-        aria-label={back ? "Back to albums" : `Back to ${drive}`}
-        title={back ? "Back to albums" : `Back to ${drive}`}
-      >
+      <Link to={back?.to ?? driveUrl(drive)} className={ICON_BUTTON} aria-label={label} title={label}>
         <ChevronLeft size={18} aria-hidden="true" />
       </Link>
       <span className="min-w-0 truncate px-1 text-[15px] font-semibold tracking-tight">{title}</span>
@@ -100,10 +118,11 @@ function Empty({ title, children }: { title: string; children: React.ReactNode }
 
 // --- the photos, all of them or one album's --------------------------------------
 
-function PhotosView({ drive, albumId }: { drive: string; albumId: string | null }) {
+function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: string | null; folderId: string | null }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [kind, setKind] = useState<Kind>("all");
+  const [starredOnly, setStarredOnly] = useState(false);
   const [tileSize, setTileSize] = useSavedTileSize("tgdrive.galleryTileSize");
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<number | null>(null);
@@ -112,6 +131,27 @@ function PhotosView({ drive, albumId }: { drive: string; albumId: string | null 
   const [notice, setNotice] = useState<string | null>(null);
   const [trashed, setTrashed] = useState<string[] | null>(null);
   const end = useRef<HTMLDivElement>(null);
+  const timeline = albumId === null && folderId === null;
+
+  const folders = useQuery({ queryKey: foldersKey(drive), queryFn: () => api.galleryFolders(drive), enabled: folderId !== null });
+  const folder = folders.data?.folders.find((f) => f.id === folderId);
+  const hidden = useQuery({ queryKey: hiddenKey(drive), queryFn: () => api.galleryHidden(drive), enabled: folderId !== null });
+  const hideFolder = useHideFolder(drive);
+  const folderHidden = folderId !== null && (hidden.data?.folders.some((f) => f.id === folderId) ?? false);
+  // Reading dates on the server: polled while it runs, and the gallery refreshed as dates come in.
+  const dates = useQuery({
+    queryKey: ["dates", drive],
+    queryFn: () => api.datesJob(drive),
+    enabled: timeline,
+    refetchInterval: (q) => (q.state.data?.job && ["running", "waiting"].includes(q.state.data.job.state) ? 1500 : false),
+  });
+  const datesJob = dates.data?.job ?? null;
+  const reading = datesJob !== null && ["running", "waiting"].includes(datesJob.state);
+  const wasReading = useRef(false);
+  useEffect(() => {
+    if (wasReading.current && !reading) void queryClient.invalidateQueries({ queryKey: ["nodes", drive, "gallery"] });
+    wasReading.current = reading;
+  }, [reading, drive, queryClient]);
 
   const album = useQuery({
     queryKey: [...albumsKey(drive), albumId],
@@ -120,8 +160,14 @@ function PhotosView({ drive, albumId }: { drive: string; albumId: string | null 
   });
   // Under "nodes", so a change anywhere in the drive (a move, the trash) refreshes it.
   const gallery = useInfiniteQuery({
-    queryKey: ["nodes", drive, "gallery", kind, albumId],
-    queryFn: ({ pageParam }) => api.gallery(drive, { kind: kind === "all" ? null : kind, album: albumId }, pageParam, PAGE),
+    queryKey: ["nodes", drive, "gallery", kind, albumId, folderId, starredOnly],
+    queryFn: ({ pageParam }) =>
+      api.gallery(
+        drive,
+        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, starred: starredOnly },
+        pageParam,
+        PAGE,
+      ),
     initialPageParam: 0,
     getNextPageParam: (last, pages) => {
       const loaded = pages.reduce((n, p) => n + p.entries.length, 0);
@@ -151,7 +197,7 @@ function PhotosView({ drive, albumId }: { drive: string; albumId: string | null 
   useEffect(() => {
     setSelected(new Set());
     anchor.current = null;
-  }, [drive, albumId, kind]);
+  }, [drive, albumId, kind, starredOnly]);
 
   // Fetch more as the end of what is loaded comes near.
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = gallery;
@@ -254,23 +300,95 @@ function PhotosView({ drive, albumId }: { drive: string; albumId: string | null 
     }
   }
 
-  const title = albumId ? (album.data?.name ?? "Album") : "Photos";
-  const missing = albumId !== null && album.error instanceof ApiError && album.error.status === 404;
+  const title = albumId ? (album.data?.name ?? "Album") : folderId ? (folder?.name ?? "Folder") : "Photos";
+  const missing =
+    (albumId !== null && album.error instanceof ApiError && album.error.status === 404) ||
+    (folderId !== null && gallery.error instanceof ApiError && gallery.error.status === 404);
   const px = TILE_PX[tileSize];
+  const undated = timeline ? (gallery.data?.pages[0]?.undated ?? 0) : 0;
+  const back = albumId
+    ? { to: albumsUrl(drive), label: "Back to albums" }
+    : folderId
+      ? { to: photoFoldersUrl(drive), label: "Back to folders" }
+      : undefined;
+
+  async function readDates() {
+    if (await act(() => api.readDates(drive), "Couldn't start reading dates.")) {
+      await queryClient.invalidateQueries({ queryKey: ["dates", drive] });
+    }
+  }
 
   return (
     <>
       <Page>
-        <Bar drive={drive} title={title} back={albumId ? albumsUrl(drive) : undefined} />
+        <Bar drive={drive} title={title} back={back} />
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
           <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
             <div className="min-w-0 flex-1">
               <h1 className="truncate text-2xl font-semibold tracking-tight">{title}</h1>
-              <p className="mt-1 text-sm text-muted" aria-live="polite">
-                {gallery.isPending ? "Loading…" : countText(total)}
-                {kind !== "all" && ` (${kind === "image" ? "photos" : "videos"} only)`}
+              <p className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
+                <span className="truncate">
+                  {folder && folder.path.length > 0 && `${[drive, ...folder.path.map((c) => c.name)].join(" › ")} · `}
+                  {gallery.isPending ? "Loading…" : countText(total)}
+                  {kind !== "all" && ` (${kind === "image" ? "photos" : "videos"} only)`}
+                  {starredOnly && " · starred"}
+                  {folderHidden && " · hidden from Photos"}
+                </span>
+                {reading && datesJob ? (
+                  <span className="inline-flex shrink-0 items-center gap-1.5 text-[13px] tabular-nums">
+                    <CalendarClock size={14} aria-hidden="true" />
+                    Reading dates, {(datesJob.done + datesJob.skipped + datesJob.failed).toLocaleString()} of{" "}
+                    {datesJob.total.toLocaleString()}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void act(() => api.cancelDates(drive), "Couldn't stop it.").then(() =>
+                          queryClient.invalidateQueries({ queryKey: ["dates", drive] }),
+                        )
+                      }
+                      className="ml-1 text-accent underline underline-offset-2"
+                    >
+                      Stop
+                    </button>
+                  </span>
+                ) : (
+                  undated > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void readDates()}
+                      title="Read when they were taken from the files themselves, on the server: photos' EXIF, and MP4 and MOV videos' creation time"
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-ink/6 px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/10"
+                    >
+                      <CalendarClock size={14} aria-hidden="true" />
+                      Read dates of {undated.toLocaleString()}
+                    </button>
+                  )
+                )}
               </p>
             </div>
+            {folderId && (
+              <Menu label="Folder actions">
+                {(close) => (
+                  <>
+                    <MenuItem
+                      onSelect={() => {
+                        close();
+                        navigate(driveUrl(drive, folderId === "root" ? null : folderId));
+                      }}
+                    >
+                      <FolderInput size={16} />
+                      Open in drive
+                    </MenuItem>
+                    {folderId !== "root" && (
+                      <MenuItem onSelect={() => (close(), void hideFolder(folderId, !folderHidden).catch((e) => setNotice(e.message)))}>
+                        {folderHidden ? <Eye size={16} /> : <EyeOff size={16} />}
+                        {folderHidden ? "Show in Photos" : "Hide from Photos"}
+                      </MenuItem>
+                    )}
+                  </>
+                )}
+              </Menu>
+            )}
             {albumId && album.data && (
               <Menu label="Album actions">
                 {(close) => (
@@ -295,7 +413,25 @@ function PhotosView({ drive, albumId }: { drive: string; albumId: string | null 
           </div>
 
           <div className="sticky top-14 z-20 -mx-4 mt-3 flex h-12 items-center gap-2 bg-paper px-4 @3xl:-mx-8 @3xl:px-8">
-            {albumId ? <span className="flex-1" /> : <div className="flex-1"><Tabs drive={drive} here="photos" /></div>}
+            {timeline ? (
+              <div className="flex-1">
+                <Tabs drive={drive} here="photos" />
+              </div>
+            ) : (
+              <span className="flex-1" />
+            )}
+            <button
+              type="button"
+              aria-pressed={starredOnly}
+              onClick={() => setStarredOnly(!starredOnly)}
+              title={starredOnly ? "Show everything" : "Only what is starred, or in a starred folder"}
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[13px] transition-colors ${
+                starredOnly ? "border-accent bg-accent/12 text-ink" : "border-line text-muted hover:text-ink"
+              }`}
+            >
+              <Star size={14} className={starredOnly ? "fill-current text-accent" : ""} aria-hidden="true" />
+              <span className="hidden @2xl:inline">Starred</span>
+            </button>
             <Segmented
               label="Show"
               value={kind}
@@ -310,19 +446,26 @@ function PhotosView({ drive, albumId }: { drive: string; albumId: string | null 
           </div>
 
           {missing ? (
-            <ErrorNote>This album no longer exists.</ErrorNote>
+            <ErrorNote>{albumId ? "This album no longer exists." : "This folder no longer exists."}</ErrorNote>
           ) : (
             <ErrorNote>{gallery.error ? gallery.error.message : null}</ErrorNote>
           )}
 
           {gallery.isSuccess && entries.length === 0 && !missing &&
-            (albumId ? (
+            (starredOnly ? (
+              <Empty title="Nothing starred here">
+                Star photos, videos or whole folders, from their menu or the selection, to find them with this filter.
+              </Empty>
+            ) : albumId ? (
               <Empty title="This album is empty">
                 Select photos or videos in Photos or in a folder, then choose Add to album.
               </Empty>
+            ) : folderId ? (
+              <Empty title="No photos or videos here">They may have been moved, or put in the trash.</Empty>
             ) : (
               <Empty title={kind === "video" ? "No videos yet" : kind === "image" ? "No photos yet" : "No photos or videos yet"}>
-                Photos and videos uploaded anywhere in {drive} show up here, newest first.
+                Photos and videos uploaded anywhere in {drive} show up here, newest first, except in folders hidden from
+                Photos.
               </Empty>
             ))}
 
@@ -541,6 +684,120 @@ function Tile({
         <Check size={14} strokeWidth={3} aria-hidden="true" />
       </button>
     </li>
+  );
+}
+
+// --- the folders ---------------------------------------------------------------
+
+function FolderCard({ drive, folder }: { drive: string; folder: GalleryFolder }) {
+  return (
+    <Link to={photoFolderUrl(drive, folder.id)} className="group block rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-accent">
+      <Picture
+        drive={drive}
+        id={folder.cover}
+        className={`aspect-square w-full rounded-xl transition group-hover:brightness-95 ${folder.hidden ? "opacity-50" : ""}`}
+      />
+      <span className="mt-2 flex items-center gap-1.5 text-sm font-medium">
+        <span className="truncate">{folder.name}</span>
+        {folder.hidden && <EyeOff size={13} className="shrink-0 text-muted" aria-label="Hidden from Photos" />}
+      </span>
+      <span className="block truncate text-xs text-muted" title={[drive, ...folder.path.map((c) => c.name)].join(" › ")}>
+        {folder.path.length ? `${folder.path.map((c) => c.name).join(" › ")} · ` : ""}
+        {countText(folder.count)}
+      </span>
+    </Link>
+  );
+}
+
+function FoldersView({ drive }: { drive: string }) {
+  const folders = useQuery({ queryKey: foldersKey(drive), queryFn: () => api.galleryFolders(drive) });
+  const hidden = useQuery({ queryKey: hiddenKey(drive), queryFn: () => api.galleryHidden(drive) });
+  const hideFolder = useHideFolder(drive);
+  const [error, setError] = useState<string | null>(null);
+  // Newest first, as the server sends them, or by name; remembered in this browser.
+  const [byName, setByName] = useSavedFlag("tgdrive.photoFoldersByName");
+  const all = useMemo(() => {
+    const list = folders.data?.folders ?? [];
+    if (!byName) return list;
+    const where = (f: GalleryFolder) => f.path.map((c) => c.name).join("/");
+    return [...list].sort((a, b) => compareNames(a.name, b.name) || compareNames(where(a), where(b)));
+  }, [folders.data, byName]);
+  const shown = all.filter((f) => !f.hidden);
+  const hiddenOnes = all.filter((f) => f.hidden);
+  const grid = "mt-5 grid gap-x-4 gap-y-6";
+  const columns = { gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))" };
+
+  return (
+    <Page>
+      <Bar drive={drive} title="Folders" />
+      <main className="px-4 pb-32 pt-6 @3xl:px-8">
+        <h1 className="text-2xl font-semibold tracking-tight">Folders</h1>
+        <p className="mt-1 text-sm text-muted">
+          {folders.isPending ? "Loading…" : `${shown.length} ${shown.length === 1 ? "folder" : "folders"} with photos or videos`}
+        </p>
+        <div className="sticky top-14 z-20 -mx-4 mt-3 flex h-12 items-center gap-2 bg-paper px-4 @3xl:-mx-8 @3xl:px-8">
+          <div className="flex-1">
+            <Tabs drive={drive} here="folders" />
+          </div>
+          <Segmented
+            label="Sort folders"
+            value={byName ? "name" : "newest"}
+            onChange={(v) => setByName(v === "name")}
+            options={[
+              { value: "newest", label: "Newest" },
+              { value: "name", label: "Name" },
+            ]}
+          />
+        </div>
+        <ErrorNote>{error ?? (folders.error ? folders.error.message : null)}</ErrorNote>
+        {folders.isSuccess && all.length === 0 && (
+          <Empty title="No photos or videos yet">Folders with photos or videos in them show up here.</Empty>
+        )}
+        <ul className={grid} style={columns}>
+          {shown.map((f) => (
+            <li key={f.id}>
+              <FolderCard drive={drive} folder={f} />
+            </li>
+          ))}
+        </ul>
+
+        {(hidden.data?.folders.length ?? 0) > 0 && (
+          <section className="mt-12" aria-labelledby="hidden-folders">
+            <h2 id="hidden-folders" className="text-sm font-semibold">
+              Hidden from Photos
+            </h2>
+            <p className="mt-1 text-sm text-muted">
+              What is in these folders, and in the folders inside them, stays out of Photos. It still shows in albums it
+              was added to.
+            </p>
+            <ul className="mt-3 divide-y divide-line rounded-xl border border-line bg-surface">
+              {hidden.data?.folders.map((f) => (
+                <li key={f.id} className="flex items-center gap-3 px-3 py-2">
+                  <Folder size={18} className="shrink-0 text-muted" aria-hidden="true" />
+                  <Link to={photoFolderUrl(drive, f.id)} className="min-w-0 flex-1">
+                    <span className="block truncate text-sm">{f.name}</span>
+                    <span className="block truncate text-xs text-muted">{[drive, ...f.path.map((c) => c.name)].join(" › ")}</span>
+                  </Link>
+                  <Button size="sm" onClick={() => void hideFolder(f.id, false).catch((e) => setError(e.message))}>
+                    <Eye size={14} aria-hidden="true" />
+                    Show in Photos
+                  </Button>
+                </li>
+              ))}
+            </ul>
+            {hiddenOnes.length > 0 && (
+              <ul className={grid} style={columns}>
+                {hiddenOnes.map((f) => (
+                  <li key={f.id}>
+                    <FolderCard drive={drive} folder={f} />
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+      </main>
+    </Page>
   );
 }
 

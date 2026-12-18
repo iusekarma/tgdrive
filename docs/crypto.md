@@ -43,7 +43,7 @@ flowchart TD
     DMK -- "HKDF 'jobs'" --> JK["job key"]
     JK -- encrypts --> JOBS["the server's downloads, kept<br/>(links with cookies, torrents)"]
     DMK -- "HKDF 'albums'" --> AK["album key"]
-    AK -- encrypts --> ALBUMS["photo albums' names"]
+    AK -- encrypts --> ALBUMS["photo albums' names,<br/>folders hidden from the gallery"]
 
     FW -- "wraps" --> FK["file key<br/>(random 32 bytes, one per file)"]
     NK -- encrypts --> NAMES["file and folder names"]
@@ -142,6 +142,7 @@ around without detection:
 | A music app key, its name, its last use | `tgdrive/music\|subsonic-{key,name,use}\|<row id>` |
 | A download the server runs, kept for after a restart | `tgdrive/job\|<job id>\|{setup,state}` |
 | A photo album's name | `tgdrive/album\|<album id>\|name` |
+| The gallery's settings (hidden folders) | `tgdrive/gallery\|<drive id>\|settings` |
 | File key | `tgdrive/file-key\|<node id>` |
 | Name | `tgdrive/name\|<node id>` |
 | Thumbnail | `tgdrive/thumbnail\|<node id>` |

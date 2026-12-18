@@ -28,6 +28,7 @@ from .backup import BackupScheduler
 from .chunkcache import DiskCache
 from .config import Config
 from .gallery import Gallery
+from .photodates import DateScanner
 from .music import library as music
 from .music import mixes, namida, playlists, queues, smart
 from .music import year as music_year
@@ -280,6 +281,16 @@ class AlbumUpdate(BaseModel):
     cover_id: str | None = None
 
 
+class HiddenFolders(BaseModel):
+    ids: list[str] = Field(max_length=10_000)
+
+
+class DatesStart(BaseModel):
+    """`ids` none: every photo and video not dated yet. `again` reads them even if read before."""
+    ids: list[str] | None = Field(None, max_length=100_000)
+    again: bool = False
+
+
 class AlbumItems(BaseModel):
     ids: list[str] = Field(min_length=1, max_length=100_000)
 
@@ -483,21 +494,27 @@ class Locked(Exception):
         self.scope = scope
 
 
-def get_store(request: Request) -> Storage:
+# Every dependency is async, as every endpoint is. FastAPI runs a plain `def`
+# one in a worker thread, and the database connection is shared: two first
+# requests opening a drive at once then read each other's rows ("no such
+# drive", "this drive has a password", a failed integrity check). Async ones
+# run on the event loop, one at a time between awaits; tests check it.
+
+async def get_store(request: Request) -> Storage:
     return request.app.state.store
 
 
-def get_session(request: Request) -> Session | None:
+async def get_session(request: Request) -> Session | None:
     return request.app.state.sessions.get(request.cookies.get(COOKIE))
 
 
-def unlocked_vault(session: Session | None = Depends(get_session)) -> Session:
+async def unlocked_vault(session: Session | None = Depends(get_session)) -> Session:
     if session is None or session.vault is None:
         raise Locked("vault")
     return session
 
 
-def unlocked_drive(name: str, session: Session = Depends(unlocked_vault),
+async def unlocked_drive(name: str, session: Session = Depends(unlocked_vault),
                    store: Storage = Depends(get_store)) -> Drive:
     drive = session.drives.get(name)
     if drive is None:
@@ -815,6 +832,7 @@ async def delete_drive(name: str, body: Unlock, request: Request, session: Sessi
     _discard_later(request, store.detach_drive(drive))
     request.app.state.sessions.forget_drive(name)
     request.app.state.music_access.forget_drive(drive.id)
+    request.app.state.dates.cancel(drive)
     _changed(request)
     return Response(status_code=204)
 
@@ -935,30 +953,83 @@ async def list_starred(drive: Drive = Depends(unlocked_drive), store: Storage = 
     }
 
 
-def get_gallery(request: Request) -> Gallery:
+async def get_gallery(request: Request) -> Gallery:
     return request.app.state.gallery
 
 
 @router.get("/drives/{name}/gallery")
 async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] = None,
-                  album: str | None = None, folder: str | None = None,
+                  album: str | None = None, folder: str | None = None, starred: bool = False,
                   offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=1000)] = 200,
                   drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
-    """Photos and videos, newest first: all of them, one `kind`, one album's,
-    or those under one folder, `limit` from `offset`. `total` and `months`
-    (how many in each, newest first) count every one. `at` is when it was
+    """Photos and videos, newest first, `limit` from `offset`: the timeline
+    (folders hidden from the gallery left out), one album's, or those right
+    in one folder (`folder` "root" for the top of the drive); of one `kind`
+    or both; with `starred`, only what is starred or in a starred folder. `total`, `months` (how many in each, newest first) and
+    `undated` (not dated by when taken, nor read for it yet) count every one. `at` is when it was
     taken, last modified or added (`source`); a time taken is the camera's
     own, given as UTC (`local`), so show it in UTC."""
-    items = gallery.select(drive, kind, album, folder)
+    items = gallery.select(drive, kind, album, folder, starred)
+    first = offset == 0
     return {
         "total": len(items),
-        "months": [{"month": m, "count": n} for m, n in gallery.months(items)] if offset == 0 else None,
+        "months": [{"month": m, "count": n} for m, n in gallery.months(items)] if first else None,
+        # Of these, how many have no date taken and weren't read for one yet.
+        "undated": sum(i.undated for i in items) if first else None,
         "entries": [
             {**asdict(e), "media": item.kind, "at": item.at, "source": item.source, "local": item.source == "taken",
              "path": [{"id": p.id, "name": p.name} for p in path]}
             for e, item, path in gallery.page(drive, items, offset, limit)
         ],
     }
+
+
+@router.get("/drives/{name}/gallery/folders")
+async def gallery_folders(drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+    """Every folder with photos or videos right in it, the newest first: its
+    id ("root" for the top of the drive), name, the folders it is in, how
+    many, its newest's id (`cover`) and whether it is hidden from the gallery."""
+    return {"folders": gallery.folders(drive)}
+
+
+@router.get("/drives/{name}/gallery/hidden")
+async def gallery_hidden(drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+    """The folders hidden from the gallery: what is in them, at any depth, is
+    left out of the timeline and the folder list, though not out of albums."""
+    return {"folders": gallery.hidden_folders(drive)}
+
+
+@router.put("/drives/{name}/gallery/hidden")
+async def set_gallery_hidden(body: HiddenFolders, request: Request, drive: Drive = Depends(unlocked_drive),
+                             gallery: Gallery = Depends(get_gallery)):
+    gallery.set_hidden(drive, body.ids)
+    _changed(request)
+    return {"folders": gallery.hidden_folders(drive)}
+
+
+@router.get("/drives/{name}/gallery/dates")
+async def gallery_dates(request: Request, drive: Drive = Depends(unlocked_drive)):
+    """The job reading dates, if there is one (see photodates.py)."""
+    return {"job": request.app.state.dates.status(drive)}
+
+
+@router.post("/drives/{name}/gallery/dates")
+async def start_gallery_dates(body: DatesStart, request: Request, drive: Drive = Depends(unlocked_drive),
+                              gallery: Gallery = Depends(get_gallery)):
+    """Reads when photos and videos were taken, on the server, in the
+    background: the start of each from Telegram, or the whole of a photo
+    that doesn't say there. Adds to a job already running; `added` says how
+    many that was."""
+    ids = gallery.undated(drive) if body.ids is None else body.ids
+    job = request.app.state.dates.add(drive, ids, again=body.again)
+    added = job.pop("added")
+    return {"job": job, "added": added}
+
+
+@router.delete("/drives/{name}/gallery/dates", status_code=204)
+async def cancel_gallery_dates(request: Request, drive: Drive = Depends(unlocked_drive)):
+    request.app.state.dates.cancel(drive)
+    return Response(status_code=204)
 
 
 @router.get("/drives/{name}/albums")
@@ -2651,7 +2722,8 @@ async def import_namida(request: Request, commit: bool = False,
     del data
     store: Storage = request.app.state.store
     merged = {**current, **backup.settings} if settings else current
-    index = lib.index(drive) if merged == current else await asyncio.to_thread(music.build, store, drive, merged)
+    # On the event loop, as Library.index() builds it: the database isn't safe to use from another thread.
+    index = lib.index(drive) if merged == current else music.build(store, drive, merged)
     matcher = namida.Matcher(index, _drive_paths(request, drive, list(index.songs.values())), prefix)
     report = namida.plan(store.conn, drive, backup, matcher, current)
     if not settings:
@@ -2949,6 +3021,7 @@ async def lifespan(app: FastAPI):
     app.state.reformat = Reformatter(store)
     app.state.library = Library(store)
     app.state.gallery = Gallery(store)
+    app.state.dates = DateScanner(store)
     app.state.history = History(store.conn)
     app.state.favourites = Favourites(store.conn)
     app.state.playlists = Playlists(store.conn)
@@ -2984,7 +3057,7 @@ async def lifespan(app: FastAPI):
         log.warning("TGDRIVE_TORRENTS is on, but aria2c isn't installed: torrents are turned off")
     app.state.torrents = Torrents(store, aria2, cfg.torrent_dir, on_done=imported)
     app.state.tasks = Tasks(store, app.state.uploads, app.state.imports, app.state.torrents, app.state.reformat,
-                            app.state.scanner, app.state.server_sheets, backup)
+                            app.state.scanner, app.state.server_sheets, backup, dates=app.state.dates)
     try:
         yield
     finally:
@@ -2997,6 +3070,7 @@ async def lifespan(app: FastAPI):
         if app.state.server_sheets is not None:
             await app.state.server_sheets.stop()
         await app.state.scanner.stop()
+        await app.state.dates.stop()
         await app.state.reformat.stop()
         await store.stop_reformatting()
         await store.stop_fetching()

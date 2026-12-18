@@ -317,6 +317,13 @@ class DriveKeys:
     def open_album(self, album_id: str, blob: bytes) -> bytes:
         return _open(self._albums, blob, f"tgdrive/album|{album_id}|name".encode())
 
+    def seal_gallery(self, drive_id: str, data: bytes) -> bytes:
+        """The gallery's settings (folders hidden from it), with the album key."""
+        return _seal(self._albums, data, f"tgdrive/gallery|{drive_id}|settings".encode())
+
+    def open_gallery(self, drive_id: str, blob: bytes) -> bytes:
+        return _open(self._albums, blob, f"tgdrive/gallery|{drive_id}|settings".encode())
+
     def music_id(self, kind: str, key: str) -> str:
         """A short id for an album or artist, from what identifies it."""
         mac = hmac.new(self._music_ids, kind.encode() + b"\0" + key.encode("utf-8"), hashlib.sha256)

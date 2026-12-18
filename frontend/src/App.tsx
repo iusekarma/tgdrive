@@ -31,6 +31,8 @@ export default function App() {
               {/* Starred items stand in for a folder, as search results do. */}
               <Route path="/d/:drive/starred" element={<BrowserPage starred />} />
               <Route path="/d/:drive/photos" element={<GalleryPage key="photos" view="photos" />} />
+              <Route path="/d/:drive/photos/folders" element={<GalleryPage view="folders" />} />
+              <Route path="/d/:drive/photos/folders/:folderId" element={<GalleryPage view="folder" />} />
               <Route path="/d/:drive/photos/albums" element={<GalleryPage view="albums" />} />
               <Route path="/d/:drive/photos/albums/:albumId" element={<GalleryPage view="album" />} />
               <Route path="/d/:drive/:folderId" element={<BrowserPage />} />

@@ -77,6 +77,9 @@ def _drive_id(drive: Drive | str) -> str:
 
 
 class TagScanner:
+    #: What one item is, for the error when Telegram doesn't send it.
+    noun = "song"
+
     def __init__(self, store: Storage):
         self.store = store
         #: Background work is held (see Tasks): jobs stop after what they are doing now.
@@ -164,9 +167,9 @@ class TagScanner:
                 job.wait = None
                 outcome = await self.read(job.drive, node_id, again=node_id in job.again)
             except Exception as e:
-                log.warning("could not read the tags of %s", node_id, exc_info=True)
+                log.warning("could not read %s (%s)", node_id, type(self).__name__, exc_info=True)
                 job.todo.appendleft(node_id)   # first again, for resume
-                job.error = f"Telegram didn't send the song: {e}"
+                job.error = f"Telegram didn't send the {self.noun}: {e}"
                 job.paused = True
                 return
             finally:

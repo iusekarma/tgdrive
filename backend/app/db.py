@@ -200,6 +200,14 @@ CREATE TABLE IF NOT EXISTS albums (
 );
 CREATE INDEX IF NOT EXISTS albums_by_drive ON albums(drive_id);
 
+-- The gallery's settings per drive: the folders hidden from it, as JSON
+-- sealed with the album key, so even their ids don't show.
+CREATE TABLE IF NOT EXISTS gallery_settings (
+    drive_id     TEXT PRIMARY KEY REFERENCES drives(id) ON DELETE CASCADE,
+    settings_enc BLOB NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS album_items (
     album_id TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
     node_id  TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,

@@ -127,7 +127,11 @@ final snapshot.
 
 ## Request handling
 
-Each API route declares what it needs with FastAPI dependencies:
+Each API route declares what it needs with FastAPI dependencies. They are
+all `async`, like the routes: everything that touches the database runs on
+the event loop, since the one SQLite connection isn't safe to use from two
+threads at once. (A plain `def` dependency runs in a worker thread; two
+requests opening a drive together then read each other's rows.)
 
 ```mermaid
 flowchart LR

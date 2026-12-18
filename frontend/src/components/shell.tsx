@@ -1,6 +1,6 @@
 import { Menu as MenuIcon } from "lucide-react";
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Outlet, useLocation } from "react-router-dom";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Outlet, useLocation, useNavigationType } from "react-router-dom";
 
 import { PlayerBar } from "../music/PlayerBar";
 import { useSavedFlag } from "../saved";
@@ -83,17 +83,100 @@ export default function Shell() {
  * the sidebar and the details panel take their share of that.
  */
 export function Page({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useScrollMemory(ref);
   return (
-    <div data-scroller className="@container flex min-w-0 flex-1 flex-col lg:overflow-y-auto">
+    <div ref={ref} data-scroller className="@container flex min-w-0 flex-1 flex-col lg:overflow-y-auto">
       {children}
     </div>
   );
 }
 
-/** Back to the top, as when another folder opens. */
-export function scrollToTop() {
-  document.querySelector("[data-scroller]")?.scrollTo(0, 0);
-  window.scrollTo(0, 0);
+/**
+ * Where each history entry was scrolled to, by its location key. Kept for the
+ * tab's life, so Back finds its place again even after a reload.
+ */
+const SCROLL_STORE = "scroll-positions";
+const scrollPositions: Record<string, number> = (() => {
+  try {
+    return JSON.parse(sessionStorage.getItem(SCROLL_STORE) ?? "{}");
+  } catch {
+    return {};
+  }
+})();
+function storeScrollPositions() {
+  try {
+    sessionStorage.setItem(SCROLL_STORE, JSON.stringify(scrollPositions));
+  } catch {
+    // Storage full or blocked: positions still last until a reload.
+  }
+}
+// The page restores its own position: the browser's would land before the content has.
+if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+
+/**
+ * A new page (or folder) opens at the top; Back and Forward return to where it
+ * was; a replaced entry (a search typed, a filter turned on) stays put.
+ * Wide screens scroll the panel, narrow ones the window: both are handled.
+ */
+function useScrollMemory(ref: RefObject<HTMLDivElement | null>) {
+  const location = useLocation();
+  const type = useNavigationType();
+  const key = location.key;
+  const seen = useRef(false);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const inPanel = () => getComputedStyle(el).overflowY !== "visible";
+    const top = () => (inPanel() ? el.scrollTop : window.scrollY);
+    const to = (y: number) => (inPanel() ? el.scrollTo(0, y) : window.scrollTo(0, y));
+
+    let restoring = false;
+    let frame = 0;
+    const stop = () => {
+      restoring = false;
+      cancelAnimationFrame(frame);
+    };
+    const wanted = scrollPositions[key];
+    if (type === "POP" && wanted !== undefined) {
+      // The content may still be arriving: keep trying until the page is long enough.
+      restoring = true;
+      const until = performance.now() + 5000;
+      const step = () => {
+        to(wanted);
+        if (Math.abs(top() - wanted) < 2 || performance.now() > until) restoring = false;
+        else frame = requestAnimationFrame(step);
+      };
+      step();
+    } else if (type !== "REPLACE" || !seen.current) {
+      to(0);
+    }
+    seen.current = true;
+
+    const save = () => {
+      if (!restoring) scrollPositions[key] = top();
+    };
+    if (!restoring) save();
+    // Scrolling by hand while the old place is coming back wins.
+    const opts = { capture: true, passive: true } as const;
+    window.addEventListener("wheel", stop, opts);
+    window.addEventListener("touchstart", stop, opts);
+    window.addEventListener("keydown", stop, opts);
+    el.addEventListener("scroll", save, { passive: true });
+    window.addEventListener("scroll", save, { passive: true });
+    window.addEventListener("pagehide", storeScrollPositions);
+    return () => {
+      stop();
+      window.removeEventListener("wheel", stop, opts);
+      window.removeEventListener("touchstart", stop, opts);
+      window.removeEventListener("keydown", stop, opts);
+      el.removeEventListener("scroll", save);
+      window.removeEventListener("scroll", save);
+      window.removeEventListener("pagehide", storeScrollPositions);
+      storeScrollPositions();
+    };
+  }, [ref, key, type]);
 }
 
 /** Sticks to the top of the page. One row, whatever is in it: 56px tall. */
