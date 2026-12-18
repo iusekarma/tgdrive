@@ -5,23 +5,27 @@ import { Menu, MENU_ROW, MenuDivider, MenuHeading } from "./menu";
 
 /**
  * The sort as a menu: what to sort by, which way, and whether folders come first.
- * `sort` null means the server's own order (search results by relevance), offered
+ * `sort` null means the server's own order (search results by relevance, starred
+ * items newest first), offered
  * only when `relevance` is set.
  */
 export function SortMenu({
   sort,
   onChange,
   relevance = false,
+  relevanceLabel = "Relevance",
   onRelevance,
 }: {
   sort: Sort | null;
   onChange: (sort: Sort) => void;
   relevance?: boolean;
+  /** What the server's own order is called. */
+  relevanceLabel?: string;
   onRelevance?: () => void;
 }) {
   const label = sort
     ? `Sorted by ${SORT_LABELS[sort.key].toLowerCase()}, ${sort.desc ? "descending" : "ascending"}`
-    : "Sorted by relevance";
+    : `Sorted by ${relevanceLabel.toLowerCase()}`;
   const Icon = sort?.desc ? ArrowDownWideNarrow : ArrowUpNarrowWide;
   const tick = (on: boolean) => <Check size={15} className={on ? "text-accent" : "invisible"} aria-hidden="true" />;
 
@@ -33,7 +37,7 @@ export function SortMenu({
       trigger={
         <>
           <Icon size={15} aria-hidden="true" />
-          <span className="hidden @2xl:inline">{sort ? SORT_LABELS[sort.key] : "Relevance"}</span>
+          <span className="hidden @2xl:inline">{sort ? SORT_LABELS[sort.key] : relevanceLabel}</span>
         </>
       }
     >
@@ -49,7 +53,7 @@ export function SortMenu({
               onClick={() => onRelevance?.()}
             >
               {tick(sort === null)}
-              Relevance
+              {relevanceLabel}
             </button>
           )}
           {(Object.keys(SORT_LABELS) as SortKey[]).map((key) => (

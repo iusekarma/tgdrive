@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, BookOpen, Download, FileText, Music, Play } from "lucide-react";
+import { ArrowDown, ArrowUp, BookOpen, Download, FileText, Music, Play, Star } from "lucide-react";
 import {
   useEffect,
   useImperativeHandle,
@@ -394,7 +394,7 @@ export function ListView({
               >
                 <Thumb drive={drive} entry={entry} />
                 <span className="min-w-0">
-                  <span className="block truncate text-sm">{entry.name}</span>
+                  <Name entry={entry} className="text-sm" />
                   {place ? (
                     <span className="block truncate text-xs text-muted">{place}</span>
                   ) : (
@@ -570,6 +570,17 @@ export function GridView({ size = "large", ...props }: ListingProps & { size?: T
   );
 }
 
+/** The item's name, with a star after it if it is starred. */
+function Name({ entry, className }: { entry: Entry; className: string }) {
+  if (!entry.starred) return <span className={`block truncate ${className}`}>{entry.name}</span>;
+  return (
+    <span className={`flex min-w-0 items-center gap-1 ${className}`}>
+      <span className="truncate">{entry.name}</span>
+      <Star size={12} className="shrink-0 fill-current text-accent" aria-label="Starred" />
+    </span>
+  );
+}
+
 type TileProps = ListingProps & { entry: Entry; index: number; selecting: boolean };
 
 const tile = (selected: boolean, cursor: boolean) =>
@@ -599,7 +610,7 @@ function FolderTile({ drive, entries, entry, index, selecting, selected, cursor,
           className={`shrink-0 ${selecting ? "invisible" : "group-focus-within:invisible group-hover:invisible [@media(hover:none)]:visible!"}`}
         />
         <span className="min-w-0">
-          <span className="block truncate text-[13px]">{entry.name}</span>
+          <Name entry={entry} className="text-[13px]" />
           {place && <span className="block truncate text-xs text-muted">{place}</span>}
         </span>
       </Opener>
@@ -635,7 +646,7 @@ function Tile({ drive, entries, entry, index, selecting, selected, cursor, claim
       >
         <Thumb drive={drive} entry={entry} large size={size} />
         <span className={`block ${small ? "px-2 py-1.5" : size === "medium" ? "py-1.5 pl-2.5 pr-9" : "py-2 pl-3 pr-10"}`}>
-          <span className={`block truncate ${small ? "text-xs" : "text-[13px]"}`}>{entry.name}</span>
+          <Name entry={entry} className={small ? "text-xs" : "text-[13px]"} />
           {!small && (
             <span className="block truncate text-xs text-muted">
               {locationOf(entry) ?? (entry.kind === "file" ? formatSize(entry.size) : "Folder")}

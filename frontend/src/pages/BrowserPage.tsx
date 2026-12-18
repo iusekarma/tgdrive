@@ -20,6 +20,8 @@ import {
   RefreshCw,
   SearchX,
   ShieldPlus,
+  Star,
+  StarOff,
   Trash2,
   Upload,
   X,
@@ -129,7 +131,8 @@ const typingIn = (target: EventTarget | null) => {
   return target instanceof HTMLElement && (target.isContentEditable || ["TEXTAREA", "SELECT"].includes(target.tagName));
 };
 
-export default function BrowserPage() {
+/** A folder, search results, or (`starred`) what is starred in the drive. */
+export default function BrowserPage({ starred = false }: { starred?: boolean }) {
   const { drive = "", folderId } = useParams();
   const parent = folderId ?? null;
   const navigate = useNavigate();
@@ -187,11 +190,13 @@ export default function BrowserPage() {
     return () => clearTimeout(timer);
   }, [typed, query, wide, setParams]);
   const searching = query !== "";
+  /** Items from all over the drive stand in for the folder: search results, or what is starred. */
+  const gathered = searching || starred;
   useEffect(() => {
     if (!searching) setSearchSort(null);
   }, [searching]);
-  const sort = searching ? searchSort : folderSort;
-  const changeSort = (next: Sort) => (searching ? setSearchSort(next) : setFolderSort(next));
+  const sort = gathered ? searchSort : folderSort;
+  const changeSort = (next: Sort) => (gathered ? setSearchSort(next) : setFolderSort(next));
 
   const listing = useQuery({ queryKey: ["nodes", drive, parent], queryFn: () => api.list(drive, parent) });
   // Under "nodes", so every change that refreshes the folder refreshes the results too.
@@ -200,6 +205,12 @@ export default function BrowserPage() {
     queryFn: () => api.search(drive, query, scope),
     enabled: searching,
     placeholderData: keepPreviousData,
+  });
+  // Under "nodes" too, so starring, renaming or moving anything refreshes it.
+  const starredList = useQuery({
+    queryKey: ["nodes", drive, "starred"],
+    queryFn: () => api.starredNodes(drive),
+    enabled: starred && !searching,
   });
   const drives = useQuery({ queryKey: ["drives"], queryFn: api.drives });
   // Older-format pieces left in the drive. New uploads are all in the current
@@ -261,15 +272,18 @@ export default function BrowserPage() {
   }, [drive, parent, query, scope]);
 
   // While searching, results stand in for the folder: selection and actions work the same.
-  const results = useMemo(() => (searching ? (search.data?.results ?? []) : []), [searching, search.data]);
+  const results = useMemo(
+    () => (searching ? (search.data?.results ?? []) : starred ? (starredList.data?.entries ?? []) : []),
+    [searching, starred, search.data, starredList.data],
+  );
   const locations = new Map<string, Crumb[]>(results.map((r) => [r.id, r.path]));
   /** All of the folder, or of the results. `entries` is what the tabs leave of it. */
   const everything: Entry[] = useMemo(() => {
-    const raw = searching ? results : (listing.data?.entries ?? []);
+    const raw = gathered ? results : (listing.data?.entries ?? []);
     if (sort) return sortEntries(raw, sort);
-    // By relevance: kept in the server's order, but folders still come first.
+    // By relevance (or newest star): kept in the server's order, but folders still come first.
     return [...raw.filter((e) => e.kind === "dir"), ...raw.filter((e) => e.kind !== "dir")];
-  }, [searching, results, listing.data, sort]);
+  }, [gathered, results, listing.data, sort]);
   const counts = useMemo(() => countCategories(everything), [everything]);
   // The last of its kind may have been deleted, or moved.
   const shownFilter = counts.some(([c]) => c === filter) ? filter : null;
@@ -291,11 +305,11 @@ export default function BrowserPage() {
   // Back in a folder's parent: highlight the folder just left, as file managers do.
   useEffect(() => {
     const id = returnTo.current;
-    if (id === null || searching || !entries.some((e) => e.id === id)) return;
+    if (id === null || gathered || !entries.some((e) => e.id === id)) return;
     returnTo.current = null;
     reveal.current = true;
     setCursor(id);
-  }, [entries, searching]);
+  }, [entries, gathered]);
 
   useEffect(() => {
     if (!reveal.current || cursor === null) return;
@@ -346,7 +360,7 @@ export default function BrowserPage() {
   }
 
   function goUp() {
-    if (searching || parent === null) return;
+    if (gathered || parent === null) return;
     navigate(driveUrl(drive, crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null));
   }
 
@@ -540,6 +554,21 @@ export default function BrowserPage() {
     await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["trash", drive] })]);
   }
 
+  /** Stars them, or takes their stars off. */
+  async function setStar(items: Entry[], on: boolean) {
+    setNotice(null);
+    try {
+      await api.starMany(
+        drive,
+        items.map((e) => e.id),
+        on,
+      );
+    } catch (err) {
+      setNotice(err instanceof ApiError ? err.message : on ? "Couldn't star that." : "Couldn't take the star off.");
+    }
+    await refresh();
+  }
+
   async function undoTrash(last: { drive: string; entries: Entry[] }) {
     setNotice(null);
     try {
@@ -573,13 +602,13 @@ export default function BrowserPage() {
   function renameItems(items: Entry[]) {
     const ids = new Set(items.map((e) => e.id));
     const list = items.map((entry) => {
-      const path = searching ? (locations.get(entry.id) ?? []) : crumbs;
+      const path = gathered ? (locations.get(entry.id) ?? []) : crumbs;
       const last = path[path.length - 1];
-      return { entry, parent: searching ? (last?.id ?? null) : parent, parentName: last?.name ?? drive };
+      return { entry, parent: gathered ? (last?.id ?? null) : parent, parentName: last?.name ?? drive };
     });
     // Only the folder on screen is known in full; for search results the server checks.
     const others = new Map<string | null, Set<string>>();
-    if (!searching) others.set(parent, new Set(everything.filter((e) => !ids.has(e.id)).map((e) => e.name)));
+    if (!gathered) others.set(parent, new Set(everything.filter((e) => !ids.has(e.id)).map((e) => e.name)));
     return { items: list, others };
   }
 
@@ -587,12 +616,12 @@ export default function BrowserPage() {
   const canThumbnail = (entry: Entry) =>
     entry.kind === "file" && ["image", "video", "comic", "pdf", "audio"].includes(previewKind(entry.name, entry.size) ?? "");
 
-  const missingThumbnails = searching ? [] : everything.filter((e) => canThumbnail(e) && !e.thumb && !hasNoCover(drive, e.id));
+  const missingThumbnails = gathered ? [] : everything.filter((e) => canThumbnail(e) && !e.thumb && !hasNoCover(drive, e.id));
 
   // What is known of the songs here, in one request, to tell which have no details yet.
   const songIds = useMemo(
-    () => (searching ? [] : everything.filter((e) => e.kind === "file" && previewKind(e.name, e.size) === "audio").map((e) => e.id)),
-    [searching, everything],
+    () => (gathered ? [] : everything.filter((e) => e.kind === "file" && previewKind(e.name, e.size) === "audio").map((e) => e.id)),
+    [gathered, everything],
   );
   const songsKey = ["songInfo", drive, parent, songIds];
   const songInfo = useQuery({
@@ -612,7 +641,7 @@ export default function BrowserPage() {
   };
 
   /** Videos with no preview sheets yet, other than those waiting to be rewritten. */
-  const missingPreviews = searching ? [] : everything.filter((e) => canSheet(e) && !e.sheet && !isOldFormat(drive, e.id));
+  const missingPreviews = gathered ? [] : everything.filter((e) => canSheet(e) && !e.sheet && !isOldFormat(drive, e.id));
 
   type Outcome = "done" | "bare" | "failed";
   type Job = {
@@ -963,6 +992,15 @@ export default function BrowserPage() {
                   }}
                 />
               )}
+              <MenuItem
+                onSelect={() => {
+                  closeMenu();
+                  void setStar([entry], !entry.starred);
+                }}
+              >
+                {entry.starred ? <StarOff size={16} /> : <Star size={16} />}
+                {entry.starred ? "Remove from starred" : "Add to starred"}
+              </MenuItem>
               <MenuItem onSelect={pick({ type: "rename", entry })}>
                 <Pencil size={16} />
                 Rename
@@ -993,7 +1031,7 @@ export default function BrowserPage() {
   const searched = scope === null ? drive : crumbs.length ? here : "this folder";
   // Results of the last search stay up while the next one runs; what's said about them would be wrong.
   const stale = search.isPending || search.isPlaceholderData;
-  const trouble = !searching && listing.error && !driveLocked && status !== 401 ? listing.error : null;
+  const trouble = !gathered && listing.error && !driveLocked && status !== 401 ? listing.error : null;
   const adds = {
     onUpload: () => fileInput.current?.click(),
     onUploadFolder: () => folderInput.current?.click(),
@@ -1111,7 +1149,7 @@ export default function BrowserPage() {
             onExpand={setSearchOpen}
             inputRef={searchInput}
           />
-          {!cardsInView && !searching && !trouble && (
+          {!cardsInView && !gathered && !trouble && (
             <span className="hidden @2xl:block">
               <AddMenu {...adds} />
             </span>
@@ -1146,8 +1184,8 @@ export default function BrowserPage() {
         <main className="shrink-0 px-4 pb-32 pt-6 @3xl:px-8">
           {!trouble && (
             <>
-              <h1 className="truncate text-2xl font-semibold tracking-tight" title={searching ? undefined : here}>
-                {searching ? `Results for “${query}”` : here}
+              <h1 className="truncate text-2xl font-semibold tracking-tight" title={gathered ? undefined : here}>
+                {searching ? `Results for “${query}”` : starred ? "Starred" : here}
               </h1>
               {/* One line of a fixed height: the thumbnails button comes and goes without moving anything. */}
               <div className="mt-1 flex h-7 items-center gap-3 text-sm text-muted">
@@ -1160,7 +1198,7 @@ export default function BrowserPage() {
                         : search.data && search.data.total > search.data.results.length
                           ? `The best ${search.data.results.length} of ${search.data.total} matches in ${searched}`
                           : `${search.data?.total ?? 0} ${search.data?.total === 1 ? "match" : "matches"} in ${searched}`
-                    : listing.data
+                    : (starred ? starredList.data : listing.data)
                       ? summary
                       : "Loading…"}
                 </p>
@@ -1209,7 +1247,7 @@ export default function BrowserPage() {
                     Read details of {unreadSongs.length.toLocaleString()} {unreadSongs.length === 1 ? "song" : "songs"}
                   </button>
                 )}
-                {!searching && !making && (
+                {!gathered && !making && (
                   <Menu label="More for this folder" trigger={<MoreHorizontal size={16} />} buttonClass={`${ICON_BUTTON} !h-7 !w-7`} width="w-72">
                     {(close) => (
                       <>
@@ -1233,7 +1271,7 @@ export default function BrowserPage() {
             </>
           )}
 
-          {!searching && !trouble && <AddCards {...adds} onVisible={setCardsInView} />}
+          {!gathered && !trouble && <AddCards {...adds} onVisible={setCardsInView} />}
           <input
             ref={fileInput}
             type="file"
@@ -1259,6 +1297,7 @@ export default function BrowserPage() {
           />
 
           {searching && search.error && <ErrorNote>{search.error.message}</ErrorNote>}
+          {starred && !searching && starredList.error && <ErrorNote>{starredList.error.message}</ErrorNote>}
 
           {trouble && (
             <div className="max-w-lg space-y-3">
@@ -1271,7 +1310,7 @@ export default function BrowserPage() {
             </div>
           )}
 
-          {(searching ? search.isPending : listing.isPending) && <ListingSkeleton />}
+          {(searching ? search.isPending : starred ? starredList.isPending : listing.isPending) && <ListingSkeleton />}
 
           {everything.length > 0 && (
             <div className="sticky top-14 z-20 -mx-4 mt-3 flex h-12 items-center gap-2 bg-paper px-4 @3xl:-mx-8 @3xl:px-8">
@@ -1285,7 +1324,13 @@ export default function BrowserPage() {
                   setCursor(null);
                 }}
               />
-              <SortMenu sort={sort} onChange={changeSort} relevance={searching} onRelevance={() => setSearchSort(null)} />
+              <SortMenu
+                sort={sort}
+                onChange={changeSort}
+                relevance={gathered}
+                relevanceLabel={searching ? undefined : "Recently starred"}
+                onRelevance={() => setSearchSort(null)}
+              />
               {view === "grid" && <TileSizeToggle size={tileSize} onChange={changeTileSize} />}
               <ViewToggle view={view} onChange={changeView} />
             </div>
@@ -1297,7 +1342,13 @@ export default function BrowserPage() {
             </Empty>
           )}
 
-          {!searching && listing.data && entries.length === 0 && (
+          {starred && !searching && starredList.data && entries.length === 0 && (
+            <Empty icon={<Star size={20} aria-hidden="true" />} title="Nothing is starred yet">
+              Star files and folders from their menu to keep them here, wherever they are in {drive}.
+            </Empty>
+          )}
+
+          {!gathered && listing.data && entries.length === 0 && (
             <Empty icon={<Upload size={20} aria-hidden="true" />} title="This folder is empty">
               Drop files or folders anywhere on this page, or add some.
             </Empty>
@@ -1395,10 +1446,11 @@ export default function BrowserPage() {
               onMove={() => setOpen({ type: "move", entries: chosen })}
               onTrash={() => void moveToTrash(chosen)}
               onDelete={() => setOpen({ type: "delete", entries: chosen })}
+              onStar={() => void setStar(chosen, !chosen.every((e) => e.starred))}
               onRewrite={hasLegacy ? () => void rewrite(chosen) : undefined}
             />
           ) : (
-            !searching &&
+            !gathered &&
             !trouble && (
               <span className="self-end @2xl:hidden">
                 <AddMenu floating {...adds} />
@@ -1412,7 +1464,7 @@ export default function BrowserPage() {
         <DetailsPanel
           drive={drive}
           chosen={chosen}
-          here={searching ? `Matches for “${query}”` : here}
+          here={searching ? `Matches for “${query}”` : starred ? "Starred" : here}
           entries={entries}
           locationOf={locationOf}
           onClose={() => setShowDetails(false)}
@@ -1484,7 +1536,7 @@ export default function BrowserPage() {
         <MoveDialog
           drive={drive}
           entries={open.entries}
-          from={searching ? undefined : parent}
+          from={gathered ? undefined : parent}
           onClose={close}
           onMoved={() => {
             clearSelection();
