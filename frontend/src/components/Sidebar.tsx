@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Folder,
   HardDrive,
+  Image as ImageIcon,
   KeyRound,
   LayoutGrid,
   ListChecks,
@@ -22,7 +23,7 @@ import { Link, useMatch, useNavigate } from "react-router-dom";
 
 import { api, type DriveInfo } from "../api";
 import { useDebug } from "../debug";
-import { driveUrl, starredUrl, trashUrl } from "../format";
+import { driveUrl, photosUrl, starredUrl, trashUrl } from "../format";
 import { musicUrl } from "../music/links";
 import { forgetThumbnails } from "../thumbs";
 import { useTheme } from "../theme";
@@ -39,7 +40,7 @@ const state = (here: boolean) => (here ? "bg-ink/9 text-ink" : "text-ink/75 hove
 
 /** The folder being viewed (no drive on the drives page), whether it is the
  * drive's music instead, and a count bumped each time it is asked to be shown. */
-type Current = { drive: string | null; folder: string | null; music: boolean; trash: boolean; starred: boolean; reveal: number };
+type Current = { drive: string | null; folder: string | null; music: boolean; trash: boolean; starred: boolean; photos: boolean; reveal: number };
 
 /** Scrolls the current row into view once it is asked to be shown. The row may
  * only appear after its parents load, so this also runs when it mounts. */
@@ -199,10 +200,11 @@ function DriveRow({
   const queryClient = useQueryClient();
   const k = key(drive.name, null);
   const open = drive.unlocked && expanded.has(k);
-  const here = current.drive === drive.name && current.folder === null && !current.music && !current.trash && !current.starred;
+  const here = current.drive === drive.name && current.folder === null && !current.music && !current.trash && !current.starred && !current.photos;
   const inMusic = current.drive === drive.name && current.music;
   const inTrash = current.drive === drive.name && current.trash;
   const inStarred = current.drive === drive.name && current.starred;
+  const inPhotos = current.drive === drive.name && current.photos;
   const ref = useReveal<HTMLDivElement>(here, current.reveal);
   const label = (
     <>
@@ -272,6 +274,17 @@ function DriveRow({
             >
               <Music size={15} className="shrink-0 opacity-60" aria-hidden="true" />
               <span className="truncate">Music</span>
+            </Link>
+          </div>
+          <div className="flex items-center pt-px" style={{ paddingLeft: 14 }}>
+            <span className="w-6 shrink-0" aria-hidden="true" />
+            <Link
+              to={photosUrl(drive.name)}
+              aria-current={inPhotos ? "page" : undefined}
+              className={`${ROW} pl-1.5 ${state(inPhotos)}`}
+            >
+              <ImageIcon size={15} className="shrink-0 opacity-60" aria-hidden="true" />
+              <span className="truncate">Photos</span>
             </Link>
           </div>
           <div className="flex items-center pt-px" style={{ paddingLeft: 14 }}>
@@ -390,10 +403,12 @@ export default function Sidebar({
   const inMusic = useMatch("/d/:drive/music/*");
   const inTrash = useMatch("/d/:drive/trash");
   const inStarred = useMatch("/d/:drive/starred");
+  // The gallery sits under the drive too; "photos" there isn't a folder.
+  const inPhotos = useMatch("/d/:drive/photos/*");
   const inFolder = useMatch("/d/:drive/:folderId");
   const inDrive = useMatch("/d/:drive");
-  const drive = (inMusic ?? inTrash ?? inStarred ?? inFolder ?? inDrive)?.params.drive ?? null;
-  const folder = inMusic || inTrash || inStarred ? null : inFolder?.params.folderId ?? null;
+  const drive = (inMusic ?? inTrash ?? inStarred ?? inPhotos ?? inFolder ?? inDrive)?.params.drive ?? null;
+  const folder = inMusic || inTrash || inStarred || inPhotos ? null : inFolder?.params.folderId ?? null;
   // The page's own listing, shared through the cache: the folders above the one being viewed.
   const listing = useQuery({
     queryKey: ["nodes", drive, folder],
@@ -551,7 +566,7 @@ export default function Sidebar({
             <DriveRow
               key={d.name}
               drive={d}
-              current={{ drive, folder, music: inMusic !== null, trash: inTrash !== null, starred: inStarred !== null, reveal }}
+              current={{ drive, folder, music: inMusic !== null, trash: inTrash !== null, starred: inStarred !== null, photos: inPhotos !== null, reveal }}
               expanded={expanded}
               onToggle={toggle}
             />

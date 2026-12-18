@@ -44,6 +44,7 @@ import {
   type PasswordAction,
 } from "../components/driveDialogs";
 import { AddCards, AddMenu, Breadcrumbs, FilterTabs, RewriteMenuItem, SearchBox, SelectionBar, ShortcutsDialog } from "../components/browserBars";
+import { AddToAlbumDialog } from "../components/albums";
 import { DetailsDialog, DetailsPanel } from "../components/details";
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
 import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
@@ -87,6 +88,7 @@ type Open =
   | { type: "webdav" }
   | { type: "reformat" }
   | { type: "shortcuts" }
+  | { type: "addToAlbum"; entries: Entry[] }
   | null;
 
 /** Where a search result lives, e.g. "Photos › Trips › Italy". */
@@ -1447,6 +1449,11 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
               onTrash={() => void moveToTrash(chosen)}
               onDelete={() => setOpen({ type: "delete", entries: chosen })}
               onStar={() => void setStar(chosen, !chosen.every((e) => e.starred))}
+              onAddToAlbum={
+                chosen.some((e) => e.kind === "file" && ["image", "video"].includes(previewKind(e.name, e.size) ?? ""))
+                  ? () => setOpen({ type: "addToAlbum", entries: chosen })
+                  : undefined
+              }
               onRewrite={hasLegacy ? () => void rewrite(chosen) : undefined}
             />
           ) : (
@@ -1568,6 +1575,18 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
           start={open.entry}
           locationOf={locationOf}
           onClose={close}
+        />
+      )}
+      {open?.type === "addToAlbum" && (
+        <AddToAlbumDialog
+          drive={drive}
+          ids={open.entries.map((e) => e.id)}
+          onClose={close}
+          onDone={(message) => {
+            close();
+            clearSelection();
+            setNotice(message);
+          }}
         />
       )}
       {open?.type === "details" && (

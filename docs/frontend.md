@@ -52,6 +52,8 @@ invalidation refreshes everything affected:
 | `["drives"]` | `GET /drives` | Drives created, renamed, deleted, locked, password changed |
 | `["nodes", drive, parent]` | One folder listing | Any change in that drive (`["nodes", drive]` prefix) |
 | `["nodes", drive, "search", q, scope]` | Search results | Same prefix, so results refresh with the folder |
+| `["nodes", drive, "gallery", kind, album]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
+| `["nodes", drive, "albums", ...]` | `GET /albums`, and one album | Same prefix; and after adding to or taking out of an album |
 | `["nodes", drive, "starred"]` | `GET /drives/{name}/starred` | Same prefix, so starring, renaming or moving anything refreshes it |
 | `["info", drive, id]` | A file's details | Never refetched (`staleTime: Infinity`); updated in place by whatever learns more |
 | `["webdav", drive]` | `GET /drives/{name}/webdav` | Set in place when WebDAV is turned on or off |
@@ -86,7 +88,8 @@ Locking or leaving one drive removes `["nodes", drive]` and its thumbnails.
 (`setVaultLockedHandler` → invalidate `["vault"]`), and renders. `App.tsx`
 declares the routes, all inside `Shell`; unknown paths redirect to `/`.
 `/d/:drive/music/*` is the drive's music, and `/d/:drive/trash` and
-`/d/:drive/starred` its trash and starred items, all matched before
+`/d/:drive/starred` its trash and starred items, and `/d/:drive/photos/*`
+its gallery, all matched before
 `/d/:drive/:folderId`. `PlayerProvider` sits inside `VaultGate`, around the
 routes: the music plays on from page to page, and locking stops it.
 
@@ -396,7 +399,25 @@ speed, and a button for each action the server says it takes
 holds rewriting, tag reading and video previews (`POST /api/tasks/hold`).
 Tasks in locked drives are only counted.
 
-## pages/BrowserPage.tsx
+## pages/GalleryPage.tsx
+
+The drive's photos and videos (`/d/:drive/photos`), its albums
+(`/photos/albums`) and one album (`/photos/albums/:albumId`), from
+`GET /gallery` and `/albums`. Newest first, under a heading per month
+(months as the server counts them, in UTC), in square tiles whose size is
+remembered apart from the browser's (`tgdrive.galleryTileSize`). Pages of
+300 are fetched as the end of what is loaded nears (`useInfiniteQuery`),
+and each tile's thumbnail only once it nears the screen (`Picture` in
+`components/albums.tsx`), so a gallery of thousands opens at once.
+
+A click opens the viewer over everything loaded; with something selected,
+or Ctrl or Shift held, it selects instead. The selection can go into an
+album, out of the open one, be starred, shown in its folder, made the
+album's cover, or moved to the trash. `AddToAlbumDialog` makes a new album
+or picks one; the file browser's selection menu offers it too, when
+anything selected is a photo or video.
+
+
 
 The file browser for one drive and folder.
 

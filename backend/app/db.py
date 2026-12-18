@@ -187,6 +187,27 @@ CREATE TABLE IF NOT EXISTS node_stars (
 );
 CREATE INDEX IF NOT EXISTS node_stars_by_drive ON node_stars(drive_id, starred_at);
 
+-- Photo albums (see gallery.py): a name sealed with the drive's album key,
+-- and a set of photos and videos. cover_id is the file chosen to show it,
+-- NULL for the newest; items go with their file.
+CREATE TABLE IF NOT EXISTS albums (
+    id         TEXT PRIMARY KEY,
+    drive_id   TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    name_enc   BLOB NOT NULL,
+    cover_id   TEXT REFERENCES nodes(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS albums_by_drive ON albums(drive_id);
+
+CREATE TABLE IF NOT EXISTS album_items (
+    album_id TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+    node_id  TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    added_at INTEGER NOT NULL,
+    PRIMARY KEY (album_id, node_id)
+);
+CREATE INDEX IF NOT EXISTS album_items_by_node ON album_items(node_id);
+
 -- Ratings, 1 to 5, of songs, albums and artists (their ids don't overlap).
 CREATE TABLE IF NOT EXISTS ratings (
     drive_id  TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,

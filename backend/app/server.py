@@ -27,6 +27,7 @@ from . import crypto, db, thumbs
 from .backup import BackupScheduler
 from .chunkcache import DiskCache
 from .config import Config
+from .gallery import Gallery
 from .music import library as music
 from .music import mixes, namida, playlists, queues, smart
 from .music import year as music_year
@@ -265,6 +266,22 @@ class NodesDelete(BaseModel):
 class NodesStar(BaseModel):
     ids: NodeIds
     starred: bool = True
+
+
+class AlbumCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    ids: list[str] = Field(default_factory=list, max_length=100_000)
+
+
+class AlbumUpdate(BaseModel):
+    """`cover_id` null goes back to the newest file."""
+    model_config = {"extra": "forbid"}
+    name: str | None = Field(None, min_length=1, max_length=200)
+    cover_id: str | None = None
+
+
+class AlbumItems(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=100_000)
 
 
 class NodeRename(BaseModel):
@@ -916,6 +933,89 @@ async def list_starred(drive: Drive = Depends(unlocked_drive), store: Storage = 
             for e, at, path in store.starred(drive)
         ],
     }
+
+
+def get_gallery(request: Request) -> Gallery:
+    return request.app.state.gallery
+
+
+@router.get("/drives/{name}/gallery")
+async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] = None,
+                  album: str | None = None, folder: str | None = None,
+                  offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+                  drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+    """Photos and videos, newest first: all of them, one `kind`, one album's,
+    or those under one folder, `limit` from `offset`. `total` and `months`
+    (how many in each, newest first) count every one. `at` is when it was
+    taken, last modified or added (`source`); a time taken is the camera's
+    own, given as UTC (`local`), so show it in UTC."""
+    items = gallery.select(drive, kind, album, folder)
+    return {
+        "total": len(items),
+        "months": [{"month": m, "count": n} for m, n in gallery.months(items)] if offset == 0 else None,
+        "entries": [
+            {**asdict(e), "media": item.kind, "at": item.at, "source": item.source, "local": item.source == "taken",
+             "path": [{"id": p.id, "name": p.name} for p in path]}
+            for e, item, path in gallery.page(drive, items, offset, limit)
+        ],
+    }
+
+
+@router.get("/drives/{name}/albums")
+async def list_albums(drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+    """Every album, newest change first, with how many photos and videos it
+    shows (none in the trash) and its cover's id (null when empty)."""
+    return {"albums": gallery.albums(drive)}
+
+
+@router.post("/drives/{name}/albums", status_code=201)
+async def create_album(body: AlbumCreate, request: Request, drive: Drive = Depends(unlocked_drive),
+                       gallery: Gallery = Depends(get_gallery)):
+    """A new album, with the photos and videos among `ids` in it (`added` of them)."""
+    album_id, added = gallery.create(drive, body.name, body.ids)
+    _changed(request)
+    return {**gallery.album(drive, album_id), "added": added}
+
+
+@router.get("/drives/{name}/albums/{album_id}")
+async def get_album(album_id: str, drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+    return gallery.album(drive, album_id)
+
+
+@router.patch("/drives/{name}/albums/{album_id}")
+async def update_album(album_id: str, body: AlbumUpdate, request: Request, drive: Drive = Depends(unlocked_drive),
+                       gallery: Gallery = Depends(get_gallery)):
+    gallery.update(drive, album_id, name=body.name, cover_id=body.cover_id,
+                   clear_cover="cover_id" in body.model_fields_set and body.cover_id is None)
+    _changed(request)
+    return gallery.album(drive, album_id)
+
+
+@router.delete("/drives/{name}/albums/{album_id}")
+async def delete_album(album_id: str, request: Request, drive: Drive = Depends(unlocked_drive),
+                       gallery: Gallery = Depends(get_gallery)):
+    """The album goes; its photos and videos stay in the drive."""
+    gallery.delete(drive, album_id)
+    _changed(request)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/albums/{album_id}/add")
+async def add_to_album(album_id: str, body: AlbumItems, request: Request, drive: Drive = Depends(unlocked_drive),
+                       gallery: Gallery = Depends(get_gallery)):
+    """Adds the photos and videos among `ids`; anything else is left out.
+    `added` counts those that weren't in it already."""
+    added = gallery.add(drive, album_id, body.ids)
+    _changed(request)
+    return {**gallery.album(drive, album_id), "added": added}
+
+
+@router.post("/drives/{name}/albums/{album_id}/remove")
+async def remove_from_album(album_id: str, body: AlbumItems, request: Request, drive: Drive = Depends(unlocked_drive),
+                            gallery: Gallery = Depends(get_gallery)):
+    gallery.remove(drive, album_id, body.ids)
+    _changed(request)
+    return gallery.album(drive, album_id)
 
 
 @router.get("/drives/{name}/trash")
@@ -2848,6 +2948,7 @@ async def lifespan(app: FastAPI):
     app.state.discards = set()
     app.state.reformat = Reformatter(store)
     app.state.library = Library(store)
+    app.state.gallery = Gallery(store)
     app.state.history = History(store.conn)
     app.state.favourites = Favourites(store.conn)
     app.state.playlists = Playlists(store.conn)

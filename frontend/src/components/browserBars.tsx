@@ -5,6 +5,7 @@ import {
   FolderInput,
   FolderPlus,
   FolderUp,
+  ImagePlus,
   Layers,
   Link as LinkIcon,
   Pencil,
@@ -333,6 +334,7 @@ export function SelectionBar({
   onTrash,
   onDelete,
   onStar,
+  onAddToAlbum,
   onRewrite,
 }: {
   drive: string;
@@ -350,6 +352,8 @@ export function SelectionBar({
   onDelete: () => void;
   /** Stars the selection, or takes the stars off when all of it is starred. */
   onStar: () => void;
+  /** Left out when nothing selected is a photo or video. */
+  onAddToAlbum?: () => void;
   /** Rewrite the selection's old-format chunks (folders' contents included);
    * left out when the drive has none. */
   onRewrite?: () => void;
@@ -424,6 +428,12 @@ export function SelectionBar({
                 <SquareDashed size={16} />
                 Invert selection
               </MenuItem>
+              {onAddToAlbum && (
+                <MenuItem onSelect={pick(onAddToAlbum)}>
+                  <ImagePlus size={16} />
+                  Add to album
+                </MenuItem>
+              )}
               <MenuItem onSelect={pick(onStar)}>
                 {allStarred ? <StarOff size={16} /> : <Star size={16} />}
                 {allStarred ? "Remove from starred" : "Add to starred"}

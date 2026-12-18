@@ -69,6 +69,9 @@ export const driveUrl = (drive: string, folderId?: string | null) =>
   `/d/${encodeURIComponent(drive)}${folderId ? `/${folderId}` : ""}`;
 export const trashUrl = (drive: string) => `${driveUrl(drive)}/trash`;
 export const starredUrl = (drive: string) => `${driveUrl(drive)}/starred`;
+export const photosUrl = (drive: string) => `${driveUrl(drive)}/photos`;
+export const albumsUrl = (drive: string) => `${photosUrl(drive)}/albums`;
+export const albumUrl = (drive: string, id: string) => `${albumsUrl(drive)}/${id}`;
 
 /** A rough time left, e.g. "40 s", "12 min", "2 h 5 min". */
 export function formatDuration(seconds: number): string {

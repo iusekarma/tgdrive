@@ -28,6 +28,20 @@ export type Entry = {
   /** Starred by the user (not a music star). */
   starred?: boolean;
 };
+/** A photo or video in the gallery. `at` is when it was taken, last modified
+ * or added (`source`); `local` means the camera's own time, given as UTC. */
+export type GalleryEntry = Entry & {
+  media: "image" | "video";
+  at: number;
+  source: "taken" | "modified" | "added";
+  local: boolean;
+  path: Crumb[];
+};
+/** One page of the gallery; `months` (newest first) only with the first. */
+export type GalleryPage = { total: number; months: { month: string; count: number }[] | null; entries: GalleryEntry[] };
+export type GalleryQuery = { kind?: "image" | "video" | null; album?: string | null; folder?: string | null };
+/** `cover` is the id of the file that shows it, null when it is empty. */
+export type PhotoAlbum = { id: string; name: string; count: number; cover: string | null; created_at: number; updated_at: number };
 /** A starred item: when it was starred, and the folders it is in. */
 export type StarredEntry = Entry & { starred_at: number; path: Crumb[] };
 /** An item in the trash: when it was put there, when it goes for good (null: never), and the folders it was in. */
@@ -831,6 +845,25 @@ export const api = {
   /** Stars the items, or with `starred` false takes their stars off. */
   starMany: (drive: string, ids: string[], starred = true) =>
     request<void>("POST", `${drivePath(drive)}/nodes/star`, { ids, starred }),
+  gallery: (drive: string, q: GalleryQuery, offset: number, limit: number) =>
+    request<GalleryPage>(
+      "GET",
+      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, offset, limit })}`,
+    ),
+  photoAlbums: (drive: string) => request<{ albums: PhotoAlbum[] }>("GET", `${drivePath(drive)}/albums`),
+  photoAlbum: (drive: string, id: string) => request<PhotoAlbum>("GET", `${drivePath(drive)}/albums/${id}`),
+  /** With the photos and videos among `ids` in it; `added` says how many. */
+  createAlbum: (drive: string, name: string, ids: string[] = []) =>
+    request<PhotoAlbum & { added: number }>("POST", `${drivePath(drive)}/albums`, { name, ids }),
+  /** `cover_id` null goes back to the newest file. */
+  updateAlbum: (drive: string, id: string, changes: { name?: string; cover_id?: string | null }) =>
+    request<PhotoAlbum>("PATCH", `${drivePath(drive)}/albums/${id}`, changes),
+  deleteAlbum: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/albums/${id}`),
+  /** Only photos and videos go in; `added` counts those new to it. */
+  addToAlbum: (drive: string, id: string, ids: string[]) =>
+    request<PhotoAlbum & { added: number }>("POST", `${drivePath(drive)}/albums/${id}/add`, { ids }),
+  removeFromAlbum: (drive: string, id: string, ids: string[]) =>
+    request<PhotoAlbum>("POST", `${drivePath(drive)}/albums/${id}/remove`, { ids }),
   /** Newest star first; items in the trash are left out. */
   starredNodes: (drive: string) => request<{ entries: StarredEntry[] }>("GET", `${drivePath(drive)}/starred`),
 
