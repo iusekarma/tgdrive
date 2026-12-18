@@ -11,6 +11,19 @@ import { Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 // file browser.
 
 export const albumsKey = (drive: string) => ["nodes", drive, "albums"];
+export const foldersKey = (drive: string) => ["nodes", drive, "gallery-folders"];
+export const hiddenKey = (drive: string) => ["nodes", drive, "gallery-hidden"];
+
+/** Hides a folder from the gallery (`hide`), or shows it there again. */
+export function useHideFolder(drive: string) {
+  const queryClient = useQueryClient();
+  return async (id: string, hide: boolean) => {
+    const { folders } = await queryClient.fetchQuery({ queryKey: hiddenKey(drive), queryFn: () => api.galleryHidden(drive) });
+    const ids = folders.map((f) => f.id).filter((f) => f !== id);
+    await api.setGalleryHidden(drive, hide ? [...ids, id] : ids);
+    await queryClient.invalidateQueries({ queryKey: ["nodes", drive] });
+  };
+}
 
 /** A file's thumbnail, fetched only once it comes near the screen: a
  * gallery can hold thousands. `fallback` shows while there is none. */

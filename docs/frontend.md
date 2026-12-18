@@ -53,6 +53,8 @@ invalidation refreshes everything affected:
 | `["nodes", drive, parent]` | One folder listing | Any change in that drive (`["nodes", drive]` prefix) |
 | `["nodes", drive, "search", q, scope]` | Search results | Same prefix, so results refresh with the folder |
 | `["nodes", drive, "gallery", kind, album]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
+| `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
+| `["dates", drive]` | `GET /gallery/dates`: the date-reading job | Polled every 1.5 s while it runs |
 | `["nodes", drive, "albums", ...]` | `GET /albums`, and one album | Same prefix; and after adding to or taking out of an album |
 | `["nodes", drive, "starred"]` | `GET /drives/{name}/starred` | Same prefix, so starring, renaming or moving anything refreshes it |
 | `["info", drive, id]` | A file's details | Never refetched (`staleTime: Infinity`); updated in place by whatever learns more |
@@ -401,14 +403,26 @@ Tasks in locked drives are only counted.
 
 ## pages/GalleryPage.tsx
 
-The drive's photos and videos (`/d/:drive/photos`), its albums
-(`/photos/albums`) and one album (`/photos/albums/:albumId`), from
-`GET /gallery` and `/albums`. Newest first, under a heading per month
+The drive's photos and videos (`/d/:drive/photos`), the folders they are
+in (`/photos/folders`) and one folder (`/photos/folders/:folderId`, `root`
+for the top of the drive), its albums (`/photos/albums`) and one album
+(`/photos/albums/:albumId`), from `GET /gallery`, `/gallery/folders` and
+`/albums`. The timeline leaves out folders hidden from Photos. The Folders page
+lists folders newest first or by name (natural order, then by where they
+are; remembered as `tgdrive.photoFoldersByName`), and lists hidden ones apart, to show again, and a folder's menu in the file
+browser hides or shows it (`useHideFolder`). When some files aren't dated by
+when they were taken, the timeline offers to read their dates on the server
+(`POST /gallery/dates`), shows the job's progress while it runs, and
+refreshes when it ends. Newest first, under a heading per month
 (months as the server counts them, in UTC), in square tiles whose size is
 remembered apart from the browser's (`tgdrive.galleryTileSize`). Pages of
 300 are fetched as the end of what is loaded nears (`useInfiniteQuery`),
 and each tile's thumbnail only once it nears the screen (`Picture` in
 `components/albums.tsx`), so a gallery of thousands opens at once.
+
+The Starred toggle beside All/Photos/Videos keeps only what is starred, or
+in a starred folder (`starred` on `GET /gallery`), on the timeline, a folder
+or an album.
 
 A click opens the viewer over everything loaded; with something selected,
 or Ctrl or Shift held, it selects instead. The selection can go into an

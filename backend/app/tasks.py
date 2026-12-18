@@ -47,7 +47,7 @@ class TaskError(StorageError):
 
 class Tasks:
     def __init__(self, store: Storage, uploads: UploadQueue, imports, torrents, reformat, scanner,
-                 sheets=None, backup=None):
+                 sheets=None, backup=None, dates=None):
         self.store = store
         self.uploads = uploads
         self.imports = imports
@@ -56,6 +56,8 @@ class Tasks:
         self.scanner = scanner
         self.sheets = sheets
         self.backup = backup
+        #: Reading photos' and videos' dates (photodates.DateScanner).
+        self.dates = dates
         self.held = False
 
     # --- the list
@@ -91,7 +93,10 @@ class Tasks:
                 add(job.drive.id, {"id": f"{kind}:{job.id}", "kind": kind, "name": d["name"], "state": state,
                                    "progress": _bytes(d["stored"], d["size"]), "speed": d["speed"],
                                    "note": d["note"], "error": d["error"], "actions": actions})
-        for kind, runner, unit in (("reformat", self.reformat, "pieces"), ("tags", self.scanner, "songs")):
+        runners = [("reformat", self.reformat, "pieces"), ("tags", self.scanner, "songs")]
+        if self.dates is not None:
+            runners.append(("dates", self.dates, "files"))
+        for kind, runner, unit in runners:
             for drive_id, job in list(runner.jobs.items()):
                 st = job.status()
                 if st["state"] == "done":
@@ -103,7 +108,8 @@ class Tasks:
                            ["resume"] if state == "paused" else []) + ["cancel"]
                 wait = st.get("wait")
                 add(drive_id, {"id": f"{kind}:{drive_id}", "kind": kind,
-                               "name": "Rewriting old chunks" if kind == "reformat" else "Reading music tags",
+                               "name": {"reformat": "Rewriting old chunks", "tags": "Reading music tags",
+                                        "dates": "Reading photo dates"}[kind],
                                "state": state, "actions": actions, "error": st["error"],
                                "note": wait and wait["reason"],
                                "progress": {"done": st["done"] + st["skipped"] + st["failed"], "total": st["total"],
@@ -169,8 +175,8 @@ class Tasks:
             else:
                 raise TaskError(f"a download can't {action}")
             return
-        if kind in ("reformat", "tags"):
-            runner = self.reformat if kind == "reformat" else self.scanner
+        if kind in ("reformat", "tags") or (kind == "dates" and self.dates is not None):
+            runner = {"reformat": self.reformat, "tags": self.scanner, "dates": self.dates}[kind]
             if ref not in runner.jobs or not visible(ref):
                 raise NotFound("no such task")
             if action not in ("pause", "resume", "cancel"):
@@ -195,6 +201,8 @@ class Tasks:
         self.held = held
         self.reformat.hold(held)
         self.scanner.hold(held)
+        if self.dates is not None:
+            self.dates.hold(held)
         if self.sheets is not None:
             self.sheets.hold(held)
         gate = getattr(self.store.transport, "sends", None)

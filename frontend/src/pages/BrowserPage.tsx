@@ -2,6 +2,8 @@ import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-quer
 import {
   CircleHelp,
   Download,
+  Eye,
+  EyeOff,
   Film,
   Folder,
   FolderInput,
@@ -44,13 +46,13 @@ import {
   type PasswordAction,
 } from "../components/driveDialogs";
 import { AddCards, AddMenu, Breadcrumbs, FilterTabs, RewriteMenuItem, SearchBox, SelectionBar, ShortcutsDialog } from "../components/browserBars";
-import { AddToAlbumDialog } from "../components/albums";
+import { AddToAlbumDialog, hiddenKey, useHideFolder } from "../components/albums";
 import { DetailsDialog, DetailsPanel } from "../components/details";
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
 import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
 import { GridView, ListingSkeleton, ListView, type ListingHandle, type ListingProps } from "../components/listing";
 import { DeleteMenuItem, Menu, MENU_ROW, MenuDivider, MenuItem } from "../components/menu";
-import { Dock, Page, scrollToTop, Toast, Topbar } from "../components/shell";
+import { Dock, Page, Toast, Topbar } from "../components/shell";
 import { SortMenu } from "../components/SortMenu";
 import { Viewer } from "../components/viewer";
 import { Button, ErrorNote, ICON_BUTTON, TileSizeToggle, useSavedTileSize, useSavedView, ViewToggle } from "../components/ui";
@@ -215,6 +217,9 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     enabled: starred && !searching,
   });
   const drives = useQuery({ queryKey: ["drives"], queryFn: api.drives });
+  // Folders hidden from the gallery, for their menus to offer showing them again.
+  const galleryHidden = useQuery({ queryKey: hiddenKey(drive), queryFn: () => api.galleryHidden(drive), enabled: !!drive });
+  const hideFolder = useHideFolder(drive);
   // Older-format pieces left in the drive. New uploads are all in the current
   // format, so once none are left (and no rewrite is unfinished) the rewrite
   // options are hidden. RewriteToast keeps this fresh while a rewrite runs.
@@ -262,7 +267,6 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     setSelected(new Set());
     setCursor(null);
     setFilter(null);
-    scrollToTop();
     anchor.current = null;
     returnTo.current = lastFolder.current;
     lastFolder.current = parent;
@@ -932,6 +936,21 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                 >
                   <Download size={16} />
                   Download as zip
+                </MenuItem>
+              )}
+              {entry.kind === "dir" && galleryHidden.data && (
+                <MenuItem
+                  onSelect={() => {
+                    closeMenu();
+                    const hidden = galleryHidden.data.folders.some((f) => f.id === entry.id);
+                    void hideFolder(entry.id, !hidden).then(
+                      () => setNotice(hidden ? `${entry.name} shows in Photos again` : `${entry.name} is hidden from Photos, with the folders in it`),
+                      (err) => setNotice(err instanceof Error ? err.message : "Couldn't change that."),
+                    );
+                  }}
+                >
+                  {galleryHidden.data.folders.some((f) => f.id === entry.id) ? <Eye size={16} /> : <EyeOff size={16} />}
+                  {galleryHidden.data.folders.some((f) => f.id === entry.id) ? "Show in Photos" : "Hide from Photos"}
                 </MenuItem>
               )}
               {locations.has(entry.id) && (

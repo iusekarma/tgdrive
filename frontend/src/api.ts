@@ -38,8 +38,18 @@ export type GalleryEntry = Entry & {
   path: Crumb[];
 };
 /** One page of the gallery; `months` (newest first) only with the first. */
-export type GalleryPage = { total: number; months: { month: string; count: number }[] | null; entries: GalleryEntry[] };
-export type GalleryQuery = { kind?: "image" | "video" | null; album?: string | null; folder?: string | null };
+export type GalleryPage = {
+  total: number;
+  months: { month: string; count: number }[] | null;
+  /** How many have no date taken and weren't read for one yet; only with the first page. */
+  undated: number | null;
+  entries: GalleryEntry[];
+};
+/** A folder with photos or videos right in it; `id` "root" is the top of the drive. */
+export type GalleryFolder = { id: string; name: string; path: Crumb[]; count: number; cover: string; at: number; hidden: boolean };
+export type HiddenFolder = { id: string; name: string; path: Crumb[] };
+/** `starred`: only what is starred, or in a starred folder. */
+export type GalleryQuery = { kind?: "image" | "video" | null; album?: string | null; folder?: string | null; starred?: boolean };
 /** `cover` is the id of the file that shows it, null when it is empty. */
 export type PhotoAlbum = { id: string; name: string; count: number; cover: string | null; created_at: number; updated_at: number };
 /** A starred item: when it was starred, and the folders it is in. */
@@ -599,7 +609,7 @@ export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss"
 /** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line. */
 export type Task = {
   id: string;
-  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "preview" | "pack" | "thumbs" | "backup";
+  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "preview" | "pack" | "thumbs" | "backup";
   /** The drive it is in; null for uploads from browsers and the server's own work. */
   drive: string | null;
   name: string;
@@ -848,8 +858,17 @@ export const api = {
   gallery: (drive: string, q: GalleryQuery, offset: number, limit: number) =>
     request<GalleryPage>(
       "GET",
-      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, offset, limit })}`,
+      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, starred: q.starred || null, offset, limit })}`,
     ),
+  galleryFolders: (drive: string) => request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders`),
+  galleryHidden: (drive: string) => request<{ folders: HiddenFolder[] }>("GET", `${drivePath(drive)}/gallery/hidden`),
+  /** Replaces the folders hidden from the gallery. */
+  setGalleryHidden: (drive: string, ids: string[]) =>
+    request<{ folders: HiddenFolder[] }>("PUT", `${drivePath(drive)}/gallery/hidden`, { ids }),
+  datesJob: (drive: string) => request<{ job: ScanJob | null }>("GET", `${drivePath(drive)}/gallery/dates`),
+  /** Reads when every undated photo and video was taken, on the server. */
+  readDates: (drive: string) => request<{ job: ScanJob; added: number }>("POST", `${drivePath(drive)}/gallery/dates`, {}),
+  cancelDates: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/gallery/dates`),
   photoAlbums: (drive: string) => request<{ albums: PhotoAlbum[] }>("GET", `${drivePath(drive)}/albums`),
   photoAlbum: (drive: string, id: string) => request<PhotoAlbum>("GET", `${drivePath(drive)}/albums/${id}`),
   /** With the photos and videos among `ids` in it; `added` says how many. */

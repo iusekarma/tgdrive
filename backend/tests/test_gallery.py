@@ -1,7 +1,12 @@
 """The gallery and albums, through the API."""
+import io
 import os
+import struct
 import tempfile
+import time
 import unittest
+
+from PIL import Image
 
 try:
     from fastapi.testclient import TestClient
@@ -113,3 +118,96 @@ class GalleryTest(unittest.TestCase):
         self.assertEqual(self.c.get(f"{DRIVE}/albums/{aid}").status_code, 404)
         self.assertEqual(self.c.get(f"{DRIVE}/gallery", params={"album": aid}).status_code, 404)
         self.assertEqual([e["id"] for e in self.gallery()["entries"]], [a])   # the files stay
+
+    def test_hidden_folders_and_folder_list(self):
+        shots = self.c.post(f"{DRIVE}/folders", json={"name": "Screenshots"}).json()["id"]
+        deep = self.c.post(f"{DRIVE}/folders", json={"name": "2024", "parent_id": shots}).json()["id"]
+        top = self.upload("top.jpg", info={"taken": "2024-05-01 10:00:00"})
+        shot = self.upload("s.png", shots, {"taken": "2024-06-01 10:00:00"})
+        old = self.upload("old.png", deep, {"taken": "2024-01-01 10:00:00"})
+
+        folders = self.c.get(f"{DRIVE}/gallery/folders").json()["folders"]
+        self.assertEqual([(f["id"], f["name"], f["count"], f["cover"]) for f in folders],
+                         [(shots, "Screenshots", 1, shot), ("root", "main", 1, top), (deep, "2024", 1, old)])
+        self.assertEqual(folders[2]["path"], [{"id": shots, "name": "Screenshots"}])
+        # A folder's page has only what is right in it.
+        self.assertEqual([e["id"] for e in self.gallery(folder=shots)["entries"]], [shot])
+        self.assertEqual([e["id"] for e in self.gallery(folder="root")["entries"]], [top])
+
+        album = self.c.post(f"{DRIVE}/albums", json={"name": "Keep", "ids": [old]}).json()["id"]
+        r = self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [shots]})
+        self.assertEqual(r.json()["folders"], [{"id": shots, "name": "Screenshots", "path": []}])
+        # Hidden from the timeline, at any depth; still in albums and on its own page.
+        self.assertEqual([e["id"] for e in self.gallery()["entries"]], [top])
+        self.assertEqual([e["id"] for e in self.gallery(album=album)["entries"]], [old])
+        self.assertEqual([e["id"] for e in self.gallery(folder=deep)["entries"]], [old])
+        self.assertTrue(all(f["hidden"] for f in self.c.get(f"{DRIVE}/gallery/folders").json()["folders"]
+                            if f["id"] != "root"))
+        self.assertEqual(self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [top]}).status_code, 400)
+        # A hidden folder deleted drops out of the list.
+        self.c.post(f"{DRIVE}/nodes/delete", json={"ids": [shots]})
+        self.assertEqual(self.c.get(f"{DRIVE}/gallery/hidden").json(), {"folders": []})
+
+    def test_starred_filter(self):
+        trip = self.c.post(f"{DRIVE}/folders", json={"name": "Trip"}).json()["id"]
+        day = self.c.post(f"{DRIVE}/folders", json={"name": "Day 1", "parent_id": trip}).json()["id"]
+        hid = self.c.post(f"{DRIVE}/folders", json={"name": "Hidden"}).json()["id"]
+        deep = self.upload("deep.jpg", day, {"taken": "2024-03-01 10:00:00"})
+        loose = self.upload("loose.jpg", None, {"taken": "2024-02-01 10:00:00"})
+        self.upload("other.jpg", None, {"taken": "2024-01-01 10:00:00"})
+        secret = self.upload("secret.jpg", hid, {"taken": "2023-12-01 10:00:00"})
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [hid]})
+        self.assertEqual(self.gallery(starred="true")["total"], 0)
+
+        # A starred file, everything in a starred folder at any depth, and a
+        # starred file in a hidden folder: a star is chosen, as an album is.
+        self.c.post(f"{DRIVE}/nodes/star", json={"ids": [trip, loose, secret]})
+        self.assertEqual([e["id"] for e in self.gallery(starred="true")["entries"]], [deep, loose, secret])
+        self.assertEqual([e["id"] for e in self.gallery(starred="true", folder="root")["entries"]], [loose])
+        self.assertEqual(self.gallery(starred="true", kind="video")["total"], 0)
+        self.c.post(f"{DRIVE}/nodes/star", json={"ids": [trip], "starred": False})
+        self.assertEqual([e["id"] for e in self.gallery(starred="true")["entries"]], [loose, secret])
+
+    def test_reading_dates(self):
+        exif = Image.Exif()
+        exif[0x0110] = "Pixel 9"
+        exif.get_ifd(0x8769)[0x9003] = "2023:04:05 06:07:08"
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 48), (10, 120, 200)).save(buf, "JPEG", exif=exif)
+        jpg = self.upload("cam.jpg", data=buf.getvalue())
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32)).save(buf, "PNG")
+        png = self.upload("plain.png", data=buf.getvalue())
+        mp4 = self.upload("clip.mp4", data=_mp4(created=1_700_000_000))
+        self.upload("notes.txt")
+        self.assertEqual(self.gallery()["undated"], 3)
+
+        r = self.c.post(f"{DRIVE}/gallery/dates", json={})
+        self.assertEqual(r.json()["added"], 3)
+        for _ in range(100):
+            job = self.c.get(f"{DRIVE}/gallery/dates").json()["job"]
+            if job["state"] == "done":
+                break
+            time.sleep(0.05)
+        self.assertEqual((job["done"], job["failed"]), (3, 0))
+
+        got = {e["id"]: e for e in self.gallery()["entries"]}
+        self.assertEqual((got[jpg]["source"], got[jpg]["at"]), ("taken", 1680674828))
+        self.assertEqual((got[mp4]["source"], got[mp4]["at"]), ("taken", 1_700_000_000))
+        self.assertEqual(got[png]["source"], "added")
+        self.assertEqual(self.c.get(f"{DRIVE}/files/{jpg}/info").json()["camera"], "Pixel 9")
+        # Read once: nothing is left to read, the PNG included.
+        self.assertEqual(self.gallery()["undated"], 0)
+        self.assertEqual(self.c.post(f"{DRIVE}/gallery/dates", json={}).json()["added"], 0)
+        tasks = self.c.get("/api/tasks").json()
+        self.assertNotIn("dates", [t["kind"] for t in tasks.get("tasks", [])])
+
+
+def _box(kind: bytes, body: bytes) -> bytes:
+    return struct.pack(">I", 8 + len(body)) + kind + body
+
+
+def _mp4(created: int) -> bytes:
+    """ftyp, a big mdat, then moov with an mvhd: the layout of a camera's file."""
+    mvhd = _box(b"mvhd", bytes(4) + struct.pack(">II", created + 2_082_844_800, created + 2_082_844_800) + bytes(88))
+    return _box(b"ftyp", b"isom" + bytes(4)) + _box(b"mdat", os.urandom(5000)) + _box(b"moov", mvhd)

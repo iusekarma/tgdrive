@@ -24,6 +24,9 @@ export const DEFAULT_SORT: Sort = { key: "name", desc: false };
 // Natural order: "2.jpg" before "10.jpg", case and accents ignored.
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
+/** Names in natural order ("2" before "10"), case and accents aside. */
+export const compareNames = (a: string, b: string) => collator.compare(a, b);
+
 const extension = (e: Entry) => {
   const dot = e.name.lastIndexOf(".");
   return e.kind === "dir" || dot <= 0 ? "" : e.name.slice(dot + 1).toLowerCase();
