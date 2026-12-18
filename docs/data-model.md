@@ -96,6 +96,19 @@ erDiagram
         TEXT target_id PK "node id, al-... or ar-..."
         INTEGER starred_at
     }
+    albums {
+        TEXT id PK
+        TEXT drive_id FK
+        BLOB name_enc "sealed with the drive's album key"
+        TEXT cover_id FK "NULL: the newest"
+        INTEGER created_at
+        INTEGER updated_at
+    }
+    album_items {
+        TEXT album_id PK,FK
+        TEXT node_id PK,FK
+        INTEGER added_at
+    }
     node_stars {
         TEXT node_id PK,FK
         TEXT drive_id FK
@@ -176,6 +189,10 @@ erDiagram
     drives ||--o{ stars : "ON DELETE CASCADE"
     drives ||--o{ node_stars : "ON DELETE CASCADE"
     nodes ||--o| node_stars : "ON DELETE CASCADE"
+    drives ||--o{ albums : "ON DELETE CASCADE"
+    albums ||--o{ album_items : "ON DELETE CASCADE"
+    nodes ||--o{ album_items : "ON DELETE CASCADE"
+    nodes ||--o{ albums : "cover_id, ON DELETE SET NULL"
     drives ||--o{ ratings : "ON DELETE CASCADE"
     drives ||--o{ playlists : "ON DELETE CASCADE"
     drives ||--o{ queues : "ON DELETE CASCADE"
@@ -299,6 +316,14 @@ deleting a file or folder (or anything above it) takes its star away. An
 item in the trash keeps its star, and is left out of the Starred page until
 it is restored. Like `plays`, the ids and times are plain: the database
 shows which nodes are starred, not what they are.
+**`albums`** are the gallery's photo albums (see
+[backend.md](backend.md#gallerypy)): a name sealed with the drive's album
+key ([crypto.md](crypto.md)), and **`album_items`**, the photos and videos
+in each, by node id. They have no order of their own: an album shows in
+the gallery's order, newest first. `cover_id` is the file chosen to show
+the album, NULL for its newest. Deleting a file takes it out of every album
+(and off any cover); one in the trash stays in, and is only left out of
+what is shown and counted.
 **`playlists`** keep their name and comment sealed with
 `DriveKeys.seal_music`; **`playlist_items`** are node ids in `position`
 order, so deleting a file takes it out of every playlist. **`queues`** are
@@ -364,6 +389,7 @@ Two ordering rules keep the database and the channel consistent:
 | "Thumbnail could not be made" set | `Storage._thumb_failed` | One more attempt per image |
 | Thumbnails waiting for their pack | `Storage._thumb_queue` | Nothing: `resume_thumbnails()` finds them in the cache again |
 | Each drive's music index | `Library._cache` | Nothing: built again on first use |
+| Each drive's gallery index (photos and videos, by date) | `Gallery._cache` | Nothing: built again on first use |
 | Each song's listen count | `History._stats` | Nothing: counted again on first use |
 | Each drive's stars and ratings | `Favourites._cache` | Nothing: read again on first use |
 | Tag reading in progress | `TagScanner.jobs` | Starting it again reads what still has no tags |

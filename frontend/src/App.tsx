@@ -8,6 +8,7 @@ import BrowserPage from "./pages/BrowserPage";
 import ActivityPage from "./pages/ActivityPage";
 import DebugPage from "./pages/DebugPage";
 import DrivesPage from "./pages/DrivesPage";
+import GalleryPage from "./pages/GalleryPage";
 import MusicPage from "./pages/MusicPage";
 import TasksPage from "./pages/TasksPage";
 import TrashPage from "./pages/TrashPage";
@@ -29,6 +30,9 @@ export default function App() {
               <Route path="/d/:drive/trash" element={<TrashPage />} />
               {/* Starred items stand in for a folder, as search results do. */}
               <Route path="/d/:drive/starred" element={<BrowserPage starred />} />
+              <Route path="/d/:drive/photos" element={<GalleryPage key="photos" view="photos" />} />
+              <Route path="/d/:drive/photos/albums" element={<GalleryPage view="albums" />} />
+              <Route path="/d/:drive/photos/albums/:albumId" element={<GalleryPage view="album" />} />
               <Route path="/d/:drive/:folderId" element={<BrowserPage />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />

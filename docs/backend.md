@@ -561,6 +561,31 @@ starting again picks up what is still in format 1.
 
 ---
 
+## gallery.py
+
+The gallery: every photo and video in a drive, newest first, and photo
+albums. `media_kind()` tells photos and videos by extension, as
+`previewKind` in the frontend does (`.ts` only when large, as
+`videosheets.is_video`).
+
+`Gallery.items()` is the index: one `Item` (id, kind, date, folder) per
+photo and video not in the trash or under a folder in it. It is built from
+one query over the drive's nodes, decrypting names and, for files that have
+details, their details to find the date: when it was taken (EXIF), else its
+own last-modified time, else when it was uploaded. A time taken has no time
+zone, so it is kept as if it were UTC and shown in UTC (`local` in the
+API), which keeps the camera's day and hour. The index is cached per drive
+until `Storage.version` moves, as the music index is; the details being
+read bump the version too, so new dates show. `page()` reads the rows of
+just the page asked for, so names, stars and thumbnails are always current.
+`months()` counts per month for the headings.
+
+Albums (`albums`, `album_items`) hold photos and videos only: `add()`
+leaves out anything else and says how many were new. The name is sealed
+with `DriveKeys.seal_album`. `albums()` counts only what the index has, so
+items in the trash aren't counted; the cover is the one chosen, else the
+newest.
+
 ## music/
 
 A drive's music library. Phases and what comes next are in
