@@ -840,8 +840,12 @@ async def delete_drive(name: str, body: Unlock, request: Request, session: Sessi
 @router.get("/drives/{name}/nodes")
 async def list_nodes(parent: str | None = None, drive: Drive = Depends(unlocked_drive),
                      store: Storage = Depends(get_store)):
+    """What is in a folder (the top of the drive without `parent`), the folders
+    down to it (`path`) and whether it is starred."""
+    path = store.path(drive, parent)
     return {
-        "path": [{"id": e.id, "name": e.name} for e in store.path(drive, parent)],
+        "path": [{"id": e.id, "name": e.name} for e in path],
+        "starred": bool(path) and path[-1].starred,
         "entries": [asdict(e) for e in store.list(drive, parent)],
     }
 
@@ -960,16 +964,19 @@ async def get_gallery(request: Request) -> Gallery:
 @router.get("/drives/{name}/gallery")
 async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] = None,
                   album: str | None = None, folder: str | None = None, starred: bool = False,
+                  order: Annotated[str, Query(pattern="^(newest|oldest)$")] = "newest",
                   offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=1000)] = 200,
                   drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
-    """Photos and videos, newest first, `limit` from `offset`: the timeline
+    """Photos and videos, newest first (or `order` "oldest" first), `limit` from `offset`: the timeline
     (folders hidden from the gallery left out), one album's, or those right
     in one folder (`folder` "root" for the top of the drive); of one `kind`
-    or both; with `starred`, only what is starred or in a starred folder. `total`, `months` (how many in each, newest first) and
+    or both; with `starred`, only what is starred or in a starred folder. `total`, `months` (how many in each, in the same order) and
     `undated` (not dated by when taken, nor read for it yet) count every one. `at` is when it was
     taken, last modified or added (`source`); a time taken is the camera's
     own, given as UTC (`local`), so show it in UTC."""
     items = gallery.select(drive, kind, album, folder, starred)
+    if order == "oldest":
+        items = items[::-1]   # a copy: `select` may hand back the cached list
     first = offset == 0
     return {
         "total": len(items),

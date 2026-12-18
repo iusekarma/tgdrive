@@ -1,5 +1,7 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   CalendarClock,
   Check,
   ChevronLeft,
@@ -123,6 +125,8 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   const queryClient = useQueryClient();
   const [kind, setKind] = useState<Kind>("all");
   const [starredOnly, setStarredOnly] = useState(false);
+  // Newest first, or oldest first; remembered in this browser, for the timeline, folders and albums alike.
+  const [oldestFirst, setOldestFirst] = useSavedFlag("tgdrive.photosOldestFirst");
   const [tileSize, setTileSize] = useSavedTileSize("tgdrive.galleryTileSize");
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<number | null>(null);
@@ -160,11 +164,11 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   });
   // Under "nodes", so a change anywhere in the drive (a move, the trash) refreshes it.
   const gallery = useInfiniteQuery({
-    queryKey: ["nodes", drive, "gallery", kind, albumId, folderId, starredOnly],
+    queryKey: ["nodes", drive, "gallery", kind, albumId, folderId, starredOnly, oldestFirst],
     queryFn: ({ pageParam }) =>
       api.gallery(
         drive,
-        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, starred: starredOnly },
+        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, starred: starredOnly, oldestFirst },
         pageParam,
         PAGE,
       ),
@@ -264,10 +268,10 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
 
   async function trash(items: Entry[]) {
     const ids = items.map((e) => e.id);
-    if (await act(() => api.trashMany(drive, ids), "Couldn't move that to the trash.")) {
-      setSelected(new Set());
-      setTrashed(ids);
-    }
+    if (!(await act(() => api.trashMany(drive, ids), "Couldn't move that to the trash."))) return false;
+    setSelected(new Set());
+    setTrashed(ids);
+    return true;
   }
 
   async function star(items: Entry[]) {
@@ -432,6 +436,11 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
               <Star size={14} className={starredOnly ? "fill-current text-accent" : ""} aria-hidden="true" />
               <span className="hidden @2xl:inline">Starred</span>
             </button>
+            <OrderToggle
+              desc={!oldestFirst}
+              onChange={(desc) => setOldestFirst(!desc)}
+              labels={["Oldest first", "Newest first"]}
+            />
             <Segmented
               label="Show"
               value={kind}
@@ -589,6 +598,8 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
           start={viewing}
           locationOf={(e) => where(drive, e as GalleryEntry)}
           onClose={() => setViewing(null)}
+          onStar={(e, on) => act(() => api.starMany(drive, [e.id], on), "Couldn't change the star.")}
+          onTrash={(e) => trash([e])}
         />
       )}
       {dialog === "add" && (
@@ -709,19 +720,41 @@ function FolderCard({ drive, folder }: { drive: string; folder: GalleryFolder })
   );
 }
 
+/** Which way round a sort goes: one button that flips it. `labels` are [ascending, descending]. */
+function OrderToggle({ desc, onChange, labels }: { desc: boolean; onChange: (desc: boolean) => void; labels: [string, string] }) {
+  const Icon = desc ? ArrowDownWideNarrow : ArrowUpNarrowWide;
+  const now = labels[desc ? 1 : 0];
+  return (
+    <button
+      type="button"
+      onClick={() => onChange(!desc)}
+      aria-label={`${now}; switch to ${labels[desc ? 0 : 1].toLowerCase()}`}
+      title={`${now} (click for ${labels[desc ? 0 : 1].toLowerCase()})`}
+      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[13px] text-muted transition-colors hover:text-ink"
+    >
+      <Icon size={14} aria-hidden="true" />
+      <span className="hidden @2xl:inline">{now}</span>
+    </button>
+  );
+}
+
 function FoldersView({ drive }: { drive: string }) {
   const folders = useQuery({ queryKey: foldersKey(drive), queryFn: () => api.galleryFolders(drive) });
   const hidden = useQuery({ queryKey: hiddenKey(drive), queryFn: () => api.galleryHidden(drive) });
   const hideFolder = useHideFolder(drive);
   const [error, setError] = useState<string | null>(null);
-  // Newest first, as the server sends them, or by name; remembered in this browser.
+  // By newest file (newest first, as the server sends them) or by name (A to Z), either
+  // way round; both remembered in this browser.
   const [byName, setByName] = useSavedFlag("tgdrive.photoFoldersByName");
+  const [reversed, setReversed] = useSavedFlag("tgdrive.photoFoldersReversed");
   const all = useMemo(() => {
-    const list = folders.data?.folders ?? [];
-    if (!byName) return list;
-    const where = (f: GalleryFolder) => f.path.map((c) => c.name).join("/");
-    return [...list].sort((a, b) => compareNames(a.name, b.name) || compareNames(where(a), where(b)));
-  }, [folders.data, byName]);
+    let list = folders.data?.folders ?? [];
+    if (byName) {
+      const where = (f: GalleryFolder) => f.path.map((c) => c.name).join("/");
+      list = [...list].sort((a, b) => compareNames(a.name, b.name) || compareNames(where(a), where(b)));
+    }
+    return reversed ? [...list].reverse() : list;
+  }, [folders.data, byName, reversed]);
   const shown = all.filter((f) => !f.hidden);
   const hiddenOnes = all.filter((f) => f.hidden);
   const grid = "mt-5 grid gap-x-4 gap-y-6";
@@ -747,6 +780,12 @@ function FoldersView({ drive }: { drive: string }) {
               { value: "newest", label: "Newest" },
               { value: "name", label: "Name" },
             ]}
+          />
+          <OrderToggle
+            // Newest first and A to Z are each sort's usual way round.
+            desc={byName ? reversed : !reversed}
+            onChange={(desc) => setReversed(byName ? desc : !desc)}
+            labels={byName ? ["A to Z", "Z to A"] : ["Oldest first", "Newest first"]}
           />
         </div>
         <ErrorNote>{error ?? (folders.error ? folders.error.message : null)}</ErrorNote>

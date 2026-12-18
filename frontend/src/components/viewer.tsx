@@ -1,7 +1,7 @@
 import { useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   BookImage, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, GalleryThumbnails, Download, File as FileIcon, FileArchive, FileText, Film, Folder, Image as ImageIcon, Images, Info, List,
-  Lock, Maximize, Minimize, Music, Play, RectangleVertical, Rows2, Scaling, StretchHorizontal, X, type LucideIcon,
+  Lock, Maximize, Minimize, Music, Play, RectangleVertical, Rows2, Scaling, Star, StretchHorizontal, Trash2, X, type LucideIcon,
 } from "lucide-react";
 import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
@@ -1953,6 +1953,8 @@ export function Viewer({
   start,
   locationOf,
   onClose,
+  onStar,
+  onTrash,
 }: {
   drive: string;
   entries: Entry[];
@@ -1961,6 +1963,10 @@ export function Viewer({
   start: Entry;
   locationOf: (entry: Entry) => string;
   onClose: () => void;
+  /** Given, a Star button (and `s`) stars or unstars the file on screen. */
+  onStar?: (entry: Entry, starred: boolean) => Promise<boolean>;
+  /** Given, a Trash button (and Delete) moves the file on screen to the trash; true once it is there. */
+  onTrash?: (entry: Entry) => Promise<boolean>;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [entry, setEntry] = useState(start);
@@ -2003,6 +2009,32 @@ export function Viewer({
     .filter((e) => e.kind === "file" && sidecarTag(entry.name, e.name) !== null && locationOf(e) === place)
     .map((e) => ({ id: e.id, name: e.name, url: api.fileUrl(drive, e.id) }));
 
+  // A star shows at once, before the list comes back with it.
+  const [stars, setStars] = useState<Record<string, boolean>>({});
+  const starred = stars[entry.id] ?? items[index]?.starred ?? entry.starred ?? false;
+  const [busy, setBusy] = useState(false);
+
+  async function toggleStar() {
+    if (!onStar) return;
+    const id = entry.id;
+    setStars((s) => ({ ...s, [id]: !starred }));
+    if (!(await onStar(entry, !starred))) setStars((s) => ({ ...s, [id]: starred }));
+  }
+
+  async function trash() {
+    if (!onTrash || busy) return;
+    // Where to go next, chosen now: once the list refreshes this file is gone from it.
+    const after = next ?? prev;
+    setBusy(true);
+    try {
+      if (!(await onTrash(entry))) return;
+    } finally {
+      setBusy(false);
+    }
+    if (after) setEntry(after);
+    else onClose();
+  }
+
   /** `skipPages`: straight to the next file, past a comic's remaining pages. */
   function step(dir: -1 | 1, skipPages = false) {
     if (!skipPages && pager.current?.(dir)) return;
@@ -2028,6 +2060,8 @@ export function Viewer({
     else if (e.key === "ArrowRight") step(1);
     else if (e.key === "i") setShowInfo(!showInfo);
     else if (e.key === "t") setStripHidden(!stripHidden);
+    else if (e.key === "s" && onStar) void toggleStar();
+    else if (e.key === "Delete" && onTrash) void trash();
     else return;
     e.preventDefault();
   }
@@ -2090,6 +2124,30 @@ export function Viewer({
             className={`${DARK_BUTTON} ${stripHidden ? "" : "bg-white/15 text-white"}`}
           >
             <GalleryThumbnails size={18} />
+          </button>
+        )}
+        {onStar && (
+          <button
+            type="button"
+            onClick={() => void toggleStar()}
+            aria-pressed={starred}
+            aria-label={starred ? "Unstar" : "Star"}
+            title={starred ? "Unstar (s)" : "Star (s)"}
+            className={DARK_BUTTON}
+          >
+            <Star size={18} className={starred ? "fill-current text-accent" : ""} />
+          </button>
+        )}
+        {onTrash && (
+          <button
+            type="button"
+            onClick={() => void trash()}
+            disabled={busy}
+            aria-label="Move to trash"
+            title="Move to trash (Delete)"
+            className={`${DARK_BUTTON} disabled:opacity-50`}
+          >
+            <Trash2 size={18} />
           </button>
         )}
         <button

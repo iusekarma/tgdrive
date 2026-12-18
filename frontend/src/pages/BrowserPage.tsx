@@ -545,8 +545,10 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     }
   }
 
+  /** True once they are in the trash. */
   async function moveToTrash(items: Entry[]) {
     setNotice(null);
+    let ok = false;
     try {
       await api.trashMany(
         drive,
@@ -554,25 +556,39 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
       );
       clearSelection();
       setTrashed({ drive, entries: items });
+      ok = true;
     } catch (err) {
       setNotice(err instanceof ApiError ? err.message : "Couldn't move that to the trash.");
     }
     await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["trash", drive] })]);
+    return ok;
+  }
+
+  /** Hides a folder from Photos, with the folders in it, or shows it again. */
+  function toggleHidden(id: string, name: string) {
+    const hidden = galleryHidden.data?.folders.some((f) => f.id === id) ?? false;
+    void hideFolder(id, !hidden).then(
+      () => setNotice(hidden ? `${name} shows in Photos again` : `${name} is hidden from Photos, with the folders in it`),
+      (err) => setNotice(err instanceof Error ? err.message : "Couldn't change that."),
+    );
   }
 
   /** Stars them, or takes their stars off. */
-  async function setStar(items: Entry[], on: boolean) {
+  async function setStar(items: { id: string }[], on: boolean) {
     setNotice(null);
+    let ok = false;
     try {
       await api.starMany(
         drive,
         items.map((e) => e.id),
         on,
       );
+      ok = true;
     } catch (err) {
       setNotice(err instanceof ApiError ? err.message : on ? "Couldn't star that." : "Couldn't take the star off.");
     }
     await refresh();
+    return ok;
   }
 
   async function undoTrash(last: { drive: string; entries: Entry[] }) {
@@ -942,11 +958,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                 <MenuItem
                   onSelect={() => {
                     closeMenu();
-                    const hidden = galleryHidden.data.folders.some((f) => f.id === entry.id);
-                    void hideFolder(entry.id, !hidden).then(
-                      () => setNotice(hidden ? `${entry.name} shows in Photos again` : `${entry.name} is hidden from Photos, with the folders in it`),
-                      (err) => setNotice(err instanceof Error ? err.message : "Couldn't change that."),
-                    );
+                    toggleHidden(entry.id, entry.name);
                   }}
                 >
                   {galleryHidden.data.folders.some((f) => f.id === entry.id) ? <Eye size={16} /> : <EyeOff size={16} />}
@@ -1048,6 +1060,11 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   const allSelected = entries.length > 0 && chosen.length === entries.length;
   const selectAll = () => setSelected(new Set(entries.map((e) => e.id)));
   const here = crumbs.length ? crumbs[crumbs.length - 1].name : drive;
+  // The folder being looked at: starred? hidden from Photos, itself or with a folder it is in?
+  const hereStarred = listing.data?.starred ?? false;
+  const hiddenIds = new Set(galleryHidden.data?.folders.map((f) => f.id));
+  const hereHidden = parent !== null && hiddenIds.has(parent);
+  const hiddenWith = crumbs.slice(0, -1).findLast((c) => hiddenIds.has(c.id));
   /** What a search looks through, by name. */
   const searched = scope === null ? drive : crumbs.length ? here : "this folder";
   // Results of the last search stay up while the next one runs; what's said about them would be wrong.
@@ -1268,22 +1285,49 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                     Read details of {unreadSongs.length.toLocaleString()} {unreadSongs.length === 1 ? "song" : "songs"}
                   </button>
                 )}
-                {!gathered && !making && (
+                {!gathered && (!making || parent !== null) && (
                   <Menu label="More for this folder" trigger={<MoreHorizontal size={16} />} buttonClass={`${ICON_BUTTON} !h-7 !w-7`} width="w-72">
                     {(close) => (
                       <>
-                        <MenuItem onSelect={() => (close(), void runDeep(THUMBNAILS))}>
-                          <Images size={16} />
-                          Make thumbnails, subfolders too
-                        </MenuItem>
-                        <MenuItem onSelect={() => (close(), void runDeep(PREVIEWS))}>
-                          <Film size={16} />
-                          Make video previews, subfolders too
-                        </MenuItem>
-                        <MenuItem onSelect={() => (close(), void runDeep(SONGS))}>
-                          <Music size={16} />
-                          Read song details, subfolders too
-                        </MenuItem>
+                        {parent !== null && (
+                          <>
+                            <MenuItem onSelect={() => (close(), void setStar([{ id: parent }], !hereStarred))}>
+                              {hereStarred ? <StarOff size={16} /> : <Star size={16} />}
+                              {hereStarred ? "Remove from starred" : "Add to starred"}
+                            </MenuItem>
+                            {galleryHidden.data &&
+                              (hiddenWith && !hereHidden ? (
+                                <p className={`${MENU_ROW} pointer-events-none text-muted`}>
+                                  <EyeOff size={16} className="shrink-0" />
+                                  <span className="min-w-0">
+                                    Hidden from Photos with <span className="font-medium">{hiddenWith.name}</span>
+                                  </span>
+                                </p>
+                              ) : (
+                                <MenuItem onSelect={() => (close(), toggleHidden(parent, here))}>
+                                  {hereHidden ? <Eye size={16} /> : <EyeOff size={16} />}
+                                  {hereHidden ? "Show in Photos" : "Hide from Photos"}
+                                </MenuItem>
+                              ))}
+                            {!making && <MenuDivider />}
+                          </>
+                        )}
+                        {!making && (
+                          <>
+                            <MenuItem onSelect={() => (close(), void runDeep(THUMBNAILS))}>
+                              <Images size={16} />
+                              Make thumbnails, subfolders too
+                            </MenuItem>
+                            <MenuItem onSelect={() => (close(), void runDeep(PREVIEWS))}>
+                              <Film size={16} />
+                              Make video previews, subfolders too
+                            </MenuItem>
+                            <MenuItem onSelect={() => (close(), void runDeep(SONGS))}>
+                              <Music size={16} />
+                              Read song details, subfolders too
+                            </MenuItem>
+                          </>
+                        )}
                       </>
                     )}
                   </Menu>
@@ -1594,6 +1638,8 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
           start={open.entry}
           locationOf={locationOf}
           onClose={close}
+          onStar={(e, on) => setStar([e], on)}
+          onTrash={(e) => moveToTrash([e])}
         />
       )}
       {open?.type === "addToAlbum" && (
