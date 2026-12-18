@@ -564,7 +564,8 @@ starting again picks up what is still in format 1.
 ## gallery.py
 
 The gallery: every photo and video in a drive, newest first, and photo
-albums. `media_kind()` tells photos and videos by extension, as
+albums. `GET /gallery` with `order=oldest` reverses the list (a copy: the
+cached list is shared) before paging, months included. `media_kind()` tells photos and videos by extension, as
 `previewKind` in the frontend does (`.ts` only when large, as
 `videosheets.is_video`).
 

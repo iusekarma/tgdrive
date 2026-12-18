@@ -37,7 +37,7 @@ export type GalleryEntry = Entry & {
   local: boolean;
   path: Crumb[];
 };
-/** One page of the gallery; `months` (newest first) only with the first. */
+/** One page of the gallery; `months` (in the same order as the entries) only with the first. */
 export type GalleryPage = {
   total: number;
   months: { month: string; count: number }[] | null;
@@ -49,7 +49,14 @@ export type GalleryPage = {
 export type GalleryFolder = { id: string; name: string; path: Crumb[]; count: number; cover: string; at: number; hidden: boolean };
 export type HiddenFolder = { id: string; name: string; path: Crumb[] };
 /** `starred`: only what is starred, or in a starred folder. */
-export type GalleryQuery = { kind?: "image" | "video" | null; album?: string | null; folder?: string | null; starred?: boolean };
+export type GalleryQuery = {
+  kind?: "image" | "video" | null;
+  album?: string | null;
+  folder?: string | null;
+  starred?: boolean;
+  /** Newest first unless set. */
+  oldestFirst?: boolean;
+};
 /** `cover` is the id of the file that shows it, null when it is empty. */
 export type PhotoAlbum = { id: string; name: string; count: number; cover: string | null; created_at: number; updated_at: number };
 /** A starred item: when it was starred, and the folders it is in. */
@@ -91,7 +98,8 @@ export type SongInfo = {
   genre?: string;
 };
 export type Crumb = { id: string; name: string };
-export type Listing = { path: Crumb[]; entries: Entry[] };
+/** `starred`: whether the folder listed is (never the top of the drive). */
+export type Listing = { path: Crumb[]; starred: boolean; entries: Entry[] };
 /** `path` is the folders above the match, from the top of the drive. */
 export type SearchResult = Entry & { path: Crumb[] };
 export type SearchResults = { total: number; results: SearchResult[] };
@@ -858,7 +866,7 @@ export const api = {
   gallery: (drive: string, q: GalleryQuery, offset: number, limit: number) =>
     request<GalleryPage>(
       "GET",
-      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, starred: q.starred || null, offset, limit })}`,
+      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, starred: q.starred || null, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
     ),
   galleryFolders: (drive: string) => request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders`),
   galleryHidden: (drive: string) => request<{ folders: HiddenFolder[] }>("GET", `${drivePath(drive)}/gallery/hidden`),

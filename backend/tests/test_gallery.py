@@ -67,6 +67,12 @@ class GalleryTest(unittest.TestCase):
         self.assertEqual(first["path"], [{"id": trip, "name": "Trip"}])
         self.assertEqual([m["month"] for m in g["months"]][1:], ["2020-09", "2019-07"])
 
+        oldest = self.gallery(order="oldest")
+        self.assertEqual([e["id"] for e in oldest["entries"]], [old, mod, new])
+        self.assertEqual([m["month"] for m in oldest["months"]][:2], ["2019-07", "2020-09"])
+        self.assertEqual([e["id"] for e in self.gallery(order="oldest", offset=1, limit=1)["entries"]], [mod])
+        self.assertEqual(self.c.get(f"{DRIVE}/gallery", params={"order": "up"}).status_code, 422)
+
         self.assertEqual([e["id"] for e in self.gallery(kind="video")["entries"]], [new])
         self.assertEqual([e["id"] for e in self.gallery(folder=trip)["entries"]], [new, old])
         page = self.gallery(offset=1, limit=1)

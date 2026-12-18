@@ -52,7 +52,7 @@ invalidation refreshes everything affected:
 | `["drives"]` | `GET /drives` | Drives created, renamed, deleted, locked, password changed |
 | `["nodes", drive, parent]` | One folder listing | Any change in that drive (`["nodes", drive]` prefix) |
 | `["nodes", drive, "search", q, scope]` | Search results | Same prefix, so results refresh with the folder |
-| `["nodes", drive, "gallery", kind, album]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
+| `["nodes", drive, "gallery", kind, album, folder, starred, oldestFirst]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
 | `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
 | `["dates", drive]` | `GET /gallery/dates`: the date-reading job | Polled every 1.5 s while it runs |
 | `["nodes", drive, "albums", ...]` | `GET /albums`, and one album | Same prefix; and after adding to or taking out of an album |
@@ -319,7 +319,8 @@ frame (`preload="metadata"`), a comic or PDF only its index and first page (whic
 `api.fileUrlAhead`), audio only its tags, whose song details (title, artist, album...) are
 saved at the same time. **Read details of N songs** does the same for a folder's songs that
 have none saved (`readSongDetails()`), found with one `POST /files/info`. The folder's **⋯** menu does either for everything
-under it, subfolders included, from `GET /tree`. Audio found to have no cover art is
+under it, subfolders included, from `GET /tree`; inside a folder it also stars it
+(`starred` from `GET /nodes`) and hides it from Photos or shows it again, or says which folder it is in hides it. Audio found to have no cover art is
 remembered for as long as the tab is open (`hasNoCover()`) and not looked at again. An `AbortController` stops it when the folder,
 drive or search changes; closing the tab stops it anyway. Files whose
 thumbnail is cached on the server count as having one, and the server sends
@@ -408,12 +409,16 @@ in (`/photos/folders`) and one folder (`/photos/folders/:folderId`, `root`
 for the top of the drive), its albums (`/photos/albums`) and one album
 (`/photos/albums/:albumId`), from `GET /gallery`, `/gallery/folders` and
 `/albums`. The timeline leaves out folders hidden from Photos. The Folders page
-lists folders newest first or by name (natural order, then by where they
-are; remembered as `tgdrive.photoFoldersByName`), and lists hidden ones apart, to show again, and a folder's menu in the file
-browser hides or shows it (`useHideFolder`). When some files aren't dated by
+lists folders by their newest file or by name (natural order, then by where they
+are; remembered as `tgdrive.photoFoldersByName`), either way round
+(`tgdrive.photoFoldersReversed`), and lists hidden ones apart, to show again, and a folder's menu in the file
+browser, or its **⋯** menu once inside it, hides or shows it (`useHideFolder`). When some files aren't dated by
 when they were taken, the timeline offers to read their dates on the server
 (`POST /gallery/dates`), shows the job's progress while it runs, and
-refreshes when it ends. Newest first, under a heading per month
+refreshes when it ends. Newest first, or oldest first (`order` on
+`GET /gallery`; the arrow button beside Starred, remembered as
+`tgdrive.photosOldestFirst` for the timeline, folders and albums alike),
+under a heading per month
 (months as the server counts them, in UTC), in square tiles whose size is
 remembered apart from the browser's (`tgdrive.galleryTileSize`). Pages of
 300 are fetched as the end of what is loaded nears (`useInfiniteQuery`),
@@ -424,7 +429,10 @@ The Starred toggle beside All/Photos/Videos keeps only what is starred, or
 in a starred folder (`starred` on `GET /gallery`), on the timeline, a folder
 or an album.
 
-A click opens the viewer over everything loaded; with something selected,
+A click opens the viewer over everything loaded, with Star (`s`) and Move to
+trash (Delete) for the file on screen (`onStar`, `onTrash`, passed by the gallery
+and the file browser); trashing steps to the next file, and the Undo shows once the
+viewer closes; with something selected,
 or Ctrl or Shift held, it selects instead. The selection can go into an
 album, out of the open one, be starred, shown in its folder, made the
 album's cover, or moved to the trash. `AddToAlbumDialog` makes a new album

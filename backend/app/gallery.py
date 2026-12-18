@@ -264,7 +264,7 @@ class Gallery:
 
     @staticmethod
     def months(items: list[Item]) -> list[tuple[str, int]]:
-        """("2026-12", how many), newest first. Dates are as `at` is, in UTC."""
+        """("2026-12", how many), in the order of `items`. Dates are as `at` is, in UTC."""
         counts: dict[str, int] = {}
         for item in items:
             month = time.strftime("%Y-%m", time.gmtime(item.at))

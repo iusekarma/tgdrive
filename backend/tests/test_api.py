@@ -59,6 +59,11 @@ class ApiTest(unittest.TestCase):
         listing = c.get("/api/drives/main/nodes", params={"parent": folder["id"]}).json()
         self.assertEqual([p["name"] for p in listing["path"]], ["docs"])
         self.assertEqual([e["id"] for e in listing["entries"]], [node["id"]])
+        self.assertFalse(listing["starred"])
+        c.post("/api/drives/main/nodes/star", json={"ids": [folder["id"]], "starred": True})
+        self.assertTrue(c.get("/api/drives/main/nodes", params={"parent": folder["id"]}).json()["starred"])
+        self.assertFalse(c.get("/api/drives/main/nodes").json()["starred"])
+        c.post("/api/drives/main/nodes/star", json={"ids": [folder["id"]], "starred": False})
 
         url = f"/api/drives/main/files/{node['id']}"
         r = c.get(url)
