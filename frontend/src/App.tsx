@@ -27,6 +27,8 @@ export default function App() {
               <Route path="/d/:drive/music/*" element={<MusicPage />} />
               <Route path="/d/:drive/debug/:nodeId" element={<DebugPage />} />
               <Route path="/d/:drive/trash" element={<TrashPage />} />
+              {/* Starred items stand in for a folder, as search results do. */}
+              <Route path="/d/:drive/starred" element={<BrowserPage starred />} />
               <Route path="/d/:drive/:folderId" element={<BrowserPage />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />

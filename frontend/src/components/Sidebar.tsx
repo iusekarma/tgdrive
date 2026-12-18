@@ -13,6 +13,7 @@ import {
   PanelLeft,
   Plus,
   Settings,
+  Star,
   Trash2,
   X,
 } from "lucide-react";
@@ -21,7 +22,7 @@ import { Link, useMatch, useNavigate } from "react-router-dom";
 
 import { api, type DriveInfo } from "../api";
 import { useDebug } from "../debug";
-import { driveUrl, trashUrl } from "../format";
+import { driveUrl, starredUrl, trashUrl } from "../format";
 import { musicUrl } from "../music/links";
 import { forgetThumbnails } from "../thumbs";
 import { useTheme } from "../theme";
@@ -38,7 +39,7 @@ const state = (here: boolean) => (here ? "bg-ink/9 text-ink" : "text-ink/75 hove
 
 /** The folder being viewed (no drive on the drives page), whether it is the
  * drive's music instead, and a count bumped each time it is asked to be shown. */
-type Current = { drive: string | null; folder: string | null; music: boolean; trash: boolean; reveal: number };
+type Current = { drive: string | null; folder: string | null; music: boolean; trash: boolean; starred: boolean; reveal: number };
 
 /** Scrolls the current row into view once it is asked to be shown. The row may
  * only appear after its parents load, so this also runs when it mounts. */
@@ -198,9 +199,10 @@ function DriveRow({
   const queryClient = useQueryClient();
   const k = key(drive.name, null);
   const open = drive.unlocked && expanded.has(k);
-  const here = current.drive === drive.name && current.folder === null && !current.music && !current.trash;
+  const here = current.drive === drive.name && current.folder === null && !current.music && !current.trash && !current.starred;
   const inMusic = current.drive === drive.name && current.music;
   const inTrash = current.drive === drive.name && current.trash;
+  const inStarred = current.drive === drive.name && current.starred;
   const ref = useReveal<HTMLDivElement>(here, current.reveal);
   const label = (
     <>
@@ -270,6 +272,17 @@ function DriveRow({
             >
               <Music size={15} className="shrink-0 opacity-60" aria-hidden="true" />
               <span className="truncate">Music</span>
+            </Link>
+          </div>
+          <div className="flex items-center pt-px" style={{ paddingLeft: 14 }}>
+            <span className="w-6 shrink-0" aria-hidden="true" />
+            <Link
+              to={starredUrl(drive.name)}
+              aria-current={inStarred ? "page" : undefined}
+              className={`${ROW} pl-1.5 ${state(inStarred)}`}
+            >
+              <Star size={15} className="shrink-0 opacity-60" aria-hidden="true" />
+              <span className="truncate">Starred</span>
             </Link>
           </div>
           <div className="flex items-center pt-px" style={{ paddingLeft: 14 }}>
@@ -376,10 +389,11 @@ export default function Sidebar({
   // The music pages sit under the drive too; "music" there isn't a folder.
   const inMusic = useMatch("/d/:drive/music/*");
   const inTrash = useMatch("/d/:drive/trash");
+  const inStarred = useMatch("/d/:drive/starred");
   const inFolder = useMatch("/d/:drive/:folderId");
   const inDrive = useMatch("/d/:drive");
-  const drive = (inMusic ?? inTrash ?? inFolder ?? inDrive)?.params.drive ?? null;
-  const folder = inMusic || inTrash ? null : inFolder?.params.folderId ?? null;
+  const drive = (inMusic ?? inTrash ?? inStarred ?? inFolder ?? inDrive)?.params.drive ?? null;
+  const folder = inMusic || inTrash || inStarred ? null : inFolder?.params.folderId ?? null;
   // The page's own listing, shared through the cache: the folders above the one being viewed.
   const listing = useQuery({
     queryKey: ["nodes", drive, folder],
@@ -537,7 +551,7 @@ export default function Sidebar({
             <DriveRow
               key={d.name}
               drive={d}
-              current={{ drive, folder, music: inMusic !== null, trash: inTrash !== null, reveal }}
+              current={{ drive, folder, music: inMusic !== null, trash: inTrash !== null, starred: inStarred !== null, reveal }}
               expanded={expanded}
               onToggle={toggle}
             />

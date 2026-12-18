@@ -450,6 +450,43 @@ class ApiTest(unittest.TestCase):
         c.post("/api/drives/main/nodes/delete", json={"ids": [a]})
         self.assertEqual((sorted(names()), trash()), (["b (2).txt", "b.txt"], []))
 
+    def test_stars(self):
+        c = self.c
+        starred = lambda: c.get("/api/drives/main/starred").json()["entries"]
+        docs = c.post("/api/drives/main/folders", json={"name": "docs"}).json()["id"]
+        a = c.put("/api/drives/main/files", params={"filename": "a.txt", "parent": docs}, content=b"a").json()["id"]
+        b = c.put("/api/drives/main/files", params={"filename": "b.txt"}, content=b"b").json()["id"]
+        self.assertEqual(starred(), [])
+
+        self.assertEqual(c.post("/api/drives/main/nodes/star", json={"ids": [a, docs]}).status_code, 204)
+        items = starred()
+        self.assertEqual({e["id"] for e in items}, {a, docs})
+        self.assertEqual(next(e for e in items if e["id"] == a)["path"], [{"id": docs, "name": "docs"}])
+        self.assertTrue(all(e["starred"] for e in items))
+        # Listings and search say which are starred.
+        top = {e["id"]: e["starred"] for e in c.get("/api/drives/main/nodes").json()["entries"]}
+        self.assertEqual(top, {docs: True, b: False})
+        hit = c.get("/api/drives/main/search", params={"q": "a.txt"}).json()["results"][0]
+        self.assertTrue(hit["starred"])
+        # Starring again keeps the first time.
+        at = next(e for e in items if e["id"] == a)["starred_at"]
+        c.post("/api/drives/main/nodes/star", json={"ids": [a]})
+        self.assertEqual(next(e for e in starred() if e["id"] == a)["starred_at"], at)
+
+        # Hidden while its folder is in the trash, back when restored.
+        c.post("/api/drives/main/nodes/trash", json={"ids": [docs]})
+        self.assertEqual(starred(), [])
+        c.post("/api/drives/main/trash/restore", json={"ids": [docs]})
+        self.assertEqual(len(starred()), 2)
+
+        self.assertEqual(c.post("/api/drives/main/nodes/star", json={"ids": [docs], "starred": False}).status_code, 204)
+        self.assertEqual([e["id"] for e in starred()], [a])
+        # Deleting the file takes its star with it.
+        c.post("/api/drives/main/nodes/delete", json={"ids": [docs]})
+        self.assertEqual(starred(), [])
+        self.assertIsNone(c.app.state.store.conn.execute("SELECT 1 FROM node_stars").fetchone())
+        self.assertEqual(c.post("/api/drives/main/nodes/star", json={"ids": ["nope"]}).status_code, 404)
+
     def test_bulk_rename(self):
         c = self.c
         ids = [c.put("/api/drives/main/files", params={"filename": f"f{i}"}, content=b"x").json()["id"]

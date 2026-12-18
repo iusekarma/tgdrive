@@ -96,6 +96,11 @@ erDiagram
         TEXT target_id PK "node id, al-... or ar-..."
         INTEGER starred_at
     }
+    node_stars {
+        TEXT node_id PK,FK
+        TEXT drive_id FK
+        INTEGER starred_at
+    }
     ratings {
         TEXT drive_id PK,FK
         TEXT target_id PK
@@ -169,6 +174,8 @@ erDiagram
     drives ||--o{ listen_days : "ON DELETE CASCADE"
     nodes ||--o{ plays : "ON DELETE SET NULL"
     drives ||--o{ stars : "ON DELETE CASCADE"
+    drives ||--o{ node_stars : "ON DELETE CASCADE"
+    nodes ||--o| node_stars : "ON DELETE CASCADE"
     drives ||--o{ ratings : "ON DELETE CASCADE"
     drives ||--o{ playlists : "ON DELETE CASCADE"
     drives ||--o{ queues : "ON DELETE CASCADE"
@@ -285,6 +292,13 @@ albums and artists, by id only: a song's node id, an album's or artist's
 next and give no names away. They have no foreign key to `nodes` (albums
 and artists aren't nodes), so a star stays when its song leaves the
 library, and lists leave out what isn't in the library now.
+**`node_stars`** are the files and folders starred in the drive's own
+pages, apart from the music favourites: a star there and one here are
+different things. Unlike `stars` it has a foreign key to `nodes`, so
+deleting a file or folder (or anything above it) takes its star away. An
+item in the trash keeps its star, and is left out of the Starred page until
+it is restored. Like `plays`, the ids and times are plain: the database
+shows which nodes are starred, not what they are.
 **`playlists`** keep their name and comment sealed with
 `DriveKeys.seal_music`; **`playlist_items`** are node ids in `position`
 order, so deleting a file takes it out of every playlist. **`queues`** are

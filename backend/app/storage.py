@@ -140,6 +140,8 @@ class Entry:
     thumb: bool = False
     #: A video with a preview sheet (level 0 of one, at least).
     sheet: bool = False
+    #: Starred by the user (see node_stars).
+    starred: bool = False
 
 
 @dataclass
@@ -758,10 +760,13 @@ class Storage:
         if node_id is not None and self._node(drive, node_id)["kind"] != "dir":
             raise StorageError("not a folder")
 
-    def _entry(self, drive: Drive, r: sqlite3.Row) -> Entry:
+    def _entry(self, drive: Drive, r: sqlite3.Row, starred: set[str] | None = None) -> Entry:
+        """`starred`, the drive's starred ids, saves a query per entry when there are many."""
         file = r["kind"] == "file"
+        star = r["id"] in starred if starred is not None else self.conn.execute(
+            "SELECT 1 FROM node_stars WHERE node_id = ?", (r["id"],)).fetchone() is not None
         return Entry(r["id"], r["kind"], drive.keys.decrypt_name(r["id"], r["name_enc"]), r["size"],
-                     r["created_at"], file and self.has_thumbnail(r["id"]), file and self.has_sheet(r["id"]))
+                     r["created_at"], file and self.has_thumbnail(r["id"]), file and self.has_sheet(r["id"]), star)
 
     def stat(self, drive: Drive, node_id: str) -> Entry:
         row = self._node(drive, node_id)
@@ -775,7 +780,8 @@ class Storage:
             "SELECT * FROM nodes WHERE drive_id = ? AND parent_id IS ? AND state = 'ready' AND trashed_at IS NULL",
             (drive.id, parent_id),
         ).fetchall()
-        return sorted((self._entry(drive, r) for r in rows), key=lambda e: (e.kind != "dir", e.name.lower()))
+        starred = self._starred_ids(drive)
+        return sorted((self._entry(drive, r, starred) for r in rows), key=lambda e: (e.kind != "dir", e.name.lower()))
 
     def find(self, drive: Drive, parent_id: str | None, name: str) -> Entry | None:
         return next((e for e in self.list(drive, parent_id) if e.name == name), None)
@@ -840,6 +846,7 @@ class Storage:
 
         hits = sorted((r for r in rows if all(t in names[r["id"]].casefold() for t in terms)), key=rank)
         results = []
+        starred = self._starred_ids(drive)
         for r in hits[:limit]:
             crumbs: list[tuple[str, str]] = []
             parent = r["parent_id"]
@@ -848,7 +855,7 @@ class Storage:
                 parent = parents[parent]
             file = r["kind"] == "file"
             entry = Entry(r["id"], r["kind"], names[r["id"]], r["size"], r["created_at"],
-                          file and self.has_thumbnail(r["id"]), file and self.has_sheet(r["id"]))
+                          file and self.has_thumbnail(r["id"]), file and self.has_sheet(r["id"]), r["id"] in starred)
             results.append((entry, above + crumbs[::-1]))
         return results, len(hits)
 
@@ -2401,6 +2408,40 @@ class Storage:
         if rows:
             await self.discard(self._detach([r["id"] for r in rows]))
         return len(rows)
+
+    # --- stars --------------------------------------------------------------
+
+    def _starred_ids(self, drive: Drive) -> set[str]:
+        return {r[0] for r in self.conn.execute("SELECT node_id FROM node_stars WHERE drive_id = ?", (drive.id,))}
+
+    def star(self, drive: Drive, node_ids: list[str], starred: bool = True) -> None:
+        """Stars the items, or takes their stars off. One already starred keeps its time."""
+        node_ids = list(dict.fromkeys(node_ids))
+        for node_id in node_ids:
+            self.stat(drive, node_id)
+        with self.conn:
+            if starred:
+                now = int(time.time())
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO node_stars (node_id, drive_id, starred_at) VALUES (?, ?, ?)",
+                    [(n, drive.id, now) for n in node_ids])
+            else:
+                self.conn.executemany("DELETE FROM node_stars WHERE node_id = ?", [(n,) for n in node_ids])
+
+    def starred(self, drive: Drive) -> list[tuple[Entry, int, list[Entry]]]:
+        """What is starred, newest star first: each item, when it was starred,
+        and the folders it is in. Left out while it, or a folder above it, is
+        in the trash."""
+        rows = self.conn.execute(
+            "SELECT n.*, s.starred_at FROM node_stars s JOIN nodes n ON n.id = s.node_id "
+            "WHERE s.drive_id = ? AND n.state = 'ready' ORDER BY s.starred_at DESC, n.id", (drive.id,)).fetchall()
+        starred = {r["id"] for r in rows}
+        out = []
+        for r in rows:
+            if r["trashed_at"] is not None or self._in_trash(drive, r["parent_id"]):
+                continue
+            out.append((self._entry(drive, r, starred), r["starred_at"], self.path(drive, r["parent_id"])))
+        return out
 
     # --- deleting -----------------------------------------------------------
 

@@ -262,6 +262,11 @@ class NodesDelete(BaseModel):
     ids: NodeIds
 
 
+class NodesStar(BaseModel):
+    ids: NodeIds
+    starred: bool = True
+
+
 class NodeRename(BaseModel):
     id: str
     name: str
@@ -890,6 +895,27 @@ async def trash_nodes(body: NodesDelete, request: Request, drive: Drive = Depend
     store.trash(drive, body.ids)
     _changed(request)
     return Response(status_code=204)
+
+
+@router.post("/drives/{name}/nodes/star")
+async def star_nodes(body: NodesStar, request: Request, drive: Drive = Depends(unlocked_drive),
+                     store: Storage = Depends(get_store)):
+    """Stars the items (`starred` true) or takes their stars off."""
+    store.star(drive, body.ids, body.starred)
+    _changed(request)
+    return Response(status_code=204)
+
+
+@router.get("/drives/{name}/starred")
+async def list_starred(drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    """What is starred, newest star first, with where each item is. Items in
+    the trash are left out until they are restored."""
+    return {
+        "entries": [
+            {**asdict(e), "starred_at": at, "path": [{"id": p.id, "name": p.name} for p in path]}
+            for e, at, path in store.starred(drive)
+        ],
+    }
 
 
 @router.get("/drives/{name}/trash")

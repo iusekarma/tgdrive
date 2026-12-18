@@ -25,7 +25,11 @@ export type Entry = {
   thumb: boolean;
   /** A video with a preview sheet (its level 0, at least). */
   sheet?: boolean;
+  /** Starred by the user (not a music star). */
+  starred?: boolean;
 };
+/** A starred item: when it was starred, and the folders it is in. */
+export type StarredEntry = Entry & { starred_at: number; path: Crumb[] };
 /** An item in the trash: when it was put there, when it goes for good (null: never), and the folders it was in. */
 export type TrashEntry = Entry & { trashed_at: number; expires_at: number | null; path: Crumb[] };
 /** How a video's preview sheets are laid out; see sheets.ts. */
@@ -824,6 +828,11 @@ export const api = {
   /** Back where they were, or to the top of the drive if that folder is in the trash too. */
   restore: (drive: string, ids: string[]) => request<void>("POST", `${drivePath(drive)}/trash/restore`, { ids }),
   emptyTrash: (drive: string) => request<void>("POST", `${drivePath(drive)}/trash/empty`),
+  /** Stars the items, or with `starred` false takes their stars off. */
+  starMany: (drive: string, ids: string[], starred = true) =>
+    request<void>("POST", `${drivePath(drive)}/nodes/star`, { ids, starred }),
+  /** Newest star first; items in the trash are left out. */
+  starredNodes: (drive: string) => request<{ entries: StarredEntry[] }>("GET", `${drivePath(drive)}/starred`),
 
   /** Folders and several items download as one zip: this returns the link to fetch it from. */
   createZip: (drive: string, ids: string[], name: string) =>

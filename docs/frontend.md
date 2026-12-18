@@ -52,6 +52,7 @@ invalidation refreshes everything affected:
 | `["drives"]` | `GET /drives` | Drives created, renamed, deleted, locked, password changed |
 | `["nodes", drive, parent]` | One folder listing | Any change in that drive (`["nodes", drive]` prefix) |
 | `["nodes", drive, "search", q, scope]` | Search results | Same prefix, so results refresh with the folder |
+| `["nodes", drive, "starred"]` | `GET /drives/{name}/starred` | Same prefix, so starring, renaming or moving anything refreshes it |
 | `["info", drive, id]` | A file's details | Never refetched (`staleTime: Infinity`); updated in place by whatever learns more |
 | `["webdav", drive]` | `GET /drives/{name}/webdav` | Set in place when WebDAV is turned on or off |
 | `["music-access", drive]` | `GET /drives/{name}/music/access`: API keys and the password for music apps | Set in place when a key is made or revoked, or the password set or removed |
@@ -84,7 +85,8 @@ Locking or leaving one drive removes `["nodes", drive]` and its thumbnails.
 `main.tsx` creates the `QueryClient`, registers the vault-locked handler
 (`setVaultLockedHandler` → invalidate `["vault"]`), and renders. `App.tsx`
 declares the routes, all inside `Shell`; unknown paths redirect to `/`.
-`/d/:drive/music/*` is the drive's music, matched before
+`/d/:drive/music/*` is the drive's music, and `/d/:drive/trash` and
+`/d/:drive/starred` its trash and starred items, all matched before
 `/d/:drive/:folderId`. `PlayerProvider` sits inside `VaultGate`, around the
 routes: the music plays on from page to page, and locking stops it.
 
@@ -430,6 +432,13 @@ The file browser for one drive and folder.
   below it (`scope`); the button beside the match count widens it to the
   whole drive (`?in=drive`), until the search is cleared or another folder
   opened. `/` focuses the box.
+- **Starred** (`/d/:drive/starred`, `<BrowserPage starred />`): what is
+  starred anywhere in the drive stands in for the folder, as search results
+  do (`gathered`), each with its folder path, in the order starred unless a
+  sort is picked. Items are starred and unstarred from their menu or the
+  selection's More menu; a starred item has a star after its name
+  everywhere. A search from there covers the whole drive. Nothing in the
+  trash is listed.
 - **Selection**: click with Ctrl/Cmd to toggle, Shift for a range; once
   anything is selected, plain clicks select too. Ctrl/Cmd+A selects all,
   Esc clears, Delete/Backspace deletes, F2 renames (one item in

@@ -177,6 +177,16 @@ CREATE TABLE IF NOT EXISTS stars (
     PRIMARY KEY (drive_id, kind, target_id)
 );
 
+-- Files and folders starred in the drive, and when. Apart from the music
+-- stars above: it is the node's own, so deleting the node takes it away.
+-- A star on something in the trash stays, and shows again when restored.
+CREATE TABLE IF NOT EXISTS node_stars (
+    node_id    TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    drive_id   TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    starred_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS node_stars_by_drive ON node_stars(drive_id, starred_at);
+
 -- Ratings, 1 to 5, of songs, albums and artists (their ids don't overlap).
 CREATE TABLE IF NOT EXISTS ratings (
     drive_id  TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,

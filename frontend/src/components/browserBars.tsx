@@ -13,6 +13,8 @@ import {
   Search,
   SquareCheck,
   SquareDashed,
+  Star,
+  StarOff,
   Trash2,
   Upload,
   X,
@@ -330,6 +332,7 @@ export function SelectionBar({
   onMove,
   onTrash,
   onDelete,
+  onStar,
   onRewrite,
 }: {
   drive: string;
@@ -345,11 +348,14 @@ export function SelectionBar({
   onTrash: () => void;
   /** Delete for good, offered while Shift is held. */
   onDelete: () => void;
+  /** Stars the selection, or takes the stars off when all of it is starred. */
+  onStar: () => void;
   /** Rewrite the selection's old-format chunks (folders' contents included);
    * left out when the drive has none. */
   onRewrite?: () => void;
 }) {
   const one = chosen.length === 1 ? chosen[0] : null;
+  const allStarred = chosen.every((e) => e.starred);
   const shift = useShiftHeld();
   return (
     <div
@@ -417,6 +423,10 @@ export function SelectionBar({
               <MenuItem onSelect={pick(onInvert)}>
                 <SquareDashed size={16} />
                 Invert selection
+              </MenuItem>
+              <MenuItem onSelect={pick(onStar)}>
+                {allStarred ? <StarOff size={16} /> : <Star size={16} />}
+                {allStarred ? "Remove from starred" : "Add to starred"}
               </MenuItem>
               {one && (
                 <MenuItem onSelect={pick(onBulkRename)}>
