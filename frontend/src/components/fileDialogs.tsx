@@ -1,9 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { ChevronRight, Folder } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 
 import { api, type Entry } from "../api";
-import { Button, Dialog, DialogActions, ErrorNote, Field, useSubmit } from "./ui";
+import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, Field, useListFocus, useSubmit } from "./ui";
 
 /** One text field and a confirm button: used for "New folder" and "Rename". */
 export function NameDialog({
@@ -128,6 +128,8 @@ export function MoveDialog({
   const folders = listing.data?.entries.filter((e) => e.kind === "dir" && !moving.has(e.id)) ?? [];
   const crumbs = listing.data?.path ?? [];
   const here = crumbs.length > 0 ? crumbs[crumbs.length - 1].name : drive;
+  const list = useRef<HTMLDivElement>(null);
+  useListFocus(list, target, listing.isSuccess);
 
   return (
     <Dialog title={`Move ${describe(entries)}`} onClose={onClose}>
@@ -145,7 +147,21 @@ export function MoveDialog({
         ))}
       </nav>
 
-      <div className="mt-3 h-56 overflow-y-auto rounded-lg border border-line bg-paper p-1">
+      {/* Enter opens a folder; the left arrow or Backspace goes back up. */}
+      <div
+        ref={list}
+        role="group"
+        aria-label={`Folders in ${here}`}
+        tabIndex={-1}
+        data-autofocus
+        onKeyDown={(e) => {
+          if ((e.key === "ArrowLeft" || e.key === "Backspace") && target !== null && listing.data) {
+            e.preventDefault();
+            setTarget(crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null);
+          } else arrowKeys(e, "list");
+        }}
+        className="mt-3 h-56 overflow-y-auto rounded-lg border border-line bg-paper p-1"
+      >
         {listing.isPending && <p className="p-3 text-sm text-muted">Loading…</p>}
         {listing.error && <p className="p-3 text-sm text-danger">{listing.error.message}</p>}
         {listing.data && folders.length === 0 && <p className="p-3 text-sm text-muted">No folders in here.</p>}

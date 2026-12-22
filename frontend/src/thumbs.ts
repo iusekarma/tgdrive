@@ -328,10 +328,12 @@ export const hasNoCover = (drive: string, id: string) => coverless.has(key(drive
 /** Made from the local copy right after an upload, so Telegram is never asked
  * for the file: a thumbnail for images, videos, comics, PDFs and audio with cover art, and details (dimensions,
  * duration, when it was taken) for anything. Best effort: formats the browser
- * can't decode get neither. Returns the details as the server now has them. */
+ * can't decode get neither. What the server made of the file as it came in
+ * (`entry.thumb`: a photo's thumbnail, a song's cover) isn't made again.
+ * Returns the details as the server now has them. */
 export async function sendDetails(
   drive: string,
-  id: string,
+  { id, thumb: ready }: Pick<Entry, "id" | "thumb">,
   file: File,
 ): Promise<{ thumb: boolean; info: FileInfo | null }> {
   const kind = previewKind(file.name, file.size);
@@ -344,7 +346,10 @@ export async function sendDetails(
   let thumb = false;
   try {
     try {
-      if (kind === "image") look = await fromImage(file);
+      if (kind === "image") {
+        // With a thumbnail, the server read the whole photo, its size and date too.
+        if (!ready) look = await fromImage(file);
+      }
       else if (kind === "video") look = await fromVideo(file);
       else if (kind === "audio") {
         const audio = await fromAudio(file);
@@ -356,7 +361,7 @@ export async function sendDetails(
     } catch {
       // Not decodable here; the file's own date is still worth keeping.
     }
-    if (look.image) {
+    if (look.image && !ready) {
       try {
         await api.putThumbnail(drive, id, look.image);
         remember(drive, id, look.image);

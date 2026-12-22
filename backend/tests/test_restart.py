@@ -80,6 +80,8 @@ class UploadRestartTest(Restarts):
         self.assertTrue(await store.write_upload(self.drive, nid, state.stored, gen(data[state.stored:])))
         self.assertEqual(await self.read(nid), data)
         self.assertEqual(store.conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0], 0)
+        # Its first chunks went by before the restart: no hash, rather than a wrong one.
+        self.assertIsNone(store.conn.execute("SELECT content_hash FROM nodes WHERE id = ?", (nid,)).fetchone()[0])
 
     async def test_chunks_out_of_order(self):
         data = os.urandom(4 * CHUNK)

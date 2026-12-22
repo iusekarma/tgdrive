@@ -52,9 +52,9 @@ invalidation refreshes everything affected:
 | `["drives"]` | `GET /drives` | Drives created, renamed, deleted, locked, password changed |
 | `["nodes", drive, parent]` | One folder listing | Any change in that drive (`["nodes", drive]` prefix) |
 | `["nodes", drive, "search", q, scope]` | Search results | Same prefix, so results refresh with the folder |
-| `["nodes", drive, "gallery", kind, album, folder, starred, oldestFirst]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
+| `["nodes", drive, "gallery", kind, album, folder, starred, oldestFirst, q]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
 | `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
-| `["dates", drive]` | `GET /gallery/dates`: the date-reading job | Polled every 1.5 s while it runs |
+| `["dates", drive]` | `GET /gallery/dates`: the date-reading job, and how many files are undated | Polled every 1.5 s while it runs, every 10 s while the timeline has undated files |
 | `["nodes", drive, "albums", ...]` | `GET /albums`, and one album | Same prefix; and after adding to or taking out of an album |
 | `["nodes", drive, "starred"]` | `GET /drives/{name}/starred` | Same prefix, so starring, renaming or moving anything refreshes it |
 | `["info", drive, id]` | A file's details | Never refetched (`staleTime: Infinity`); updated in place by whatever learns more |
@@ -140,6 +140,7 @@ fixed over the window's foot: the uploads panel, the queue) and, below
 layer, so no scrolling panel, sticky bar or dialog clips or covers it. It opens
 upwards where there is more room, closes when anything scrolls, and takes
 the keyboard (arrows, Home, End, Esc) while open, so the page's shortcuts don't fire.
+Closing gives the focus back to its button.
 
 ## api.ts
 
@@ -399,8 +400,18 @@ create button.
 that stopped. Each row shows the task's kind, drive, state, progress and
 speed, and a button for each action the server says it takes
 (`POST /api/tasks/action`). **Pause background work** in the top bar
-holds rewriting, tag reading and video previews (`POST /api/tasks/hold`).
+holds rewriting, tag reading, hashing and video previews (`POST /api/tasks/hold`).
 Tasks in locked drives are only counted.
+
+## pages/DuplicatesPage.tsx
+
+`/d/:drive/duplicates`, from **Duplicate files** in the drive's menu: files
+with the same contents, in groups (`["nodes", drive, "duplicates", limit]`, so
+any change to the drive's files refreshes it). Copies are selected one by one,
+or all but the oldest or newest of each group shown, and moved to the trash,
+with Undo. The last copy in a group can't be selected, and the server refuses
+to trash it too. When files that could be copies have no hash yet, a note
+says so and opens `HashDialog`; copies show as they are hashed.
 
 ## pages/GalleryPage.tsx
 
@@ -415,7 +426,8 @@ are; remembered as `tgdrive.photoFoldersByName`), either way round
 browser, or its **⋯** menu once inside it, hides or shows it (`useHideFolder`). When some files aren't dated by
 when they were taken, the timeline offers to read their dates on the server
 (`POST /gallery/dates`), shows the job's progress while it runs, and
-refreshes when it ends. Newest first, or oldest first (`order` on
+refreshes when it ends. New files are read on the way in, so this is
+mostly for older ones. Newest first, or oldest first (`order` on
 `GET /gallery`; the arrow button beside Starred, remembered as
 `tgdrive.photosOldestFirst` for the timeline, folders and albums alike),
 under a heading per month
@@ -428,6 +440,11 @@ and each tile's thumbnail only once it nears the screen (`Picture` in
 The Starred toggle beside All/Photos/Videos keeps only what is starred, or
 in a starred folder (`starred` on `GET /gallery`), on the timeline, a folder
 or an album.
+
+The search box in the top bar (`/` focuses it) narrows the timeline, a folder or an album
+to what matches (`q` on `GET /gallery`), still by date and with the other filters. As
+in the file browser, the search lives in the URL (`?q=`), debounced by 250 ms; the last
+results stay up while the next load.
 
 A click opens the viewer over everything loaded, with Star (`s`) and Move to
 trash (Delete) for the file on screen (`onStar`, `onTrash`, passed by the gallery
@@ -626,7 +643,7 @@ A drive's music library (see [music.md](music.md) for the plan).
   words, is edited in `SmartDialog`, and can be saved as a playlist that
   no longer changes), Favourites (starred artists, albums and songs), the Queues tab
   (newest first, the current one marked; star to keep, resume where it
-  was) and a queue (resume, save as playlist, delete).
+  was) and a queue (resume, save as playlist, delete after confirming).
 - **`SmartDialog.tsx`**: making or editing a smart playlist: its name,
   match all or any, rule rows (a field, then what that field asks for),
   the order and an optional limit, with what the rules pick shown a moment
@@ -690,6 +707,7 @@ mouse), which leaves the drive first if it is being viewed.
 | `MasterPasswordDialog` | Change the master password |
 | `DeleteDriveDialog` | Type the drive's password (or the master password) to delete it |
 | `WebDavDialog` | WebDAV on or off for a drive. Turning it on (or making a new password) asks for the drive's password, or the master password, and a read-only choice, then shows the address, user name and generated password once. Warns when the page is on plain HTTP away from localhost. Reads `["webdav", drive]` |
+| `HashDialog` | **File hashes** in the drive's menu, and from the duplicates page: how many files have no content hash and how many of those could be copies (same size as another file), and hashing either, with progress, pause, resume and stop. Polls `["hashes", drive]` every two seconds while it runs |
 | `ReformatDialog` | **Storage format** in the drive's menu: how many chunks are still in the old format, and rewriting them all, with progress, pause, resume and stop. The work runs on the server, so the dialog can be closed. Polls `["reformat", drive]` every second while it runs |
 | `CopyButton`, `CopyRow` | Copies text and says "Copied" for two seconds; `CopyRow` is a label, the value and its button. Used by the recovery key, WebDAV and music apps dialogs |
 
@@ -711,7 +729,7 @@ page is on plain HTTP away from localhost. Reads `["music-access", drive]`.
 |---|---|
 | `NameDialog` | New folder / rename |
 | `DeleteNodeDialog` | Confirms deleting one or many entries |
-| `MoveDialog` | Folder picker to move entries into |
+| `MoveDialog` | Folder picker to move entries into: up and down go through the folders, Enter opens one, the left arrow or Backspace goes back up |
 
 ## components/BulkRenameDialog.tsx and rename.ts
 
@@ -832,8 +850,8 @@ of the listing (or search results) it was opened from.
 `VideoPlayer` draws its own controls: a seek bar that shows what is in
 memory, how many seconds are buffered, volume, subtitles, audio track, speed,
 picture in picture and full screen. Keys while it has focus: Space or `k`,
-← / → (5 s), `j` / `l` (10 s), ↑ / ↓ (volume), `m`, `c` (next subtitle), `f`,
-Home, End. Dragging the seek bar seeks once, where it is let go. Volume and the
+← / → (5 s), `j` / `l` (10 s), ↑ / ↓ (volume), `m`, `c` (subtitles off, or the last ones back on), `f`,
+Home, End; the buttons' tooltips name them. Dragging the seek bar seeks once, where it is let go. Volume and the
 language last chosen for sound and for subtitles are kept in `localStorage`.
 
 There are three ways a video reaches the `<video>` element:
@@ -880,6 +898,14 @@ too. Picture subtitles (PGS, VobSub) are listed but can't be shown.
 Small shared pieces: `Button`, `Field`, `ErrorNote`, `Dialog` (native
 `<dialog>`), `Menu`/`MenuItem`, `PageHeader`, `ViewToggle` and
 `useSavedView`, and `useSubmit()` (busy and error state for a form action).
+
+`Dialog` starts with the focus on what has `data-autofocus` (or `autoFocus` on a
+`Field`), else on the first button in `DialogActions` that isn't
+`variant="danger"`, so Cancel, never on the ✕ if there is anything better. If
+what had the focus goes away (a dialog that changes its content) it is
+placed again, and closing gives it back to what opened the dialog. Left and right
+move between the buttons in `DialogActions`; `arrowKeys` does the same for lists.
+
 `LockDial` is the combination-lock icon whose knob turns when a drive is
 unlocked.
 

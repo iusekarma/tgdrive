@@ -440,8 +440,8 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_THUMB_PACK_WAIT_SECONDS` | `60` | The same for thumbnails, which go to the channel in packs of their own |
 | `TGDRIVE_REFORMAT_ON_READ` | `true` | Files uploaded before chunks were sealed in segments are rewritten in the new format, chunk by chunk, as they are read. Costs one upload per chunk read; `false` leaves them until you choose **Storage format** in a drive's menu |
 | `TGDRIVE_FFMPEG` | `auto` | Video previews (the frames shown when scrubbing a video's tile or seek bar) made on the server with ffmpeg, for any video, including those browsers can't play (HEVC, AVI, MPEG-TS...). `auto` turns it on when `ffmpeg` and `ffprobe` are installed. In Docker, set `TGDRIVE_FFMPEG=true` in the `.env` next to `compose.yaml` and rebuild, which puts ffmpeg in the image (a few hundred MB larger) |
-| `TGDRIVE_FFMPEG_AFTER_UPLOAD` | `true` | With server previews on, a new video that has no preview two minutes after its upload (no browser could make one, or it came over WebDAV) gets one from the server |
-| `TGDRIVE_DOWNLOAD_DIR` | `$TGDRIVE_CACHE_DIR/downloads` | Big files fetched from links download here at full speed while they are stored in Telegram, so a link that expires soon is needed for less time. Needs the file's size free; deleted once stored |
+| `TGDRIVE_FFMPEG_AFTER_UPLOAD` | `true` | With server previews on, a new video that has no preview two minutes after its upload (no browser could make one, or it came over WebDAV) gets one from the server. One from a torrent, or a link downloaded to disk, gets its previews at once from the downloaded file, which is deleted afterwards |
+| `TGDRIVE_DOWNLOAD_DIR` | `$TGDRIVE_CACHE_DIR/downloads` | Big files fetched from links download here at full speed while they are stored in Telegram, so a link that expires soon is needed for less time. Needs the file's size free; deleted once stored (a video, once its previews are made) |
 | `TGDRIVE_TRASH_DAYS` | `30` | Deleted files and folders go to the drive's trash first; after this many days there they are deleted for good. `0` keeps them until the trash is emptied. Hold Shift to delete permanently instead |
 | `TG_PARALLEL_SENDS` | `3` | Uploads to Telegram at once, across everything: browsers, link downloads, torrents, thumbnails. A freed slot goes to the snapshot first, then uploads, then downloads, then background work. When Telegram says to wait, everyone waits. More can be faster, but Telegram limits messages per minute in a channel |
 | `TGDRIVE_UPLOAD_PARALLEL` | `2` | Chunks of one file sent at once, while the next is read from the browser. Each holds 16 MiB of memory meanwhile |
@@ -584,6 +584,10 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/drives/{name}/chunks` | The same, summed over `ids` (files, and everything under folders) |
 | GET · POST · DELETE | `/api/drives/{name}/reformat` | Old-format chunks left and the rewrite in progress / rewrite those of `ids` (files and folders) or the whole drive, saying how many it `added` / stop |
 | POST | `/api/drives/{name}/reformat/pause` · `/resume` | Pause or resume the rewrite |
+| GET | `/api/drives/{name}/duplicates` | Files with the same contents, in groups, those that waste the most first (`limit` groups), with where each is |
+| POST | `/api/drives/{name}/duplicates/trash` | Move copies (`ids`) to the trash; refused if no copy of one would be left |
+| GET · POST · DELETE | `/api/drives/{name}/hashes` | Files with no content hash, those that could be copies (`twins`) and the hashing in progress / hash the possible copies, or every file with `{"all": true}` / stop |
+| POST | `/api/drives/{name}/hashes/pause` · `/resume` | Pause or resume the hashing |
 | GET · PUT · DELETE | `/api/drives/{name}/music` | The music library's settings, counts and tag reading / create it or change its settings (`{"folders", ...}`) / turn it off |
 | GET | `/api/drives/{name}/music/home` | The Home page: the mixes (`refresh` to make them again; `playing`, the song playing, for Supremacy; `tz`), recent listens and queues, top albums and artists of the last 30 days, albums added last |
 | GET | `/api/drives/{name}/music/mixes/{id}` · `/similar/{id}` | A mix with its songs / songs like a song (`count`) |

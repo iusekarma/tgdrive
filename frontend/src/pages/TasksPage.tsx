@@ -3,6 +3,7 @@ import {
   ChevronsUp,
   Database,
   Film,
+  Fingerprint,
   Image,
   Link as LinkIcon,
   Magnet,
@@ -33,6 +34,7 @@ const KINDS: Record<Task["kind"], { icon: LucideIcon; label: string }> = {
   reformat: { icon: RefreshCw, label: "Rewrite" },
   tags: { icon: Tag, label: "Music tags" },
   dates: { icon: CalendarClock, label: "Photo dates" },
+  hashes: { icon: Fingerprint, label: "File hashes" },
   preview: { icon: Film, label: "Video preview" },
   pack: { icon: Package, label: "Waiting to send" },
   thumbs: { icon: Image, label: "Waiting to send" },
@@ -97,7 +99,7 @@ export default function TasksPage() {
               size="sm"
               disabled={busy}
               onClick={() => void run(() => api.holdTasks(!d.held))}
-              title="Rewriting, tag reading and video previews, and their sends to Telegram. Uploads and downloads go on."
+              title="Rewriting, tag reading, hashing and video previews, and their sends to Telegram. Uploads and downloads go on."
             >
               {d.held ? <Play size={14} aria-hidden="true" /> : <Pause size={14} aria-hidden="true" />}
               {d.held ? "Resume background work" : "Pause background work"}

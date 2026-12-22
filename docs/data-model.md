@@ -36,6 +36,7 @@ erDiagram
         INTEGER created_at
         BLOB info_enc "file details as JSON, sealed with the file key; NULL if none"
         INTEGER trashed_at "set on an item in the trash (not on what is under it); NULL otherwise"
+        BLOB content_hash "HMAC-SHA256 of the contents; NULL if not known"
     }
     webdav {
         TEXT drive_id PK,FK
@@ -271,6 +272,14 @@ row set to `1` by the migration in `db.connect`. One file can have chunks
 of both formats, which is what lets old chunks be rewritten one at a time,
 and a rewrite that stops part-way carry on later.
 
+**`nodes.content_hash`** is an HMAC-SHA256 of the file's contents under a
+key of the drive's ([crypto.md](crypto.md#content-hashes)), written by
+`_finish` and indexed with the drive. `Storage.duplicates` finds
+copies by it. It is NULL for folders, files stored before the column
+existed, and uploads that had chunks stored when the server restarted, whose
+earlier chunks it no longer has in hand, until something reads them whole
+(see [backend.md](backend.md#reading-a-whole-file-once)).
+
 **`retired`** lists messages whose chunk was rewritten in a new message.
 Nothing in `chunks` points at them any more, but the snapshot in the
 channel may, so each is deleted only after a snapshot taken after it was
@@ -400,7 +409,7 @@ Two ordering rules keep the database and the channel consistent:
 | Thumbnails waiting for their pack | `Storage._thumb_queue` | Nothing: `resume_thumbnails()` finds them in the cache again |
 | Each drive's music index | `Library._cache` | Nothing: built again on first use |
 | Each drive's gallery index (photos and videos, by date) | `Gallery._cache` | Nothing: built again on first use |
-| Photo date reading in progress | `DateScanner.jobs` | Starting it again reads what still has no date |
+| Photo date reading in progress, and new files waiting for it | `DateScanner.jobs`, `DateScanner._waiting` | Starting it again reads what still has no date |
 | Each song's listen count | `History._stats` | Nothing: counted again on first use |
 | Each drive's stars and ratings | `Favourites._cache` | Nothing: read again on first use |
 | Tag reading in progress | `TagScanner.jobs` | Starting it again reads what still has no tags |

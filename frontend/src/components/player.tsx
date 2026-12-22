@@ -25,6 +25,8 @@ const VOLUME_KEY = "tgdrive.volume";
 const MUTED_KEY = "tgdrive.muted";
 const AUDIO_KEY = "tgdrive.audioLanguage";
 const SUBS_KEY = "tgdrive.subtitleLanguage";
+/** The language subtitles were last shown in, kept while they are off. */
+const LAST_SUBS_KEY = "tgdrive.lastSubtitleLanguage";
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const SKIP = 5;
 const CONTROLS_HEIGHT = 80;
@@ -450,6 +452,8 @@ function Player({
   const [lost, setLost] = useState<string | null>(null);
   // Undefined until the person chooses: then it follows what they chose last.
   const [picked, setPicked] = useState<string | null | undefined>(undefined);
+  /** The subtitles shown before they were turned off, to turn back on. */
+  const lastShown = useRef<string | null>(null);
 
   const fail = useCallback(() => onFail(video.current?.currentTime ?? 0), [onFail]);
   useTransportStream(video, source.url, mode === "stream", fail);
@@ -516,6 +520,11 @@ function Player({
   );
 
   function pickSubtitle(id: string | null) {
+    const shown = choices.find((c) => c.id === id) ?? subtitle;
+    if (shown) {
+      lastShown.current = shown.id;
+      save(LAST_SUBS_KEY, shown.language ?? "any");
+    }
     setPicked(id);
     const choice = choices.find((c) => c.id === id);
     save(SUBS_KEY, choice ? (choice.language ?? "any") : "");
@@ -555,9 +564,18 @@ function Player({
     // iPhones show only the video itself full screen.
     else (video.current as unknown as { webkitEnterFullscreen?: () => void })?.webkitEnterFullscreen?.();
   };
-  const cycleSubtitles = () => {
-    const i = usable.findIndex((c) => c.id === subtitle?.id);
-    pickSubtitle(usable[i + 1]?.id ?? null);
+  /** Off, or back on: the ones shown last, else the language shown last, else the video's own default. */
+  const toggleSubtitles = () => {
+    if (subtitle) return pickSubtitle(null);
+    const language = saved(LAST_SUBS_KEY);
+    const full = usable.filter((c) => !c.forced);
+    const next =
+      usable.find((c) => c.id === lastShown.current) ??
+      full.find((c) => c.language !== null && c.language === language) ??
+      full.find((c) => c.isDefault) ??
+      full[0] ??
+      usable[0];
+    if (next) pickSubtitle(next.id);
   };
 
   function onKeyDown(e: KeyboardEvent) {
@@ -581,7 +599,7 @@ function Player({
     else if (key === "arrowdown") loud(volume - 0.05);
     else if (key === "m") mute();
     else if (key === "f") fullscreen();
-    else if (key === "c") cycleSubtitles();
+    else if (key === "c") toggleSubtitles();
     else return;
     e.preventDefault();
     e.stopPropagation();
@@ -693,6 +711,7 @@ function Player({
           type="button"
           data-control
           aria-label="Play"
+          title="Play (Space or k)"
           onClick={toggle}
           className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-black/55 p-5 text-white hover:bg-black/75"
         >
@@ -706,7 +725,7 @@ function Player({
       >
         <SeekBar time={time} duration={duration} buffered={buffered} onSeek={seek} frameAt={frameAt} />
         <div className="flex items-center gap-0.5 text-sm">
-          <button type="button" onClick={toggle} aria-label={playing ? "Pause" : "Play"} title={playing ? "Pause (Space)" : "Play (Space)"} className={BUTTON}>
+          <button type="button" onClick={toggle} aria-label={playing ? "Pause" : "Play"} title={playing ? "Pause (Space or k)" : "Play (Space or k)"} className={BUTTON}>
             {playing ? <Pause size={20} className="fill-current" /> : <Play size={20} className="fill-current" />}
           </button>
           <button type="button" onClick={mute} aria-label={muted ? "Unmute" : "Mute"} title={muted ? "Unmute (m)" : "Mute (m)"} className={BUTTON}>
@@ -720,6 +739,7 @@ function Player({
             value={muted ? 0 : volume}
             onChange={(e) => loud(Number(e.target.value))}
             aria-label="Volume"
+            title="Volume (↑ or ↓)"
             className="hidden w-20 accent-white @md:block"
           />
           <span className="whitespace-nowrap px-2 text-xs tabular-nums text-white/90">
@@ -734,6 +754,7 @@ function Player({
           {choices.length > 0 && (
             <Menu
               label="Subtitles"
+              title={usable.length > 0 ? `Subtitles (c turns them ${subtitle ? "off" : "on"})` : "Subtitles"}
               trigger={subtitle ? <Captions size={20} /> : <CaptionsOff size={20} />}
               buttonClass={BUTTON}
               width="w-72"

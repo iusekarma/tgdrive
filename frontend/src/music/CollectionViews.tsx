@@ -430,6 +430,24 @@ export function QueuesView({ drive }: { drive: string }) {
   );
 }
 
+function DeleteQueueDialog({ name, onClose, onConfirm }: { name: string; onClose: () => void; onConfirm: () => Promise<void> }) {
+  const { busy, error, run } = useSubmit();
+  return (
+    <Dialog title={`Delete the queue ${name}?`} onClose={onClose}>
+      <p className="text-sm text-muted">The songs themselves stay in the drive. The queue can't be brought back.</p>
+      <div className="mt-4">
+        <ErrorNote>{error}</ErrorNote>
+      </div>
+      <DialogActions>
+        <Button onClick={onClose}>Cancel</Button>
+        <Button variant="danger" disabled={busy} onClick={() => void run(onConfirm)}>
+          {busy ? "Deleting…" : "Delete queue"}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
 export function QueueView({ drive, id }: { drive: string; id: string }) {
   const queue = useQuery({ queryKey: ["music", drive, "queue", id], queryFn: () => api.queue(drive, id) });
   const resume = useResume(drive);
@@ -437,6 +455,7 @@ export function QueueView({ drive, id }: { drive: string; id: string }) {
   const refresh = useRefreshMarks(drive);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   if (queue.error) return <Empty>{queue.error.message}</Empty>;
   if (!queue.data) return <Empty>Loading…</Empty>;
   const q = queue.data;
@@ -464,12 +483,7 @@ export function QueueView({ drive, id }: { drive: string; id: string }) {
             title="Delete"
             aria-label="Delete queue"
             className={ICON_BUTTON}
-            onClick={() =>
-              void api.deleteQueue(drive, q.id).then(() => {
-                refresh();
-                navigate(musicUrl(drive, "queues"));
-              }, (e: unknown) => setError(e instanceof Error ? e.message : "Couldn't delete it."))
-            }
+            onClick={() => setDeleting(true)}
           >
             <Trash2 size={16} aria-hidden="true" />
           </button>
@@ -478,6 +492,17 @@ export function QueueView({ drive, id }: { drive: string; id: string }) {
       {error && <div className="mb-4"><ErrorNote>{error}</ErrorNote></div>}
       <SongList drive={drive} songs={q.songs} source={`queue ${queueName(q)}`} aside={(_, i) => (i === q.index ? "▶" : null)} />
       {saving && <SaveAsPlaylist drive={drive} name={sourceName(q.label)} songs={q.songs.map((s) => s.id)} onClose={() => setSaving(false)} />}
+      {deleting && (
+        <DeleteQueueDialog
+          name={queueName(q)}
+          onClose={() => setDeleting(false)}
+          onConfirm={async () => {
+            await api.deleteQueue(drive, q.id);
+            refresh();
+            navigate(musicUrl(drive, "queues"));
+          }}
+        />
+      )}
     </>
   );
 }

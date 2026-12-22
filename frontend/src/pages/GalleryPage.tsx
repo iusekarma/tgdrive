@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
@@ -22,12 +22,13 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { api, ApiError, type PhotoAlbum, type Entry, type GalleryEntry, type GalleryFolder } from "../api";
+import { api, ApiError, type PhotoAlbum, type Entry, type GalleryEntry, type GalleryFolder, type GalleryPage as GalleryResults } from "../api";
 import {
   AddToAlbumDialog, albumsKey, countText, DeleteAlbumDialog, foldersKey, hiddenKey, Picture, useHideFolder,
 } from "../components/albums";
+import { SearchBox } from "../components/browserBars";
 import { NameDialog } from "../components/fileDialogs";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
 import { Dock, Page, Toast, Topbar } from "../components/shell";
@@ -94,14 +95,30 @@ function Tabs({ drive, here }: { drive: string; here: "photos" | "folders" | "al
   );
 }
 
-function Bar({ drive, title, back }: { drive: string; title: string; back?: { to: string; label: string } }) {
+/** `children` go at the end; `covered` while they need the title's room on a narrow bar. */
+function Bar({
+  drive,
+  title,
+  back,
+  covered = false,
+  children,
+}: {
+  drive: string;
+  title: string;
+  back?: { to: string; label: string };
+  covered?: boolean;
+  children?: React.ReactNode;
+}) {
   const label = back?.label ?? `Back to ${drive}`;
   return (
     <Topbar>
       <Link to={back?.to ?? driveUrl(drive)} className={ICON_BUTTON} aria-label={label} title={label}>
         <ChevronLeft size={18} aria-hidden="true" />
       </Link>
-      <span className="min-w-0 truncate px-1 text-[15px] font-semibold tracking-tight">{title}</span>
+      <span className={`min-w-0 flex-1 truncate px-1 text-[15px] font-semibold tracking-tight ${covered ? "@max-2xl:hidden" : ""}`}>
+        {title}
+      </span>
+      {children}
     </Topbar>
   );
 }
@@ -128,6 +145,20 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   // Newest first, or oldest first; remembered in this browser, for the timeline, folders and albums alike.
   const [oldestFirst, setOldestFirst] = useSavedFlag("tgdrive.photosOldestFirst");
   const [tileSize, setTileSize] = useSavedTileSize("tgdrive.galleryTileSize");
+  // The search lives in the URL, a moment after typing stops, as the file browser's does.
+  const [params, setParams] = useSearchParams();
+  const q = (params.get("q") ?? "").trim();
+  const [typed, setTyped] = useState(q);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchInput = useRef<HTMLInputElement>(null);
+  // Follow the URL (Back) without undoing a space typed between words.
+  useEffect(() => setTyped((t) => (t.trim() === q ? t : q)), [q]);
+  useEffect(() => {
+    const next = typed.trim();
+    if (next === q) return;
+    const timer = setTimeout(() => setParams(next ? { q: next } : {}, { replace: true }), 250);
+    return () => clearTimeout(timer);
+  }, [typed, q, setParams]);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<number | null>(null);
   const [viewing, setViewing] = useState<Entry | null>(null);
@@ -142,20 +173,6 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   const hidden = useQuery({ queryKey: hiddenKey(drive), queryFn: () => api.galleryHidden(drive), enabled: folderId !== null });
   const hideFolder = useHideFolder(drive);
   const folderHidden = folderId !== null && (hidden.data?.folders.some((f) => f.id === folderId) ?? false);
-  // Reading dates on the server: polled while it runs, and the gallery refreshed as dates come in.
-  const dates = useQuery({
-    queryKey: ["dates", drive],
-    queryFn: () => api.datesJob(drive),
-    enabled: timeline,
-    refetchInterval: (q) => (q.state.data?.job && ["running", "waiting"].includes(q.state.data.job.state) ? 1500 : false),
-  });
-  const datesJob = dates.data?.job ?? null;
-  const reading = datesJob !== null && ["running", "waiting"].includes(datesJob.state);
-  const wasReading = useRef(false);
-  useEffect(() => {
-    if (wasReading.current && !reading) void queryClient.invalidateQueries({ queryKey: ["nodes", drive, "gallery"] });
-    wasReading.current = reading;
-  }, [reading, drive, queryClient]);
 
   const album = useQuery({
     queryKey: [...albumsKey(drive), albumId],
@@ -163,12 +180,13 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
     enabled: albumId !== null,
   });
   // Under "nodes", so a change anywhere in the drive (a move, the trash) refreshes it.
+  const listKey = ["nodes", drive, "gallery", kind, albumId, folderId, starredOnly, oldestFirst];
   const gallery = useInfiniteQuery({
-    queryKey: ["nodes", drive, "gallery", kind, albumId, folderId, starredOnly, oldestFirst],
+    queryKey: [...listKey, q],
     queryFn: ({ pageParam }) =>
       api.gallery(
         drive,
-        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, starred: starredOnly, oldestFirst },
+        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, starred: starredOnly, q, oldestFirst },
         pageParam,
         PAGE,
       ),
@@ -177,7 +195,34 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
       const loaded = pages.reduce((n, p) => n + p.entries.length, 0);
       return loaded < last.total && last.entries.length > 0 ? loaded : undefined;
     },
+    // While only the search changes, what was found last stays up until the next is in.
+    placeholderData: (prev: InfiniteData<GalleryResults, number> | undefined, prevQuery) =>
+      prevQuery && listKey.every((part, i) => prevQuery.queryKey[i] === part) ? prev : undefined,
   });
+
+  // Dates are read on the server, on their own after an upload or when asked: polled quickly
+  // while that runs, slowly while some are still undated, and the gallery refreshed as dates come in.
+  const undated = timeline ? (gallery.data?.pages[0]?.undated ?? 0) : 0;
+  const dates = useQuery({
+    queryKey: ["dates", drive],
+    queryFn: () => api.datesJob(drive),
+    enabled: timeline,
+    refetchInterval: (q) =>
+      q.state.data?.job && ["running", "waiting"].includes(q.state.data.job.state) ? 1500 : undated > 0 ? 10_000 : false,
+  });
+  const datesJob = dates.data?.job ?? null;
+  const reading = datesJob !== null && ["running", "waiting"].includes(datesJob.state);
+  const wasReading = useRef(false);
+  // A short job can start and end between two polls: fewer undated files in the whole drive
+  // than the timeline shows means what it shows is old. Looked at after each poll.
+  const unread = dates.data?.undated;
+  const polledAt = dates.dataUpdatedAt;
+  useEffect(() => {
+    if (!reading && (wasReading.current || (unread !== undefined && unread < undated))) {
+      void queryClient.invalidateQueries({ queryKey: ["nodes", drive, "gallery"] });
+    }
+    wasReading.current = reading;
+  }, [reading, unread, undated, polledAt, drive, queryClient]);
 
   const entries = useMemo(() => gallery.data?.pages.flatMap((p) => p.entries) ?? [], [gallery.data]);
   const total = gallery.data?.pages[0]?.total ?? 0;
@@ -201,7 +246,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   useEffect(() => {
     setSelected(new Set());
     anchor.current = null;
-  }, [drive, albumId, kind, starredOnly]);
+  }, [drive, albumId, kind, starredOnly, q]);
 
   // Fetch more as the end of what is loaded comes near.
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = gallery;
@@ -222,7 +267,11 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
     function onKey(e: KeyboardEvent) {
       if (viewing || document.querySelector("dialog[open]")) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.key === "Escape" && selecting) setSelected(new Set());
+      if (e.key === "/") {
+        e.preventDefault();
+        setSearchOpen(true);
+        requestAnimationFrame(() => searchInput.current?.focus());
+      } else if (e.key === "Escape" && selecting) setSelected(new Set());
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && entries.length > 0) {
         e.preventDefault();
         setSelected(new Set(entries.map((x) => x.id)));
@@ -309,7 +358,6 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
     (albumId !== null && album.error instanceof ApiError && album.error.status === 404) ||
     (folderId !== null && gallery.error instanceof ApiError && gallery.error.status === 404);
   const px = TILE_PX[tileSize];
-  const undated = timeline ? (gallery.data?.pages[0]?.undated ?? 0) : 0;
   const back = albumId
     ? { to: albumsUrl(drive), label: "Back to albums" }
     : folderId
@@ -325,7 +373,17 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   return (
     <>
       <Page>
-        <Bar drive={drive} title={title} back={back} />
+        <Bar drive={drive} title={title} back={back} covered={searchOpen || typed !== ""}>
+          <SearchBox
+            label={timeline ? "Search photos" : `Search ${title}`}
+            value={typed}
+            onChange={setTyped}
+            onClear={() => setTyped("")}
+            expanded={searchOpen || typed !== ""}
+            onExpand={setSearchOpen}
+            inputRef={searchInput}
+          />
+        </Bar>
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
           <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
             <div className="min-w-0 flex-1">
@@ -333,7 +391,8 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
               <p className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
                 <span className="truncate">
                   {folder && folder.path.length > 0 && `${[drive, ...folder.path.map((c) => c.name)].join(" › ")} · `}
-                  {gallery.isPending ? "Loading…" : countText(total)}
+                  {gallery.isPending ? "Loading…" : gallery.isPlaceholderData ? "Searching…" : countText(total)}
+                  {q && !gallery.isPending && !gallery.isPlaceholderData && ` matching “${q}”`}
                   {kind !== "all" && ` (${kind === "image" ? "photos" : "videos"} only)`}
                   {starredOnly && " · starred"}
                   {folderHidden && " · hidden from Photos"}
@@ -460,8 +519,15 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
             <ErrorNote>{gallery.error ? gallery.error.message : null}</ErrorNote>
           )}
 
-          {gallery.isSuccess && entries.length === 0 && !missing &&
-            (starredOnly ? (
+          {gallery.isSuccess && !gallery.isPlaceholderData && entries.length === 0 && !missing &&
+            (q ? (
+              <Empty title={`Nothing matches “${q}”`}>
+                {folderId
+                  ? "Every word has to be in the file’s name."
+                  : "Every word has to be in the file’s name, or in the name of a folder it is in."}
+                {timeline && !starredOnly && " Folders hidden from Photos aren’t searched."}
+              </Empty>
+            ) : starredOnly ? (
               <Empty title="Nothing starred here">
                 Star photos, videos or whole folders, from their menu or the selection, to find them with this filter.
               </Empty>

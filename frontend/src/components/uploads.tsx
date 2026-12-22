@@ -561,7 +561,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
             speed: average(job.run, file.size),
           });
           // Made from the local copy, alongside the next upload rather than before it.
-          void sendDetails(batch.drive, entry.id, file).then(({ thumb, info }) => {
+          void sendDetails(batch.drive, entry, file).then(({ thumb, info }) => {
             if (thumb) refreshSoon(queryClient, batch.drive);
             if (info) queryClient.setQueryData(infoKey(batch.drive, entry.id), info);
           });

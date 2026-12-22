@@ -13,7 +13,8 @@
     drive recovery key (random) --wraps--> drive master key  (password drives only)
     WebDAV password (random) -----wraps--> drive master key  (drives with WebDAV on)
 
-    drive master key --HKDF--> file-key wrapping key, name key, music key, music id key
+    drive master key --HKDF--> file-key wrapping key, name key, music key, music id key,
+                               content hash key
     per-file random key --AES-256-GCM--> chunks (in 64 KiB segments) and the thumbnail
 
 Nothing here is ever stored unwrapped. The passwords and recovery keys
@@ -276,6 +277,7 @@ class DriveKeys:
         self._music_ids = _hkdf(master_key, b"tgdrive/music-ids")
         self._jobs = _hkdf(master_key, b"tgdrive/jobs")
         self._albums = _hkdf(master_key, b"tgdrive/albums")
+        self._contents = _hkdf(master_key, b"tgdrive/content-hash")
 
     def new_file_key(self, node_id: str) -> tuple[bytes, bytes]:
         """Returns (file_key, wrapped_file_key)."""
@@ -328,6 +330,11 @@ class DriveKeys:
         """A short id for an album or artist, from what identifies it."""
         mac = hmac.new(self._music_ids, kind.encode() + b"\0" + key.encode("utf-8"), hashlib.sha256)
         return mac.hexdigest()[:16]
+
+    def content_hasher(self) -> hmac.HMAC:
+        """Hashes a file's contents, to find copies of it in the same drive.
+        Keyed, so the database doesn't show whether a known file is in it."""
+        return hmac.new(self._contents, digestmod=hashlib.sha256)
 
 
 # --- thumbnails -------------------------------------------------------------

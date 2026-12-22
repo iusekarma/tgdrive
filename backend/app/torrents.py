@@ -235,12 +235,16 @@ class Torrents:
     """`aria2` is None when aria2c isn't there: then every torrent is refused."""
 
     def __init__(self, store: Storage, aria2: Aria2 | None, staging: str,
-                 on_done: Callable[[Drive, Entry], None] | None = None, retry_base: float = 2.0,
-                 poll: float = POLL_SECONDS):
+                 on_done: Callable[[Drive, Entry, str], None] | None = None, retry_base: float = 2.0,
+                 poll: float = POLL_SECONDS, make_room: Callable[[str, int], int] | None = None):
+        """`on_done(drive, entry, path)` is told of each file stored, while it
+        is still at `path`: it may move it away. `make_room(folder, need)`
+        frees what disk space it can and returns how much there is."""
         self.store = store
         self.aria2 = aria2
         self.staging = staging
         self.on_done = on_done
+        self.make_room = make_room or (lambda folder, need: shutil.disk_usage(folder).free)
         self.retry_base = retry_base
         self.poll = poll
         self._jobs: dict[str, TorrentJob] = {}
@@ -542,9 +546,8 @@ class Torrents:
         job.speed = None
         self._save(job, setup=True)
 
-    @staticmethod
-    def _check_disk(folder: str, total: int) -> None:
-        free = shutil.disk_usage(folder).free
+    def _check_disk(self, folder: str, total: int) -> None:
+        free = self.make_room(folder, total + DISK_SPARE)
         if free < total + DISK_SPARE:
             mib = 1024 * 1024
             raise TorrentError(f"not enough disk space on the server: it needs {total // mib} MiB "
@@ -577,13 +580,13 @@ class Torrents:
             if not several:
                 job.entry_id = node_id
             self._save(job)
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(folder, rel))   # the disk space goes back as it goes
             if self.on_done is not None:
                 try:
-                    self.on_done(drive, store.stat(drive, node_id))
+                    self.on_done(drive, store.stat(drive, node_id), os.path.join(folder, rel))
                 except Exception:
                     log.warning("after storing %s", rel, exc_info=True)
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(folder, rel))   # the disk space goes back as it goes
 
     async def _store_one(self, job: TorrentJob, path: str, parent: str | None, name: str, length: int) -> str:
         """Stores one downloaded file as a resumable upload: when Telegram

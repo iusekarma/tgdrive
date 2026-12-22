@@ -28,7 +28,7 @@ import { ICON_BUTTON, type TileSize } from "./ui";
 const THUMB_DELAY = 100;
 
 /** Fetched once it has been in view for a moment, a few at a time; an icon until then or if there is none. */
-function Thumb({ drive, entry, large = false, size = "large" }: { drive: string; entry: Entry; large?: boolean; size?: TileSize }) {
+export function Thumb({ drive, entry, large = false, size = "large" }: { drive: string; entry: Entry; large?: boolean; size?: TileSize }) {
   const wanted = hasThumbnail(entry);
   const [url, setUrl] = useState<string | null | undefined>(() => (wanted ? cachedThumbnail(drive, entry.id) : null));
   const version = useThumbnailVersion(drive, entry.id);

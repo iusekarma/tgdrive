@@ -152,12 +152,13 @@ class Gallery:
         return out
 
     def select(self, drive: Drive, kind: str | None = None, album_id: str | None = None,
-               folder_id: str | None = None, starred: bool = False) -> list[Item]:
+               folder_id: str | None = None, starred: bool = False, query: str = "") -> list[Item]:
         """The timeline (hidden folders left out), or one album's, or what is
         right in one folder (ROOT for the top of the drive), of one kind or both.
         `starred` keeps only what is starred, or in a starred folder at any
         depth; on the timeline that includes what is in hidden folders, as a
-        star is chosen as an album is."""
+        star is chosen as an album is. `query` keeps what matches a search (see
+        `_matching`)."""
         items = self.items(drive)
         if kind:
             items = [i for i in items if i.kind == kind]
@@ -173,7 +174,37 @@ class Gallery:
             items = [i for i in items if i.parent_id == parent]
         elif not starred:
             items = [i for i in items if not i.hidden]
+        terms = query.casefold().split()
+        if terms:
+            items = self._matching(drive, items, terms, folders=folder_id is None)
         return items
+
+    def _matching(self, drive: Drive, items: list[Item], terms: list[str], folders: bool) -> list[Item]:
+        """Those of `items`, in their order, with every one of `terms` (casefolded)
+        in the file's name or, with `folders`, in the name of a folder it is in,
+        at any depth. Names are decrypted for this and not kept."""
+        wanted = {i.id for i in items}
+        names: dict[str, str] = {}
+        parents: dict[str, str | None] = {}
+        for r in self.conn.execute(
+                "SELECT id, parent_id, kind, name_enc FROM nodes "
+                "WHERE drive_id = ? AND state = 'ready' AND trashed_at IS NULL", (drive.id,)):
+            if r["id"] in wanted or (folders and r["kind"] == "dir"):
+                names[r["id"]] = drive.keys.decrypt_name(r["id"], r["name_enc"]).casefold()
+                parents[r["id"]] = r["parent_id"]
+        left: dict[str | None, list[str]] = {}   # folder id -> the terms neither it nor one above it has
+
+        def missing(folder: str | None) -> list[str]:
+            if folder not in left:
+                above = []
+                at = folder
+                while folders and at in names:
+                    above.append(names[at])
+                    at = parents[at]
+                left[folder] = [t for t in terms if not any(t in name for name in above)]
+            return left[folder]
+
+        return [i for i in items if i.id in names and all(t in names[i.id] for t in missing(i.parent_id))]
 
     def _under(self, drive: Drive, roots: set[str]) -> set[str]:
         """The folders among `roots`, and every folder inside them."""

@@ -297,7 +297,7 @@ export function MusicAppsDialog({
                       <p className="min-w-0 flex-1 truncate text-sm font-medium">{k.name}</p>
                       {revoking === k.id ? (
                         <>
-                          <Button size="sm" onClick={() => setRevoking(null)}>
+                          <Button size="sm" autoFocus onClick={() => setRevoking(null)}>
                             Keep
                           </Button>
                           <Button

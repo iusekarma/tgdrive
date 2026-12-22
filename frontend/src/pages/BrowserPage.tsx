@@ -11,6 +11,8 @@ import {
   Images,
   Info,
   KeyRound,
+  Copy,
+  Fingerprint,
   Layers,
   Lock,
   LockOpen,
@@ -38,6 +40,7 @@ import { musicUrl } from "../music/links";
 import {
   DeleteDriveDialog,
   DrivePasswordDialog,
+  HashDialog,
   RecoveryKeyDialog,
   ReformatDialog,
   RenameDriveDialog,
@@ -68,7 +71,7 @@ import {
 } from "../sheets";
 import { startMeasuring, useDebug } from "../debug";
 import { DEFAULT_SORT, sortByColumn, sortEntries, useSavedSort, type Sort } from "../sorting";
-import { driveUrl, formatSize, previewKind, trashUrl } from "../format";
+import { driveUrl, duplicatesUrl, formatSize, previewKind, trashUrl } from "../format";
 import {
   forgetThumbnails, hasNoCover, hasNoTags, hasSongInfo, inMakeLane, makeThumbnail, MAKE_PARALLEL, readSongDetails,
   regenerateThumbnail,
@@ -89,6 +92,7 @@ type Open =
   | { type: "deleteDrive" }
   | { type: "webdav" }
   | { type: "reformat" }
+  | { type: "hashes" }
   | { type: "shortcuts" }
   | { type: "addToAlbum"; entries: Entry[] }
   | null;
@@ -388,6 +392,8 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     }
     reveal.current = true;
     setCursor(entries[index].id);
+    // Enter and Space are now for the highlighted item, not a button used before.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   }
 
   function jumpToTyped(key: string) {
@@ -1155,6 +1161,19 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                   Storage format
                 </MenuItem>
               )}
+              <MenuItem
+                onSelect={() => {
+                  closeMenu();
+                  navigate(duplicatesUrl(drive));
+                }}
+              >
+                <Copy size={16} />
+                Duplicate files
+              </MenuItem>
+              <MenuItem onSelect={pick({ type: "hashes" })}>
+                <Fingerprint size={16} />
+                File hashes
+              </MenuItem>
               <MenuItem onSelect={pick({ type: "shortcuts" })}>
                 <CircleHelp size={16} />
                 Keyboard shortcuts
@@ -1703,6 +1722,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
           onChanged={() => void queryClient.invalidateQueries({ queryKey: ["drives"] })}
         />
       )}
+      {open?.type === "hashes" && <HashDialog drive={drive} onClose={close} />}
       {open?.type === "reformat" && <ReformatDialog drive={drive} onClose={close} />}
       {open?.type === "deleteDrive" && (
         <DeleteDriveDialog drive={drive} isProtected={info?.protected ?? true} onClose={close} onDeleted={leaveDrive} />

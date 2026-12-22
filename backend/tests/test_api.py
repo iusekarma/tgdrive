@@ -569,7 +569,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(c.get(f"{base}/0/0").status_code, 404)
         self.assertFalse(c.get("/api/drives/main/nodes").json()["entries"][0]["sheet"])
         info = c.get(f"/api/drives/main/files/{video['id']}/info").json()
-        self.assertEqual(info, {"duration": 61.5})
+        self.assertEqual(info, {"duration": 61.5, "dated": 1})
 
         # Deleting the file takes its sheets with it.
         self.assertEqual(c.put(f"{base}/0/0", content=sheet.getvalue()).status_code, 204)
@@ -618,9 +618,10 @@ class ApiTest(unittest.TestCase):
         c = self.c
         f = c.put("/api/drives/main/files", params={"filename": "v.mp4"}, content=b"\0" * 100).json()
         url = f"/api/drives/main/files/{f['id']}/info"
-        self.assertEqual(c.get(url).json(), {})
-        self.assertEqual(c.put(url, json={"width": 1920, "height": 1080}).json(), {"width": 1920, "height": 1080})
-        self.assertEqual(c.put(url, json={"duration": 12.5}).json(), {"width": 1920, "height": 1080, "duration": 12.5})
+        self.assertEqual(c.get(url).json(), {"dated": 1})   # read for a date on the way in
+        size = {"width": 1920, "height": 1080, "dated": 1}
+        self.assertEqual(c.put(url, json={"width": 1920, "height": 1080}).json(), size)
+        self.assertEqual(c.put(url, json={"duration": 12.5}).json(), {**size, "duration": 12.5})
         self.assertEqual(c.put(url, json={"secret": 1}).status_code, 422)
         self.assertEqual(c.put(url, json={"taken": "yesterday"}).status_code, 422)
         folder = c.post("/api/drives/main/folders", json={"name": "F"}).json()["id"]
@@ -632,12 +633,13 @@ class ApiTest(unittest.TestCase):
         url = f"/api/drives/main/files/{f['id']}/info"
         song = {"title": "Song", "artist": "Band", "album": "Record", "album_artist": "Band",
                 "track": "3/12", "disc": "1", "year": 2019, "genre": "Rock"}
-        self.assertEqual(c.put(url, json=song).json(), song)
+        song["tags"] = 1   # read for tags on the way in
+        self.assertEqual(c.put(url, json={k: v for k, v in song.items() if k != "tags"}).json(), song)
         self.assertEqual(c.put(url, json={"duration": 200.5}).json(), {**song, "duration": 200.5})
         other = c.put("/api/drives/main/files", params={"filename": "t.mp3"}, content=b"\0").json()["id"]
         folder = c.post("/api/drives/main/folders", json={"name": "F"}).json()["id"]
         r = c.post("/api/drives/main/files/info", json={"ids": [f["id"], other, folder, "gone"]})
-        self.assertEqual(r.json(), {f["id"]: {**song, "duration": 200.5}, other: {}})
+        self.assertEqual(r.json(), {f["id"]: {**song, "duration": 200.5}, other: {"tags": 1}})
         self.assertEqual(c.post("/api/drives/main/files/info", json={"ids": []}).status_code, 422)
         for bad in ({"title": "x" * 201}, {"track": "three"}, {"disc": "1/2/3"}, {"year": 0}, {"year": 10000}):
             self.assertEqual(c.put(url, json=bad).status_code, 422, bad)

@@ -3,7 +3,7 @@ import { Heart, ListPlus, Plus, Star } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { api, type StarTargets } from "../api";
-import { Button, Dialog, DialogActions, ErrorNote, Field, ICON_BUTTON, useSubmit } from "../components/ui";
+import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, Field, ICON_BUTTON, useSubmit } from "../components/ui";
 import { Cover } from "./Cover";
 import { plural } from "./pieces";
 
@@ -149,42 +149,44 @@ export function AddToPlaylistDialog({ drive, songs, onClose }: { drive: string; 
         <p role="status" className="py-2 text-sm">{done}</p>
       ) : (
         <>
-          <form
-            className="flex items-end gap-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (name.trim()) create();
-            }}
-          >
-            <div className="min-w-0 flex-1">
-              <Field label="New playlist" placeholder="Name" value={name} maxLength={200} onChange={(e) => setName(e.target.value)} autoFocus />
-            </div>
-            <Button type="submit" variant="primary" disabled={busy || !name.trim()}>
-              <Plus size={15} aria-hidden="true" />
-              Make
-            </Button>
-          </form>
-          {manual.length > 0 && (
-            <ul className="-mx-2 mt-5 max-h-80 overflow-y-auto">
-              {manual.map((p) => (
-                <li key={p.id}>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => add(p.id, p.name)}
-                    className="flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left hover:bg-ink/5 disabled:opacity-50"
-                  >
-                    <Cover drive={drive} id={p.covers[0] ?? null} kind="album" className="h-10 w-10" rounded="rounded-md" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm">{p.name}</span>
-                      <span className="block text-xs text-muted">{plural(p.songs, "song")}</span>
-                    </span>
-                    <ListPlus size={16} className="shrink-0 text-muted" aria-hidden="true" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
+          <div onKeyDown={(e) => arrowKeys(e, "list", "li button:enabled")}>
+            <form
+              className="flex items-end gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (name.trim()) create();
+              }}
+            >
+              <div className="min-w-0 flex-1">
+                <Field label="New playlist" placeholder="Name" value={name} maxLength={200} onChange={(e) => setName(e.target.value)} autoFocus />
+              </div>
+              <Button type="submit" variant="primary" disabled={busy || !name.trim()}>
+                <Plus size={15} aria-hidden="true" />
+                Make
+              </Button>
+            </form>
+            {manual.length > 0 && (
+              <ul className="-mx-2 mt-5 max-h-80 overflow-y-auto">
+                {manual.map((p) => (
+                  <li key={p.id}>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => add(p.id, p.name)}
+                      className="flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left hover:bg-ink/5 disabled:opacity-50"
+                    >
+                      <Cover drive={drive} id={p.covers[0] ?? null} kind="album" className="h-10 w-10" rounded="rounded-md" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm">{p.name}</span>
+                        <span className="block text-xs text-muted">{plural(p.songs, "song")}</span>
+                      </span>
+                      <ListPlus size={16} className="shrink-0 text-muted" aria-hidden="true" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
           <div className="mt-3">
             <ErrorNote>{error}</ErrorNote>
           </div>

@@ -1507,6 +1507,7 @@ function ZipReader({
               onClick={() => turn(-1)}
               disabled={first}
               aria-label="Previous page"
+              title="Previous page (←)"
               className={`${DARK_BUTTON} hidden disabled:opacity-30 sm:inline-flex`}
             >
               <ChevronLeft size={18} />
@@ -1528,6 +1529,7 @@ function ZipReader({
               onClick={() => turn(1)}
               disabled={last}
               aria-label="Next page"
+              title="Next page (→)"
               className={`${DARK_BUTTON} hidden disabled:opacity-30 sm:inline-flex`}
             >
               <ChevronRight size={18} />

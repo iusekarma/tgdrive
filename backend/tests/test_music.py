@@ -8,6 +8,7 @@ import struct
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from PIL import Image
 
@@ -22,7 +23,7 @@ try:
 except ImportError:
     raise unittest.SkipTest("mutagen is not installed")
 
-from app import crypto
+from app import crypto, passing
 from app.config import Config
 from app.music import tags
 from app.server import create_app
@@ -133,6 +134,7 @@ class MusicApiTest(unittest.TestCase):
     # tests
 
     def test_settings(self):
+        self.no_passing()
         c = self.c
         self.assertEqual(c.get("/api/drives/main/music").json(), {"settings": None, "counts": None, "scan": None})
         self.assertEqual(c.get("/api/drives/main/music/songs").status_code, 404)
@@ -268,7 +270,45 @@ class MusicApiTest(unittest.TestCase):
         self.c.delete(f"/api/drives/main/nodes/{song}")
         self.assertEqual(self.songs()["total"], 0)
 
+    def no_passing(self):
+        """Leaves tags to the scan, as for songs from before they were read on the way in."""
+        self._client.app.state.store.watch = lambda name: None
+
+    def test_tags_are_read_as_songs_pass_through(self):
+        music = self.folder("Music")
+        cover = png()
+        one = self.put("one.mp3", mp3(title="Server Song", artist="Tone", album="Tests", cover=cover), music)
+        two = self.put("two.flac", flac(title="Lossless", artist="Tone", album="Tests"), music)
+        junk = self.put("junk.mp3", os.urandom(3000), music)
+        info = self.c.get(f"/api/drives/main/files/{one}/info").json()
+        self.assertEqual((info["title"], info["artist"], info["tags"]), ("Server Song", "Tone", 1))
+        self.assertAlmostEqual(info["duration"], 10.0, delta=0.1)
+        self.assertEqual(self.c.get(f"/api/drives/main/files/{one}/thumbnail").status_code, 200)
+        self.assertEqual(self.c.get(f"/api/drives/main/files/{two}/info").json()["title"], "Lossless")
+        self.assertEqual(self.c.get(f"/api/drives/main/files/{junk}/info").json(), {"tags": 1})
+        self.assertEqual(self.library([music])["counts"]["untagged"], 0)
+
+    def test_tags_from_a_songs_start_and_end(self):
+        # One too long to keep whole: as read from the start and end, or left to the scan.
+        def pass_by(data, head, tail):
+            async def run():
+                reader = passing.PassingSong(self._client.app.state.store, "a.mp3")
+                for at in range(0, len(data), 100_000):
+                    reader.feed(at, data[at:at + 100_000], at + 100_000 >= len(data))
+                return await reader.result()
+            with mock.patch.multiple(passing, SONG_HEAD=head, SONG_TAIL=tail):
+                return self._client.portal.call(run)
+        song = mp3(seconds=60, title="Long")
+        self.assertGreater(len(song), 900_000)
+        learned = pass_by(song, 300_000, 150_000)
+        self.assertEqual((learned.info["title"], learned.info["tags"]), ("Long", 1))
+        self.assertAlmostEqual(learned.info["duration"], 60, delta=0.5)
+        self.assertIsNone(pass_by(song, 50_000, 150_000))
+        # The last chunk is shorter than the end that is read: it reaches into the one before.
+        self.assertLess(len(song) % 100_000, tags.TAIL)
+
     def test_reading_tags(self):
+        self.no_passing()
         music = self.folder("Music")
         cover = png()
         one = self.put("one.mp3", mp3(title="Server Song", artist="Tone; Guest", album="Tests",

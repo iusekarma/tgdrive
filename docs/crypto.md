@@ -44,6 +44,8 @@ flowchart TD
     JK -- encrypts --> JOBS["the server's downloads, kept<br/>(links with cookies, torrents)"]
     DMK -- "HKDF 'albums'" --> AK["album key"]
     AK -- encrypts --> ALBUMS["photo albums' names,<br/>folders hidden from the gallery"]
+    DMK -- "HKDF 'content-hash'" --> HK["content hash key"]
+    HK -- "HMAC-SHA256" --> HASH["hashes of files' contents"]
 
     FW -- "wraps" --> FK["file key<br/>(random 32 bytes, one per file)"]
     NK -- encrypts --> NAMES["file and folder names"]
@@ -190,6 +192,15 @@ Any such tampering makes decryption raise `BadKey`, which the API reports as
 500 "stored data failed its integrity check" rather than serving wrong
 bytes.
 
+## Content hashes
+
+Each new file's contents are hashed as it is uploaded, so copies of a file
+can be found without downloading anything. The hash is an HMAC-SHA256 under
+a key derived from the drive's master key, not a plain SHA-256: with a plain
+one, anyone holding the database could check whether a file they know is in
+it. Equal hashes do show which files in a drive are the same. The same file
+in two drives has two different hashes.
+
 ## Database snapshots
 
 `seal_snapshot()` writes one of two formats:
@@ -201,7 +212,8 @@ TGD2 ‖ salt(16) ‖ AES-GCM(Argon2id(passphrase, salt), gzip(SQLite file))
 
 Even an unencrypted `TGD1` snapshot holds only wrapped keys and encrypted
 names. What it does reveal is drive names, file sizes, timestamps and the
-shape of the folder tree. Setting `TGDRIVE_BACKUP_PASSPHRASE` hides those
+shape of the folder tree, and which files in a drive are identical.
+Setting `TGDRIVE_BACKUP_PASSPHRASE` hides those
 from anyone who can read the channel.
 
 ## What each party can see
@@ -209,7 +221,7 @@ from anyone who can read the channel.
 | Party | Sees | Cannot see |
 |---|---|---|
 | Telegram / the channel | Number and sizes of chunks, upload times; message file names are random (`<32 hex>.bin`) | File contents, file names, folder structure. With a backup passphrase: drive names and sizes too |
-| Someone with a copy of `tgdrive.db` | Drive names, sizes, dates, folder shape, which messages belong to which file | Names, contents, any key. Opening a drive needs the master password (and the drive password for protected drives), or that drive's WebDAV password |
+| Someone with a copy of `tgdrive.db` | Drive names, sizes, dates, folder shape, which messages belong to which file, which files in one drive have the same contents (`content_hash`) | Names, contents, any key. Opening a drive needs the master password (and the drive password for protected drives), or that drive's WebDAV password |
 | Someone with server memory (root on a running, unlocked server) | Keys of every unlocked session | Drives no session has unlocked |
 | The browser | Decrypted names, files and thumbnails it is shown | Keys (they never leave the server) |
 

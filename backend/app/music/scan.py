@@ -79,6 +79,8 @@ def _drive_id(drive: Drive | str) -> str:
 class TagScanner:
     #: What one item is, for the error when Telegram doesn't send it.
     noun = "song"
+    #: How many are read at once per drive.
+    parallel = PARALLEL
 
     def __init__(self, store: Storage):
         self.store = store
@@ -154,7 +156,7 @@ class TagScanner:
     async def _run(self, job: ScanJob) -> None:
         token = on_wait.set(job.waiting)
         try:
-            await asyncio.gather(*(self._worker(job) for _ in range(PARALLEL)))
+            await asyncio.gather(*(self._worker(job) for _ in range(self.parallel)))
         finally:
             on_wait.reset(token)
             job.wait = None
@@ -174,6 +176,9 @@ class TagScanner:
                 return
             finally:
                 job.active -= 1
+            if outcome == "stopped":   # part-way, to be read again from its start
+                job.todo.appendleft(node_id)
+                return
             job.again.discard(node_id)
             if outcome == "done":
                 job.done += 1

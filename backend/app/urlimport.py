@@ -517,14 +517,19 @@ def _status_text(response: httpx.Response) -> str:
 class UrlImports:
     """The jobs, run `parallel` at a time, oldest first.
 
-    `on_done(drive, entry)` is told of each file stored. `spool_dir` is where
-    downloads go via disk; without one, every file is streamed."""
+    `on_done(drive, entry, path)` is told of each file stored; `path` is the
+    whole file on disk, which it may move away, or None if it was streamed.
+    `spool_dir` is where downloads go via disk; without one, every file is
+    streamed. `make_room(folder, need)` frees what disk space it can and
+    returns how much there is."""
 
-    def __init__(self, store: Storage, on_done: Callable[[Drive, Entry], None] | None = None,
+    def __init__(self, store: Storage, on_done: Callable[[Drive, Entry, str | None], None] | None = None,
                  parallel: int = 2, client: Callable[[bool], httpx.AsyncClient] | None = None,
-                 retry_base: float = 2.0, spool_dir: str | None = None):
+                 retry_base: float = 2.0, spool_dir: str | None = None,
+                 make_room: Callable[[str, int], int] | None = None):
         self.store = store
         self.on_done = on_done
+        self.make_room = make_room or (lambda folder, need: shutil.disk_usage(folder).free)
         self.retry_base = retry_base
         self.spool_dir = spool_dir
         self._client = client or (lambda verify: httpx.AsyncClient(
@@ -917,8 +922,10 @@ class UrlImports:
         entry = store.stat(drive, node_id)
         job.entry_id = entry.id
         if self.on_done is not None:
+            spool = job.spool
+            whole = spool is not None and spool.complete and spool.base == 0
             try:
-                self.on_done(drive, entry)
+                self.on_done(drive, entry, spool.path if whole else None)
             except Exception:
                 log.warning("after storing %s", job.name, exc_info=True)
 
@@ -936,6 +943,8 @@ class UrlImports:
             return "stream", ("The site didn't say how big it is, so there's no telling whether it fits "
                               "on the server's disk.")
         need = job.size - start
+        if free < need + DISK_SPARE:
+            free = self.make_room(self.spool_dir, need + DISK_SPARE)
         if free < need + DISK_SPARE:
             return "stream", (f"There isn't room on the server's disk for it "
                               f"({_size(need)} needed, {_size(free)} free).")
@@ -1039,7 +1048,7 @@ class UrlImports:
                         job.speed = self._speed(job)
                         if job.size is None and spool.end - checked >= 64 * 1024 * 1024:
                             checked = spool.end
-                            if shutil.disk_usage(self.spool_dir).free < DISK_SPARE // 2:
+                            if self.make_room(self.spool_dir, DISK_SPARE // 2) < DISK_SPARE // 2:
                                 raise _Fail("The server's disk is full.")
                         if job.size is not None and job.received > job.size:
                             raise _Fail("The site sent more than it said it would.")

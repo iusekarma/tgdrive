@@ -213,6 +213,61 @@ class ServerSheetsTest(unittest.TestCase):
         self.assertNotIn("sheets", self.c.get(f"/api/drives/main/files/{done_by_browser['id']}/info").json())
         self.assertEqual(self.c.get(f"/api/drives/main/files/{not_video['id']}/sheets/make").json(), {"state": "none"})
 
+    def imported(self, name: str, data: bytes) -> tuple[dict, str]:
+        """A download just stored, handed over as torrents and links do; it can't be read back."""
+        state = self._client.app.state
+        node = self.upload(name, data)
+        folder = os.path.join(self.tmp.name, "downloads")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "0123.part")
+        with open(path, "wb") as f:
+            f.write(data)
+        drive = state.server_sheets._jobs[node["id"]].drive
+        state.server_sheets._jobs.clear()
+
+        async def hand_over():
+            state.server_sheets.after_import(drive, state.store.stat(drive, node["id"]), path, folder)
+        self._client.portal.call(hand_over)
+        return node, folder
+
+    def test_a_download_is_read_from_disk_then_deleted(self):
+        data = make_video(os.path.join(self.tmp.name, "v.mp4"), "-c:v", "libx264", "-g", "50")
+
+        def read_back(*args, **kw):
+            raise AssertionError("the video was read back")
+        with (mock.patch.object(self._client.app.state.store, "download", read_back),
+              mock.patch.object(videosheets, "GAP", 2)):   # two levels, even for a short one
+            node, folder = self.imported("v.mp4", data)
+            job = self.wait(node["id"])
+        self.assertEqual(job["state"], "done", job)
+        self.assertEqual(job["info"]["sheets"]["levels"], 2)   # all it gets
+        self.assertEqual(self.c.get(f"/api/drives/main/files/{node['id']}/thumbnail").status_code, 200)
+        self.assertEqual(os.listdir(folder), [])
+
+    def test_downloads_waiting_give_way(self):
+        sheets = self._client.app.state.server_sheets
+        self._client.portal.call(sheets.hold, True)
+        node, folder = self.imported("v.mp4", b"\0" * 5000)
+        self.assertEqual(os.listdir(folder), [f"preview-{node['id']}.video"])
+        usage = mock.Mock(free=10)
+        with mock.patch.object(videosheets.shutil, "disk_usage", return_value=usage):
+            self.assertEqual(sheets.make_room(folder, 10), 10)
+            self.assertEqual(len(os.listdir(folder)), 1)   # there was room already
+            sheets.make_room(folder, 11)
+        self.assertEqual(os.listdir(folder), [])
+        job = sheets._jobs[node["id"]]
+        self.assertEqual((job.state, job.local, job.levels), ("queued", None, videosheets.FIRST_LEVELS))
+
+        # Cancelled, and left by a restart: gone too. Nothing else is touched.
+        other, _ = self.imported("w.mp4", b"\0" * 4000)
+        self.assertEqual(len(os.listdir(folder)), 1)
+        self.c.delete(f"/api/drives/main/files/{other['id']}/sheets/make")
+        self.assertEqual(os.listdir(folder), [])
+        for name in (f"preview-{'a' * 32}.video", "preview-mine.video"):
+            open(os.path.join(folder, name), "w").close()
+        videosheets.clear_local([folder, os.path.join(folder, "missing")])
+        self.assertEqual(os.listdir(folder), ["preview-mine.video"])
+
     def test_playlists_arent_opened(self):
         # A playlist named as a video could have ffmpeg fetch anything it lists.
         node = self.upload("trick.mp4", b"#EXTM3U\n#EXTINF:10,\nhttp://example.invalid/x.ts\n" * 10)

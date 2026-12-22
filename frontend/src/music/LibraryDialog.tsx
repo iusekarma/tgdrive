@@ -1,9 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, Folder, FolderPlus, Plus, Upload, X } from "lucide-react";
-import { useState, type KeyboardEvent } from "react";
+import { useRef, useState, type KeyboardEvent } from "react";
 
 import { api, type MusicSettings } from "../api";
-import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, useSubmit } from "../components/ui";
+import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, useListFocus, useSubmit } from "../components/ui";
 import { NamidaImportDialog } from "./NamidaImport";
 
 const DEFAULTS: MusicSettings = {
@@ -40,6 +40,8 @@ function FolderPicker({ drive, chosen, onPick, onCancel }: {
   const folders = listing.data?.entries.filter((e) => e.kind === "dir") ?? [];
   const crumbs = listing.data?.path ?? [];
   const id = at ?? ROOT;
+  const list = useRef<HTMLUListElement>(null);
+  useListFocus(list, at, listing.isSuccess);
   return (
     <div className="rounded-xl border border-line bg-paper p-3">
       <nav aria-label="Folder" className="flex flex-wrap items-center gap-1 text-sm">
@@ -55,7 +57,19 @@ function FolderPicker({ drive, chosen, onPick, onCancel }: {
           </span>
         ))}
       </nav>
-      <ul className="mt-2 h-44 overflow-y-auto">
+      <ul
+        ref={list}
+        aria-label="Folders"
+        tabIndex={-1}
+        data-autofocus
+        onKeyDown={(e) => {
+          if ((e.key === "ArrowLeft" || e.key === "Backspace") && at !== null && listing.data) {
+            e.preventDefault();
+            setAt(crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null);
+          } else arrowKeys(e, "list");
+        }}
+        className="mt-2 h-44 overflow-y-auto"
+      >
         {listing.isPending && <li className="p-2 text-sm text-muted">Loading…</li>}
         {listing.data && folders.length === 0 && <li className="p-2 text-sm text-muted">No folders in here.</li>}
         {folders.map((f) => (
@@ -196,7 +210,7 @@ export function LibraryDialog({ drive, settings, onClose }: { drive: string; set
               onCancel={() => setPicking(false)}
             />
           ) : (
-            <Button size="sm" onClick={() => setPicking(true)}>
+            <Button size="sm" data-autofocus onClick={() => setPicking(true)}>
               <FolderPlus size={15} aria-hidden="true" />
               Add a folder
             </Button>

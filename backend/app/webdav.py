@@ -66,10 +66,13 @@ def _node_id(entry: Entry) -> str | None:
 # --- helpers -------------------------------------------------------------------
 
 def _uploaded(request: Request, drive: Drive, node_id: str) -> None:
-    """As server._uploaded: a video may get preview sheets made on the server."""
+    """As server._uploaded: a video may get preview sheets made on the server,
+    and a photo or video has its date read."""
+    entry = request.app.state.store.stat(drive, node_id)
+    request.app.state.dates.after_upload(drive, entry)
     sheets = getattr(request.app.state, "server_sheets", None)
     if sheets is not None:
-        sheets.after_upload(drive, request.app.state.store.stat(drive, node_id))
+        sheets.after_upload(drive, entry)
 
 
 def _changed(request: Request) -> None:
@@ -269,7 +272,8 @@ async def _put(request: Request, store: Storage, drive: Drive, parent: str | Non
             return Response(status_code=201)
         # Replacing: the new copy goes in under a temporary name (uploads in
         # progress aren't listed), then takes the old one's place in one step.
-        temp = await store.upload(drive, parent, f".tgdrive-put-{uuid.uuid4().hex}", request.stream())
+        temp = await store.upload(drive, parent, f".tgdrive-put-{uuid.uuid4().hex}", request.stream(),
+                                  real_name=name)
     except ClientDisconnect:
         return Response(status_code=400)   # the partial upload is already purged
     try:

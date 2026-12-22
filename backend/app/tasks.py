@@ -1,6 +1,6 @@
 """Every task going on, in one list: the files browsers are uploading, the
 server's downloads from links and torrents, rewriting old chunks, reading
-music tags, making video previews, and what waits to go to Telegram on its
+music tags, hashing files, making video previews, and what waits to go to Telegram on its
 own (small files for their pack, thumbnails, the database snapshot).
 
 Each queue keeps its own rules; this reads them all into one shape and
@@ -15,8 +15,8 @@ actions it takes, so the UI needn't know the rules:
     first    move a waiting task to the front of its line
 
 `hold(True)` pauses background work, for when Telegram should be left to
-what someone is watching or waiting for: rewriting, tag reading and video
-previews stop after what they are doing now, and sends of thumbnails,
+what someone is watching or waiting for: rewriting, tag reading, hashing and
+video previews stop after what they are doing now, and sends of thumbnails,
 preview sheets and rewritten chunks wait. Uploads and downloads someone
 asked for go on.
 """
@@ -47,7 +47,7 @@ class TaskError(StorageError):
 
 class Tasks:
     def __init__(self, store: Storage, uploads: UploadQueue, imports, torrents, reformat, scanner,
-                 sheets=None, backup=None, dates=None):
+                 sheets=None, backup=None, dates=None, hashes=None):
         self.store = store
         self.uploads = uploads
         self.imports = imports
@@ -58,6 +58,8 @@ class Tasks:
         self.backup = backup
         #: Reading photos' and videos' dates (photodates.DateScanner).
         self.dates = dates
+        #: Hashing files from before uploads were (hashing.HashScanner).
+        self.hashes = hashes
         self.held = False
 
     # --- the list
@@ -96,6 +98,8 @@ class Tasks:
         runners = [("reformat", self.reformat, "pieces"), ("tags", self.scanner, "songs")]
         if self.dates is not None:
             runners.append(("dates", self.dates, "files"))
+        if self.hashes is not None:
+            runners.append(("hashes", self.hashes, "files"))
         for kind, runner, unit in runners:
             for drive_id, job in list(runner.jobs.items()):
                 st = job.status()
@@ -109,7 +113,7 @@ class Tasks:
                 wait = st.get("wait")
                 add(drive_id, {"id": f"{kind}:{drive_id}", "kind": kind,
                                "name": {"reformat": "Rewriting old chunks", "tags": "Reading music tags",
-                                        "dates": "Reading photo dates"}[kind],
+                                        "dates": "Reading photo dates", "hashes": "Hashing files"}[kind],
                                "state": state, "actions": actions, "error": st["error"],
                                "note": wait and wait["reason"],
                                "progress": {"done": st["done"] + st["skipped"] + st["failed"], "total": st["total"],
@@ -175,8 +179,9 @@ class Tasks:
             else:
                 raise TaskError(f"a download can't {action}")
             return
-        if kind in ("reformat", "tags") or (kind == "dates" and self.dates is not None):
-            runner = {"reformat": self.reformat, "tags": self.scanner, "dates": self.dates}[kind]
+        runner = {"reformat": self.reformat, "tags": self.scanner, "dates": self.dates,
+                  "hashes": self.hashes}.get(kind)
+        if runner is not None:
             if ref not in runner.jobs or not visible(ref):
                 raise NotFound("no such task")
             if action not in ("pause", "resume", "cancel"):
@@ -203,6 +208,8 @@ class Tasks:
         self.scanner.hold(held)
         if self.dates is not None:
             self.dates.hold(held)
+        if self.hashes is not None:
+            self.hashes.hold(held)
         if self.sheets is not None:
             self.sheets.hold(held)
         gate = getattr(self.store.transport, "sends", None)

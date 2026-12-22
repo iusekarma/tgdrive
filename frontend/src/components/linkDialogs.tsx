@@ -65,6 +65,7 @@ export function ModeDialog({ job, onClose }: { job: LinkImport; onClose: () => v
                 name={name}
                 value={option.mode}
                 checked={mode === option.mode}
+                data-autofocus={mode === option.mode || undefined}
                 onChange={() => setMode(option.mode)}
                 className="mt-1 accent-accent"
               />

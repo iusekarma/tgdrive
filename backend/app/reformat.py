@@ -20,7 +20,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 
 from . import crypto
-from .storage import Drive, Storage
+from .storage import Drive, Storage, _Study
 from .traffic import Meter, job_meter
 from .transport import Wait, on_wait
 
@@ -42,9 +42,13 @@ class _Item:
 
 @dataclass
 class ReformatJob:
+    drive: Drive
     todo: deque[_Item] = field(default_factory=deque)
     keys: dict[str, bytes] = field(default_factory=dict)   # file keys of the chunks still to do
     left: Counter = field(default_factory=Counter)         # chunks still to do, per file
+    #: The file whose chunks are being rewritten, and what is learned from them
+    #: (they come in order, so a file all in format 1 is read whole).
+    study: tuple[str, _Study | None] | None = None
     total: int = 0      # pieces
     done: int = 0       # rewritten
     skipped: int = 0    # nothing to do any more: deleted, already rewritten, or not this drive's to do
@@ -117,7 +121,7 @@ class Reformatter:
         packs = self.store.legacy_packs(drive, node_ids)
         job = self.jobs.get(drive.id)
         if job is None or (not job.todo and not job.running):
-            job = self.jobs[drive.id] = ReformatJob()   # a finished one starts its counts over
+            job = self.jobs[drive.id] = ReformatJob(drive)   # a finished one starts its counts over
         queued = {(item.kind, item.ref) for item in job.todo}
         added = 0
         for node_id, idx in chunks:
@@ -189,8 +193,10 @@ class Reformatter:
         """Rewrites one item and counts what happened to its pieces."""
         if item.kind == "chunk":
             node_id, idx = item.ref
+            if job.study is None or job.study[0] != node_id:
+                job.study = (node_id, self.store.study(job.drive, node_id) if idx == 0 else None)
             try:
-                changed = await self.store.reformat_chunk(job.keys[node_id], node_id, idx, fetched)
+                changed = await self.store.reformat_chunk(job.keys[node_id], node_id, idx, fetched, job.study[1])
             except crypto.BadKey:
                 log.error("chunk %d of %s failed its integrity check; left as it is", idx, node_id)
                 job.failed += 1
@@ -200,7 +206,7 @@ class Reformatter:
             else:
                 job.skipped += 1
             return
-        rewritten, failed = await self.store.reformat_pack(item.ref, item.keys, fetched)
+        rewritten, failed = await self.store.reformat_pack(item.ref, item.keys, fetched, job.drive)
         job.done += rewritten
         job.failed += failed
         job.skipped += max(0, item.pieces - rewritten - failed)
@@ -254,6 +260,7 @@ class Reformatter:
                         job.keys.pop(node_id, None)
             if not job.todo:
                 job.keys.clear()
+                job.study = None
         finally:
             if ahead is not None:
                 ahead[1].cancel()

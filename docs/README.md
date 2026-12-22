@@ -44,6 +44,8 @@ tgdrive/
 │   │   ├── sessions.py     the in-memory session (vault shared, drives unlocked per device), and password-guess throttling
 │   │   ├── uploadqueue.py  the upload line every device shares
 │   │   ├── backup.py       debounced database snapshots
+│   │   ├── passing.py      dates, thumbnails and tags read while a file is uploaded
+│   │   ├── hashing.py      hashes files stored without a content hash, in the background
 │   │   ├── thumbs.py       safe image → 320px WebP
 │   │   ├── httprange.py    Range header parsing
 │   │   ├── zipstream.py    zips written as they are sent (folder downloads)

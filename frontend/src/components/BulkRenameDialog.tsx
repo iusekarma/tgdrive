@@ -171,7 +171,9 @@ export function BulkRenameDialog({
                     <Trash2 size={14} />
                   </button>
                 </div>
-                <RuleFields rule={rule} update={(patch) => updateRule(rule.id, patch)} />
+                <div data-autofocus={i === 0 || undefined}>
+                  <RuleFields rule={rule} update={(patch) => updateRule(rule.id, patch)} />
+                </div>
                 {errors.get(rule.id) && <p className="mt-2 text-xs text-danger">{errors.get(rule.id)}</p>}
               </li>
             ))}

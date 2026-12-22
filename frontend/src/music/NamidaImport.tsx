@@ -155,7 +155,7 @@ export function NamidaImportDialog({ drive, onClose }: { drive: string; onClose:
               }
             }}
           />
-          <Button variant="primary" disabled={busy} onClick={() => input.current?.click()}>
+          <Button variant="primary" data-autofocus disabled={busy} onClick={() => input.current?.click()}>
             <Upload size={15} aria-hidden="true" />
             {busy ? `Reading ${file?.name ?? "the backup"}…` : "Choose the backup"}
           </Button>

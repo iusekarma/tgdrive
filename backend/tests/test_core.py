@@ -1,11 +1,12 @@
 import asyncio
+import hashlib
 import os
 import tempfile
 from pathlib import Path
 import unittest
 
 from app import crypto, db
-from app.storage import Storage, StorageError, restore_database
+from app.storage import Storage, StorageError, TransportUnavailable, restore_database
 from app.transport.local import LocalTransport
 
 crypto.KDF_PARAMS = {"alg": "argon2id", "t": 1, "m_kib": 64, "p": 1}  # fast, tests only
@@ -44,6 +45,51 @@ class CoreTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await read(self.store, self.drive, nid), data)
             chunks = self.store.conn.execute("SELECT COUNT(*) FROM chunks WHERE node_id = ?", (nid,)).fetchone()[0]
             self.assertEqual(chunks, max(1, -(-n // CHUNK)))
+
+    def content_hash(self, nid):
+        return self.store.conn.execute("SELECT content_hash FROM nodes WHERE id = ?", (nid,)).fetchone()[0]
+
+    async def test_content_hash(self):
+        async def resumable(data, *cuts):
+            nid = self.store.start_upload(self.drive, None, os.urandom(4).hex(), len(data))
+            for cut in cuts:   # requests that end early, part-way through a chunk
+                at = self.store.upload_state(self.drive, nid).stored
+                self.assertFalse(await self.store.write_upload(self.drive, nid, at, gen(data[at:cut])))
+            at = self.store.upload_state(self.drive, nid).stored
+            self.assertTrue(await self.store.write_upload(self.drive, nid, at, gen(data[at:])))
+            return self.content_hash(nid)
+
+        for n in (0, 1, CHUNK, 3 * CHUNK + 17):
+            data = os.urandom(n)
+            mac = self.drive.keys.content_hasher()
+            mac.update(data)
+            one = await self.store.upload(self.drive, None, f"a{n}", gen(data))
+            self.assertEqual(self.content_hash(one), mac.digest())
+            self.assertEqual(await resumable(data), mac.digest())
+        self.assertEqual(await resumable(data, CHUNK + 5, 2 * CHUNK + 9), mac.digest())
+        self.assertNotEqual(mac.digest(), hashlib.sha256(data).digest())
+        other, _ = await self.store.create_drive(self.vault, "other", None)
+        elsewhere = await self.store.upload(other, None, "a", gen(data))
+        self.assertNotEqual(self.content_hash(elsewhere), mac.digest())
+
+    async def test_content_hash_after_a_failed_send(self):
+        data = os.urandom(3 * CHUNK)
+        nid = self.store.start_upload(self.drive, None, "a", len(data))
+        put, calls = self.transport.put, []
+
+        async def flaky(blob):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError("no network")
+            return await put(blob)
+        self.transport.put = flaky
+        with self.assertRaises(TransportUnavailable):
+            await self.store.write_upload(self.drive, nid, 0, gen(data))
+        at = self.store.upload_state(self.drive, nid).stored
+        self.assertTrue(await self.store.write_upload(self.drive, nid, at, gen(data[at:])))
+        mac = self.drive.keys.content_hasher()
+        mac.update(data)
+        self.assertEqual(self.content_hash(nid), mac.digest())
 
     async def test_nothing_readable_at_rest(self):
         secret = b"TOP-SECRET-MARKER" * 200

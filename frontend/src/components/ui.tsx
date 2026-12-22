@@ -6,7 +6,9 @@ import {
   useState,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 
 type Variant = "primary" | "quiet" | "danger";
@@ -28,6 +30,7 @@ export function Button({
   return (
     <button
       type="button"
+      data-variant={variant}
       {...rest}
       className={`inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-lg font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${SIZES[size]} ${VARIANTS[variant]} ${className}`}
     />
@@ -69,6 +72,57 @@ export function ErrorNote({ children }: { children: ReactNode }) {
   );
 }
 
+const FOCUSABLE = "a[href], button:enabled, input:enabled:not([type=file]), select:enabled, textarea:enabled, summary";
+
+/**
+ * Where a dialog's focus starts: what asks for it (`data-autofocus`, or the
+ * first control inside that), else the first action that destroys nothing
+ * (Cancel, so a stray Enter is harmless), else the first control there is.
+ */
+function startIn(dialog: HTMLElement): HTMLElement | null {
+  const asked = dialog.querySelector<HTMLElement>("[data-autofocus]:not(:disabled)");
+  const item = asked?.querySelector<HTMLElement>("li button:enabled");   // a list: its first item
+  if (item) return item;
+  if (asked) return asked.matches(`${FOCUSABLE}, [tabindex]`) ? asked : asked.querySelector<HTMLElement>(FOCUSABLE);
+  const actions = [...dialog.querySelectorAll<HTMLElement>("[data-actions] :is(a[href], button:enabled)")];
+  return (
+    actions.find((el) => el.dataset.variant !== "danger") ??
+    dialog.querySelector<HTMLElement>(`[data-body] :is(${FOCUSABLE})`)
+  );
+}
+
+/**
+ * Arrow keys, Home and End among the controls matching `selector` in the element
+ * this handles keys for: left and right in a row, up and down in a list. From a
+ * text field above a list, down goes into the list.
+ */
+export function arrowKeys(e: ReactKeyboardEvent<HTMLElement>, along: "row" | "list", selector = "a[href], button:enabled") {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  const all = [...e.currentTarget.querySelectorAll<HTMLElement>(selector)];
+  const at = all.indexOf(e.target as HTMLElement);
+  const [back, on] = along === "row" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+  let to: number;
+  if (e.key === on) to = at + 1;
+  else if (at < 0) return;
+  else if (e.key === back) to = at - 1;
+  else if (e.key === "Home") to = 0;
+  else if (e.key === "End") to = all.length - 1;
+  else return;
+  e.preventDefault();
+  all[Math.min(Math.max(to, 0), all.length - 1)]?.focus();
+}
+
+/** In a list of folders to step through: once the next folder's list is `ready`, its first
+ * item takes the focus the last one's had, unless that has gone elsewhere. */
+export function useListFocus(list: RefObject<HTMLElement | null>, at: string | null, ready: boolean) {
+  useEffect(() => {
+    const now = document.activeElement;
+    if (ready && (now === document.body || now === list.current)) {
+      list.current?.querySelector<HTMLElement>("li button")?.focus();
+    }
+  }, [list, at, ready]);
+}
+
 export function Dialog({
   title,
   onClose,
@@ -81,18 +135,50 @@ export function Dialog({
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  /** What last had the focus in here, and whether it was disabled since (while its action ran). */
+  const last = useRef<HTMLElement | null>(null);
+  const wasDisabled = useRef(false);
+  /** Set once a key or the mouse is used: until then, what loads late may still take the focus. */
+  const used = useRef(false);
+
   useEffect(() => {
     const el = ref.current;
-    if (el && !el.open) {
-      el.showModal();
-      // showModal() focuses the first focusable element (the close button), not the field asked for.
-      el.querySelector<HTMLElement>("[data-autofocus]")?.focus();
-    }
-    return () => el?.close();
+    const opener = document.activeElement;
+    // showModal() focuses the first focusable element, the close button; the effect below does better.
+    if (el && !el.open) el.showModal();
+    return () => {
+      el?.close();
+      if (document.activeElement === document.body && opener instanceof HTMLElement && opener.isConnected) {
+        opener.focus({ preventScroll: true });
+      }
+    };
   }, []);
+
+  // After every render, as what a dialog shows can load, or change under the focus.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const now = document.activeElement;
+    const had = last.current;
+    if (had?.matches(":disabled")) wasDisabled.current = true;
+    const lost = !el.contains(now) || now === el;
+    if (lost && had?.isConnected && wasDisabled.current && !had.matches(":disabled")) had.focus();
+    else if ((lost && !had?.isConnected) || (now === closeButton.current && !used.current)) startIn(el)?.focus();
+  });
   return (
     <dialog
       ref={ref}
+      onFocus={(e) => {
+        last.current = e.target;
+        wasDisabled.current = false;
+      }}
+      onKeyDownCapture={() => {
+        used.current = true;
+      }}
+      onMouseDownCapture={() => {
+        used.current = true;
+      }}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
@@ -104,17 +190,24 @@ export function Dialog({
     >
       <div className="sticky top-0 z-10 flex items-start justify-between gap-4 bg-surface px-5 pb-3 pt-4">
         <h2 className="min-w-0 break-words text-base font-semibold leading-8">{title}</h2>
-        <button type="button" onClick={onClose} aria-label="Close" className={`${ICON_BUTTON} -mr-1.5`}>
+        <button ref={closeButton} type="button" onClick={onClose} aria-label="Close" title="Close (Esc)" className={`${ICON_BUTTON} -mr-1.5`}>
           <X size={18} />
         </button>
       </div>
-      <div className="px-5 pb-5">{children}</div>
+      <div data-body className="px-5 pb-5">
+        {children}
+      </div>
     </dialog>
   );
 }
 
+/** A dialog's buttons, at its foot. The left and right arrows move between them. */
 export function DialogActions({ children }: { children: ReactNode }) {
-  return <div className="mt-6 flex flex-wrap justify-end gap-2">{children}</div>;
+  return (
+    <div data-actions onKeyDown={(e) => arrowKeys(e, "row")} className="mt-6 flex flex-wrap justify-end gap-2">
+      {children}
+    </div>
+  );
 }
 
 export type View = "list" | "grid";

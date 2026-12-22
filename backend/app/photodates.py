@@ -12,18 +12,25 @@ The job is the music tag scanner's (see music/scan.py), with another read:
 
 Either way the file's details get `dated` set, so one with no date in it
 isn't read again; its date stays its own last-modified time or upload time.
+
+A new file is read as it passes through on its way to Telegram
+(see passing.py), which fetches nothing. What that can't tell (an upload resumed
+after a restart, a photo over one chunk with no date in the first) is left to
+the job (after_upload): a file from a browser or WebDAV AFTER_UPLOAD seconds
+after it is stored, as a browser sends a JPEG's date itself by then; one the
+server fetched, at once.
 """
 from __future__ import annotations
 
 import asyncio
 import os
 import time
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Generator
 
 from . import crypto, thumbs
 from .gallery import media_kind
 from .music.scan import TagScanner
-from .storage import Drive, NotFound, StorageError
+from .storage import Drive, Entry, NotFound, Storage, StorageError
 
 HEAD = 256 * 1024
 WHOLE_MAX = 32 * 1024 * 1024
@@ -34,6 +41,9 @@ MOOV_HEAD = 64 * 1024
 MP4_EPOCH = 2_082_844_800
 #: No camera made videos before this: an earlier time is a zero or junk.
 EARLIEST = 315_532_800   # 1980
+
+#: Seconds a new file is left for the browser that sent it to say when it was taken.
+AFTER_UPLOAD = 30.0
 
 Fetch = Callable[[int, int], Awaitable[bytes]]
 
@@ -48,19 +58,36 @@ async def read_date(fetch: Fetch, size: int, name: str) -> dict:
             found = await asyncio.to_thread(thumbs.describe, await fetch(0, size)) or found
         return found
     if kind == "video" and os.path.splitext(name)[1].lower() in MP4_EXTENSIONS:
-        created = await mp4_created(fetch, size)
-        if created is not None:
-            return {"taken": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(created))}
+        return taken_at(await mp4_created(fetch, size))
     return {}
+
+
+def taken_at(created: int | None) -> dict:
+    return {} if created is None else {"taken": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(created))}
 
 
 async def mp4_created(fetch: Fetch, size: int) -> int | None:
     """The movie's creation time (Unix seconds, UTC), or None."""
+    steps = mp4_steps(size)
+    try:
+        want = next(steps)
+        while True:
+            want = steps.send(await fetch(*want))
+    except StopIteration as found:
+        return found.value
+
+
+def mp4_steps(size: int) -> Generator[tuple[int, int], bytes, int | None]:
+    """The reading itself: yields each range it needs, is sent its bytes
+    (fewer if the file ends first) and returns the creation time or None.
+    Each range starts after the one before it did, and is at most MOOV_HEAD long."""
     pos = 0
     for _ in range(64):   # top-level boxes are few; more is a broken file
         if pos + 8 > size:
             return None
-        head = await fetch(pos, min(pos + 16, size))
+        head = yield pos, min(pos + 16, size)
+        if len(head) < 8:
+            return None
         box, kind, header = int.from_bytes(head[:4], "big"), head[4:8], 8
         if box == 1 and len(head) >= 16:
             box, header = int.from_bytes(head[8:16], "big"), 16
@@ -69,7 +96,7 @@ async def mp4_created(fetch: Fetch, size: int) -> int | None:
         if box < header:
             return None
         if kind == b"moov":
-            return _mvhd_created(await fetch(pos + header, min(pos + box, pos + header + MOOV_HEAD, size)))
+            return _mvhd_created((yield pos + header, min(pos + box, pos + header + MOOV_HEAD, size)))
         pos += box
     return None
 
@@ -97,6 +124,49 @@ def needs_date(info: dict) -> bool:
 class DateScanner(TagScanner):
     """One job per drive reading photos' and videos' dates; see TagScanner."""
     noun = "file"
+
+    def __init__(self, store: Storage):
+        super().__init__(store)
+        self._waiting: dict[str, tuple[str, asyncio.TimerHandle]] = {}   # node id -> (drive id, timer)
+
+    def after_upload(self, drive: Drive, entry: Entry, delay: float | None = None) -> None:
+        """A file has just been stored: a photo or video is read `delay`
+        seconds from now (AFTER_UPLOAD unless given), if it has no date by then."""
+        if (entry.kind != "file" or media_kind(entry.name, entry.size) is None
+                or not needs_date(self.store.info(drive, entry.id))):
+            return
+        old = self._waiting.pop(entry.id, None)
+        if old is not None:
+            old[1].cancel()
+        timer = asyncio.get_running_loop().call_later(
+            AFTER_UPLOAD if delay is None else delay, self._due, drive, entry.id)
+        self._waiting[entry.id] = (drive.id, timer)
+
+    def _due(self, drive: Drive, node_id: str) -> None:
+        self._waiting.pop(node_id, None)
+        try:
+            if not needs_date(self.store.info(drive, node_id)):
+                return
+        except (NotFound, StorageError):
+            return   # deleted meanwhile
+        self.add(drive, [node_id])
+        job = self.jobs[drive.id]
+        if job.paused and job.error:
+            self.resume(drive)   # stopped by Telegram, not by the user, and Telegram just took a file
+
+    def cancel(self, drive: Drive | str) -> None:
+        drive_id = drive if isinstance(drive, str) else drive.id
+        for node_id, (owner, timer) in list(self._waiting.items()):
+            if owner == drive_id:
+                timer.cancel()
+                del self._waiting[node_id]
+        super().cancel(drive)
+
+    async def stop(self) -> None:
+        for _, timer in self._waiting.values():
+            timer.cancel()
+        self._waiting.clear()
+        await super().stop()
 
     async def read(self, drive: Drive, node_id: str, again: bool = False) -> str:
         store = self.store

@@ -1,10 +1,12 @@
 """The gallery and albums, through the API."""
+import asyncio
 import io
 import os
 import struct
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from PIL import Image
 
@@ -13,6 +15,7 @@ try:
 except ImportError:  # pragma: no cover
     raise unittest.SkipTest("fastapi not installed")
 
+from app import passing, photodates
 from app.config import Config
 from app.server import create_app
 
@@ -26,6 +29,7 @@ class GalleryTest(unittest.TestCase):
             db_path=os.path.join(self.tmp.name, "db", "t.db"), transport="local",
             bot_token=None, chat_id=None, local_dir=os.path.join(self.tmp.name, "blobs"),
             backup_passphrase=None, chunk_size=1024, backup_debounce=0.05,
+            thumb_dir=os.path.join(self.tmp.name, "thumbs"),
         )
         self._client = TestClient(create_app(cfg))
         self.c = self._client.__enter__()
@@ -174,13 +178,123 @@ class GalleryTest(unittest.TestCase):
         self.c.post(f"{DRIVE}/nodes/star", json={"ids": [trip], "starred": False})
         self.assertEqual([e["id"] for e in self.gallery(starred="true")["entries"]], [loose, secret])
 
-    def test_reading_dates(self):
-        exif = Image.Exif()
-        exif[0x0110] = "Pixel 9"
-        exif.get_ifd(0x8769)[0x9003] = "2023:04:05 06:07:08"
+    def test_search(self):
+        trip = self.c.post(f"{DRIVE}/folders", json={"name": "Italy Trip"}).json()["id"]
+        day = self.c.post(f"{DRIVE}/folders", json={"name": "Rome", "parent_id": trip}).json()["id"]
+        hid = self.c.post(f"{DRIVE}/folders", json={"name": "Hidden"}).json()["id"]
+        beach = self.upload("Beach_01.jpg", day, {"taken": "2024-03-01 10:00:00"})
+        clip = self.upload("clip.mp4", day, {"taken": "2024-02-01 10:00:00"})
+        loose = self.upload("beach.png", None, {"taken": "2024-01-01 10:00:00"})
+        secret = self.upload("beach secret.jpg", hid, {"taken": "2023-12-01 10:00:00"})
+        self.upload("beach.txt")
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [hid]})
+
+        def found(q, **params):
+            return [e["id"] for e in self.gallery(q=q, **params)["entries"]]
+
+        # Any case, by date; hidden folders and other files stay out.
+        self.assertEqual(found("BEACH"), [beach, loose])
+        self.assertEqual(found("beach", order="oldest"), [loose, beach])
+        # The names of the folders above count too, and the words can be spread over them.
+        self.assertEqual(found("italy"), [beach, clip])
+        self.assertEqual(found("rome beach trip"), [beach])
+        self.assertEqual(found("italy", kind="video"), [clip])
+        self.assertEqual(found("nowhere"), [])
+        self.assertEqual(found("  "), [beach, clip, loose])
+        # Inside a folder only the files' own names do.
+        self.assertEqual(found("rome", folder=day), [])
+        self.assertEqual(found("clip", folder=day), [clip])
+        self.assertEqual(found("beach", folder=hid), [secret])
+        # In an album, with counts and pages of what matches.
+        album = self.c.post(f"{DRIVE}/albums", json={"name": "A", "ids": [beach, clip, secret]}).json()["id"]
+        self.assertEqual(found("beach", album=album), [beach, secret])
+        page = self.gallery(q="beach", limit=1)
+        self.assertEqual((page["total"], len(page["entries"])), (2, 1))
+        self.assertEqual(page["months"], [{"month": "2024-03", "count": 1}, {"month": "2024-01", "count": 1}])
+        # What is in the trash is left out.
+        self.c.post(f"{DRIVE}/nodes/trash", json={"ids": [trip]})
+        self.assertEqual(found("beach"), [loose])
+
+    def no_passing(self):
+        """Leaves dates to the job, as for files from before they were read on the way in."""
+        self._client.app.state.store.watch = lambda name: None
+
+    def test_dates_are_read_as_files_pass_through(self):
+        photo = _photo()
+        self.assertLess(len(photo), 1024)   # one chunk here
+        jpg = self.upload("cam.jpg", data=photo)
+        mp4 = self.upload("clip.mp4", data=_mp4(created=1_700_000_000))   # its moov is chunks in
+        bare = self.upload("bare.mp4", data=_mp4(created=0))
+        junk = self.upload("junk.mov", data=os.urandom(3000))
+        # Resumable, cut off mid-chunk and gone on with.
+        data = _mp4(created=1_600_000_000)
+        up = self.c.post(f"{DRIVE}/uploads", json={"filename": "b.mp4", "size": len(data)}).json()["id"]
+        stored = self.c.put(f"{DRIVE}/uploads/{up}", content=data[:2500]).json()["stored"]
+        self.assertEqual(stored, 2048)
+        r = self.c.put(f"{DRIVE}/uploads/{up}", params={"offset": stored}, content=data[stored:])
+        self.assertEqual(r.status_code, 201, r.text)
+        dav = self.c.post(f"{DRIVE}/webdav", json={"password": "master-pw", "read_only": False}).json()["password"]
+        for _ in range(2):   # new, then replaced through a temporary name
+            self.c.put("/dav/main/dav.mp4", content=_mp4(created=1_500_000_000), auth=("x", dav))
+
+        got = {e["name"]: (e["source"], e["at"]) for e in self.gallery()["entries"]}
+        self.assertEqual(got["cam.jpg"], ("taken", 1680674828))
+        self.assertEqual(got["clip.mp4"], ("taken", 1_700_000_000))
+        self.assertEqual(got["b.mp4"], ("taken", 1_600_000_000))
+        self.assertEqual(got["dav.mp4"], ("taken", 1_500_000_000))
+        self.assertEqual((got["bare.mp4"][0], got["junk.mov"][0]), ("added", "added"))
+        self.assertEqual(self.c.get(f"{DRIVE}/files/{jpg}/info").json()["camera"], "Pixel 9")
+        # All settled without the job, and what was stored is what was sent.
+        self.assertEqual(self.c.get(f"{DRIVE}/gallery/dates").json(), {"job": None, "undated": 0})
+        self.assertEqual(self._client.app.state.dates._waiting, {})
+        self.assertEqual(self.c.get(f"{DRIVE}/files/{up}").content, data)
+
+    def test_passing_date_is_the_same_however_it_is_cut(self):
+        data = _mp4(created=1_700_000_000)
+
+        async def read(size, skip=0):
+            reader = passing.PassingVideo()
+            for start in range(skip, len(data), size):
+                reader.feed(start, data[start:start + size], start + size >= len(data))
+                reader.feed(start, data[start:start + size], start + size >= len(data))   # sent again
+            learned = await reader.result()
+            return learned and learned.info
+        for size in (1, 7, 16, 100, 5023, 10_000):
+            self.assertEqual(asyncio.run(read(size)), {"taken": "2023-11-14 22:13:20", "dated": 1}, size)
+        self.assertIsNone(asyncio.run(read(100, skip=100)))   # its start went by before a restart
+
+    def test_thumbnails_are_made_as_photos_pass_through(self):
+        store = self._client.app.state.store
+        jpg = self.upload("cam.jpg", data=_photo())
+        bad = self.upload("bad.png", data=b"not a png")
+        entries = {e["id"]: e for e in self.gallery()["entries"]}
+        self.assertTrue(entries[jpg]["thumb"])
+        self.assertFalse(entries[bad]["thumb"])
+
+        def fetched(*a, **kw):
+            raise AssertionError("the file was read back")
+        with mock.patch.object(store, "download", fetched):
+            r = self.c.get(f"{DRIVE}/files/{jpg}/thumbnail")
+            self.assertEqual(Image.open(io.BytesIO(r.content)).size, (64, 48))
+            self.assertEqual(self.c.get(f"{DRIVE}/files/{bad}/thumbnail").status_code, 404)
+
+    def test_a_thumbnail_that_cant_be_saved_does_not_fail_the_upload(self):
+        store = self._client.app.state.store
+        with mock.patch.object(store, "_write_thumb", side_effect=OSError("disk full")):
+            jpg = self.upload("cam.jpg", data=_photo())
+        self.assertEqual(self.c.get(f"{DRIVE}/files/{jpg}").content, _photo())
+        self.assertEqual(self.source(jpg), "taken")
+
+    def test_a_photo_with_no_date_in_its_first_chunk_is_left_to_the_job(self):
+        noise = Image.frombytes("RGB", (64, 64), os.urandom(64 * 64 * 3))
         buf = io.BytesIO()
-        Image.new("RGB", (64, 48), (10, 120, 200)).save(buf, "JPEG", exif=exif)
-        jpg = self.upload("cam.jpg", data=buf.getvalue())
+        noise.save(buf, "PNG")
+        png = self.upload("big.png", data=buf.getvalue())
+        self.assertIn(png, self._client.app.state.dates._waiting)
+
+    def test_reading_dates(self):
+        self.no_passing()
+        jpg = self.upload("cam.jpg", data=_photo())
         buf = io.BytesIO()
         Image.new("RGB", (32, 32)).save(buf, "PNG")
         png = self.upload("plain.png", data=buf.getvalue())
@@ -208,9 +322,75 @@ class GalleryTest(unittest.TestCase):
         tasks = self.c.get("/api/tasks").json()
         self.assertNotIn("dates", [t["kind"] for t in tasks.get("tasks", [])])
 
+    def until(self, check):
+        for _ in range(100):
+            if check():
+                return
+            time.sleep(0.05)
+        self.fail("timed out")
+
+    def source(self, node_id):
+        return {e["id"]: e["source"] for e in self.gallery()["entries"]}[node_id]
+
+    def test_dates_are_read_after_an_upload(self):
+        self.no_passing()
+        with mock.patch.object(photodates, "AFTER_UPLOAD", 0.05):
+            clip = self.upload("clip.mp4", data=_mp4(created=1_700_000_000))
+            self.until(lambda: self.source(clip) == "taken")
+            # The browser's upload route, and a file with no date in it.
+            data = _mp4(created=0)
+            up = self.c.post(f"{DRIVE}/uploads", json={"filename": "b.mp4", "size": len(data)}).json()["id"]
+            self.assertEqual(self.c.put(f"{DRIVE}/uploads/{up}", content=data).status_code, 201)
+            self.until(lambda: self.c.get(f"{DRIVE}/gallery/dates").json()["undated"] == 0)
+            self.assertEqual(self.source(up), "added")
+
+    def test_dates_are_read_after_webdav_and_imports(self):
+        self.no_passing()
+        dav = self.c.post(f"{DRIVE}/webdav", json={"password": "master-pw", "read_only": False}).json()["password"]
+        with mock.patch.object(photodates, "AFTER_UPLOAD", 0.05):
+            r = self.c.put("/dav/main/dav.mp4", content=_mp4(created=1_700_000_000), auth=("x", dav))
+            self.assertEqual(r.status_code, 201, r.text)
+            self.until(lambda: [e["source"] for e in self.gallery()["entries"]] == ["taken"])
+        # An import is told of by on_done, on the server's loop, and isn't waited for.
+        node = self.upload("fetched.mp4", data=_mp4(created=1_600_000_000))
+        state = self._client.app.state
+
+        async def done():
+            drive = state.dates.jobs[next(iter(state.dates.jobs))].drive
+            state.imports.on_done(drive, state.store.stat(drive, node))
+        self._client.portal.call(done)
+        self.until(lambda: self.source(node) == "taken")
+
+    def test_a_date_the_browser_sent_is_not_read_again(self):
+        self.no_passing()
+        with mock.patch.object(photodates, "AFTER_UPLOAD", 0.3):
+            self.upload("cam.jpg", info={"taken": "2019-07-04 21:30:00"})
+            gone = self.upload("gone.jpg")
+            self.c.request("POST", f"{DRIVE}/nodes/delete", json={"ids": [gone]})
+            self.upload("notes.txt")
+            time.sleep(0.6)
+        self.assertIsNone(self.c.get(f"{DRIVE}/gallery/dates").json()["job"])
+
+    def test_stopping_dates_forgets_what_is_waiting(self):
+        self.no_passing()
+        self.upload("a.mp4", data=_mp4(created=1_700_000_000))
+        dates = self._client.app.state.dates
+        self.assertEqual(len(dates._waiting), 1)
+        self.c.delete(f"{DRIVE}/gallery/dates")
+        self.assertEqual(len(dates._waiting), 0)
+
 
 def _box(kind: bytes, body: bytes) -> bytes:
     return struct.pack(">I", 8 + len(body)) + kind + body
+
+
+def _photo() -> bytes:
+    exif = Image.Exif()
+    exif[0x0110] = "Pixel 9"
+    exif.get_ifd(0x8769)[0x9003] = "2023:04:05 06:07:08"
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), (10, 120, 200)).save(buf, "JPEG", exif=exif)
+    return buf.getvalue()
 
 
 def _mp4(created: int) -> bytes:

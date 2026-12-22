@@ -54,6 +54,8 @@ export type GalleryQuery = {
   album?: string | null;
   folder?: string | null;
   starred?: boolean;
+  /** Words to find in the names of the files or, outside `folder`, of the folders they are in. */
+  q?: string;
   /** Newest first unless set. */
   oldestFirst?: boolean;
 };
@@ -271,6 +273,17 @@ export type DebugActivity = {
 };
 /** `legacy`: old-format chunks still in the drive. `job`: the current or last rewrite. */
 export type ReformatStatus = { legacy: number; job: ReformatJob | null };
+
+/** Files with the same contents, the first uploaded first. */
+export type DuplicateGroup = { size: number; entries: SearchResult[] };
+/** `total` groups in all; `copies` files could go with one of each kept, freeing `wasted` bytes. */
+export type Duplicates = { total: number; copies: number; wasted: number; groups: DuplicateGroup[] };
+/** `unhashed`: files with no content hash. `twins`: those that share their size with another file, so could be copies. */
+export type HashStatus = {
+  unhashed: { files: number; size: number };
+  twins: { files: number; size: number };
+  job: ReformatJob | null;
+};
 
 // --- music library ---------------------------------------------------------------
 
@@ -617,7 +630,7 @@ export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss"
 /** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line. */
 export type Task = {
   id: string;
-  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "preview" | "pack" | "thumbs" | "backup";
+  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "preview" | "pack" | "thumbs" | "backup";
   /** The drive it is in; null for uploads from browsers and the server's own work. */
   drive: string | null;
   name: string;
@@ -866,14 +879,15 @@ export const api = {
   gallery: (drive: string, q: GalleryQuery, offset: number, limit: number) =>
     request<GalleryPage>(
       "GET",
-      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, starred: q.starred || null, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
+      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, starred: q.starred || null, q: q.q || null, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
     ),
   galleryFolders: (drive: string) => request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders`),
   galleryHidden: (drive: string) => request<{ folders: HiddenFolder[] }>("GET", `${drivePath(drive)}/gallery/hidden`),
   /** Replaces the folders hidden from the gallery. */
   setGalleryHidden: (drive: string, ids: string[]) =>
     request<{ folders: HiddenFolder[] }>("PUT", `${drivePath(drive)}/gallery/hidden`, { ids }),
-  datesJob: (drive: string) => request<{ job: ScanJob | null }>("GET", `${drivePath(drive)}/gallery/dates`),
+  /** The job reading dates, and how many files in the drive (hidden ones too) still have none read. */
+  datesJob: (drive: string) => request<{ job: ScanJob | null; undated: number }>("GET", `${drivePath(drive)}/gallery/dates`),
   /** Reads when every undated photo and video was taken, on the server. */
   readDates: (drive: string) => request<{ job: ScanJob; added: number }>("POST", `${drivePath(drive)}/gallery/dates`, {}),
   cancelDates: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/gallery/dates`),
@@ -975,6 +989,19 @@ export const api = {
   pauseReformat: (drive: string) => request<ReformatStatus>("POST", `${drivePath(drive)}/reformat/pause`),
   resumeReformat: (drive: string) => request<ReformatStatus>("POST", `${drivePath(drive)}/reformat/resume`),
   cancelReformat: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/reformat`),
+
+  /** The `limit` groups that waste the most. */
+  duplicates: (drive: string, limit: number) =>
+    request<Duplicates>("GET", `${drivePath(drive)}/duplicates?limit=${limit}`),
+  /** Refused, with nothing moved, if no copy of one of them would be left. */
+  trashDuplicates: (drive: string, ids: string[]) =>
+    request<void>("POST", `${drivePath(drive)}/duplicates/trash`, { ids }),
+  hashes: (drive: string) => request<HashStatus>("GET", `${drivePath(drive)}/hashes`),
+  /** Hashes the files that could be copies, or with `all` every file that has no hash. */
+  startHashes: (drive: string, all: boolean) => request<HashStatus>("POST", `${drivePath(drive)}/hashes`, { all }),
+  pauseHashes: (drive: string) => request<HashStatus>("POST", `${drivePath(drive)}/hashes/pause`),
+  resumeHashes: (drive: string) => request<HashStatus>("POST", `${drivePath(drive)}/hashes/resume`),
+  cancelHashes: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/hashes`),
 
   music: (drive: string) => request<MusicOverview>("GET", `${drivePath(drive)}/music`),
   /** Creates the library, or replaces its settings. */

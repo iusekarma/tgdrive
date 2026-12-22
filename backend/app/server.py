@@ -5,6 +5,7 @@
 Interactive docs are served at /api/docs.
 """
 import asyncio
+import functools
 import hmac
 import logging
 import math
@@ -23,11 +24,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.requests import ClientDisconnect
 
-from . import crypto, db, thumbs
+from . import crypto, db, passing, thumbs
 from .backup import BackupScheduler
 from .chunkcache import DiskCache
 from .config import Config
 from .gallery import Gallery
+from .hashing import HashScanner
 from .photodates import DateScanner
 from .music import library as music
 from .music import mixes, namida, playlists, queues, smart
@@ -52,7 +54,7 @@ from .uploadqueue import UploadQueue
 from .tasks import Tasks
 from .torrents import MAX_TORRENT_FILE, Aria2, TorrentError, Torrents, find_magnets
 from .urlimport import PasteError, UrlImports, parse_paste
-from .videosheets import FFmpeg, ServerSheets
+from .videosheets import FFmpeg, ServerSheets, clear_local
 from .webdav import router as webdav_router
 from .zipstream import Member, ZipStream
 
@@ -309,6 +311,11 @@ class ReformatStart(BaseModel):
     ids: list[str] | None = Field(default=None, max_length=10000)
 
 
+class HashStart(BaseModel):
+    #: Every file with no hash, not only those that share their size with another.
+    all: bool = False
+
+
 class ChunkCount(BaseModel):
     ids: list[str] | None = Field(default=None, max_length=10000)
 
@@ -561,7 +568,9 @@ def _changed(request: Request) -> None:
 
 
 def _uploaded(request: Request, drive: Drive, entry: Entry) -> None:
-    """A file was uploaded: a video gets preview sheets made on the server if no browser makes them."""
+    """A file was uploaded: a video gets preview sheets made on the server if
+    no browser makes them, and a photo or video its date read if none sends it."""
+    request.app.state.dates.after_upload(drive, entry)
     sheets: ServerSheets | None = request.app.state.server_sheets
     if sheets is not None:
         sheets.after_upload(drive, entry)
@@ -833,6 +842,7 @@ async def delete_drive(name: str, body: Unlock, request: Request, session: Sessi
     request.app.state.sessions.forget_drive(name)
     request.app.state.music_access.forget_drive(drive.id)
     request.app.state.dates.cancel(drive)
+    request.app.state.hashes.cancel(drive)
     _changed(request)
     return Response(status_code=204)
 
@@ -964,17 +974,19 @@ async def get_gallery(request: Request) -> Gallery:
 @router.get("/drives/{name}/gallery")
 async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] = None,
                   album: str | None = None, folder: str | None = None, starred: bool = False,
+                  q: Annotated[str, Query(max_length=200)] = "",
                   order: Annotated[str, Query(pattern="^(newest|oldest)$")] = "newest",
                   offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=1000)] = 200,
                   drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
     """Photos and videos, newest first (or `order` "oldest" first), `limit` from `offset`: the timeline
     (folders hidden from the gallery left out), one album's, or those right
     in one folder (`folder` "root" for the top of the drive); of one `kind`
-    or both; with `starred`, only what is starred or in a starred folder. `total`, `months` (how many in each, in the same order) and
+    or both; with `starred`, only what is starred or in a starred folder; with `q`, only
+    those with every word of it in their name or (except with `folder`) in a folder's they are in. `total`, `months` (how many in each, in the same order) and
     `undated` (not dated by when taken, nor read for it yet) count every one. `at` is when it was
     taken, last modified or added (`source`); a time taken is the camera's
     own, given as UTC (`local`), so show it in UTC."""
-    items = gallery.select(drive, kind, album, folder, starred)
+    items = gallery.select(drive, kind, album, folder, starred, q)
     if order == "oldest":
         items = items[::-1]   # a copy: `select` may hand back the cached list
     first = offset == 0
@@ -1015,9 +1027,11 @@ async def set_gallery_hidden(body: HiddenFolders, request: Request, drive: Drive
 
 
 @router.get("/drives/{name}/gallery/dates")
-async def gallery_dates(request: Request, drive: Drive = Depends(unlocked_drive)):
-    """The job reading dates, if there is one (see photodates.py)."""
-    return {"job": request.app.state.dates.status(drive)}
+async def gallery_dates(request: Request, drive: Drive = Depends(unlocked_drive),
+                        gallery: Gallery = Depends(get_gallery)):
+    """The job reading dates, if there is one (see photodates.py), and how
+    many photos and videos in the drive, hidden ones included, are still undated."""
+    return {"job": request.app.state.dates.status(drive), "undated": len(gallery.undated(drive))}
 
 
 @router.post("/drives/{name}/gallery/dates")
@@ -1610,6 +1624,74 @@ async def resume_reformat(request: Request, drive: Drive = Depends(unlocked_driv
 @router.delete("/drives/{name}/reformat", status_code=204)
 async def cancel_reformat(request: Request, drive: Drive = Depends(unlocked_drive)):
     request.app.state.reformat.cancel(drive)
+    return Response(status_code=204)
+
+
+def _hash_status(request: Request, drive: Drive) -> dict:
+    hashes: HashScanner = request.app.state.hashes
+    return {**hashes.counts(drive), "job": hashes.status(drive)}
+
+
+@router.get("/drives/{name}/hashes")
+async def hash_status(request: Request, drive: Drive = Depends(unlocked_drive)):
+    """`unhashed` is how many files (trash left out) have no content hash,
+    and their bytes; `twins` those of them that share their size with another
+    file, the only ones that can be copies; `job` the hashing going on, or the last."""
+    return _hash_status(request, drive)
+
+
+@router.post("/drives/{name}/hashes")
+async def start_hashes(body: HashStart, request: Request, drive: Drive = Depends(unlocked_drive),
+                       store: Storage = Depends(get_store)):
+    """Hashes files stored without one, in the background: the `twins`, or
+    with `all` every one. Each is downloaded whole from Telegram, and what
+    else isn't known of it is learned on the way. Goes on with a paused job."""
+    hashes: HashScanner = request.app.state.hashes
+    added = hashes.add(drive, [i for i, _, twin in store.unhashed(drive) if twin or body.all])["added"]
+    hashes.resume(drive)
+    return {**_hash_status(request, drive), "added": added}
+
+
+@router.post("/drives/{name}/hashes/pause")
+async def pause_hashes(request: Request, drive: Drive = Depends(unlocked_drive)):
+    request.app.state.hashes.pause(drive)
+    return _hash_status(request, drive)
+
+
+@router.post("/drives/{name}/hashes/resume")
+async def resume_hashes(request: Request, drive: Drive = Depends(unlocked_drive)):
+    request.app.state.hashes.resume(drive)
+    return _hash_status(request, drive)
+
+
+@router.delete("/drives/{name}/hashes", status_code=204)
+async def cancel_hashes(request: Request, drive: Drive = Depends(unlocked_drive)):
+    request.app.state.hashes.cancel(drive)
+    return Response(status_code=204)
+
+
+@router.get("/drives/{name}/duplicates")
+async def list_duplicates(limit: Annotated[int, Query(ge=1, le=10_000)] = 100, drive: Drive = Depends(unlocked_drive),
+                          store: Storage = Depends(get_store)):
+    """Files with the same contents as another in the drive, by content hash:
+    `groups` of them, those that waste the most first and the first uploaded
+    first in each, with where each file is. `total` counts every group,
+    `copies` the files that could go with one of each kept, `wasted` their
+    bytes. A file with no hash yet isn't looked at (see /hashes)."""
+    found = store.duplicates(drive, limit)
+    return {**found, "groups": [
+        {"size": size, "entries": [{**asdict(e), "path": [{"id": p.id, "name": p.name} for p in path]}
+                                   for e, path in files]}
+        for size, files in found["groups"]]}
+
+
+@router.post("/drives/{name}/duplicates/trash", status_code=204)
+async def trash_duplicates(body: NodesDelete, request: Request, drive: Drive = Depends(unlocked_drive),
+                           store: Storage = Depends(get_store)):
+    """Puts copies in the trash. 409, and nothing is moved, if that would
+    leave no copy of one of them outside it."""
+    store.trash_copies(drive, body.ids)
+    _changed(request)
     return Response(status_code=204)
 
 
@@ -3029,6 +3111,9 @@ async def lifespan(app: FastAPI):
     app.state.library = Library(store)
     app.state.gallery = Gallery(store)
     app.state.dates = DateScanner(store)
+    app.state.hashes = HashScanner(store)
+    store.watch = functools.partial(passing.watcher, store)
+    store.watch_stored = functools.partial(passing.stored_watcher, store)
     app.state.history = History(store.conn)
     app.state.favourites = Favourites(store.conn)
     app.state.playlists = Playlists(store.conn)
@@ -3042,6 +3127,7 @@ async def lifespan(app: FastAPI):
     app.state.smart = smart.Smart()
     app.state.lyrics = Lyrics(store)
     app.state.server_sheets = None
+    clear_local([d for d in (cfg.download_dir, cfg.torrent_dir) if d])
     if cfg.ffmpeg != "off":
         ffmpeg = FFmpeg.find()
         if ffmpeg is not None:
@@ -3052,19 +3138,27 @@ async def lifespan(app: FastAPI):
             log.warning("TGDRIVE_FFMPEG is on, but ffmpeg and ffprobe aren't installed: "
                         "video previews come from browsers only")
 
-    def imported(drive: Drive, entry: Entry) -> None:
+    def imported(folder: str | None, drive: Drive, entry: Entry, path: str | None = None) -> None:
         backup.mark_dirty()
-        if app.state.server_sheets is not None:
-            app.state.server_sheets.after_upload(drive, entry)
-    app.state.imports = UrlImports(store, on_done=imported, spool_dir=cfg.download_dir)
+        app.state.dates.after_upload(drive, entry, delay=0)   # no browser has it, so nothing to wait for
+        sheets: ServerSheets | None = app.state.server_sheets
+        if sheets is not None and folder and path:
+            sheets.after_import(drive, entry, path, folder)
+        elif sheets is not None:
+            sheets.after_upload(drive, entry)
+    make_room = app.state.server_sheets.make_room if app.state.server_sheets is not None else None
+    app.state.imports = UrlImports(store, on_done=functools.partial(imported, cfg.download_dir),
+                                   spool_dir=cfg.download_dir, make_room=make_room)
     aria2 = None if cfg.torrents == "off" else Aria2.find(cfg.torrent_dir, cfg.torrent_upload_limit)
     if aria2 is not None:
         log.info("torrents are downloaded with %s", aria2.binary)
     elif cfg.torrents == "on":
         log.warning("TGDRIVE_TORRENTS is on, but aria2c isn't installed: torrents are turned off")
-    app.state.torrents = Torrents(store, aria2, cfg.torrent_dir, on_done=imported)
+    app.state.torrents = Torrents(store, aria2, cfg.torrent_dir, on_done=functools.partial(imported, cfg.torrent_dir),
+                                  make_room=make_room)
     app.state.tasks = Tasks(store, app.state.uploads, app.state.imports, app.state.torrents, app.state.reformat,
-                            app.state.scanner, app.state.server_sheets, backup, dates=app.state.dates)
+                            app.state.scanner, app.state.server_sheets, backup, dates=app.state.dates,
+                            hashes=app.state.hashes)
     try:
         yield
     finally:
@@ -3078,6 +3172,7 @@ async def lifespan(app: FastAPI):
             await app.state.server_sheets.stop()
         await app.state.scanner.stop()
         await app.state.dates.stop()
+        await app.state.hashes.stop()
         await app.state.reformat.stop()
         await store.stop_reformatting()
         await store.stop_fetching()

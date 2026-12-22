@@ -11,9 +11,9 @@ import os
 import sqlite3
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Awaitable, Callable
+from typing import AsyncIterator, Awaitable, Callable, Protocol
 
 from . import crypto, db, thumbs
 from .chunkcache import DiskCache
@@ -169,6 +169,9 @@ class UploadState:
     touched: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     gone: bool = False
+    watcher: Watcher | None = None   # set once its first request comes; lost in a restart
+    watched: bool = False
+    hasher: _ContentHash | None = None   # likewise
 
     def waiting(self, wait: Wait) -> None:
         self.phase, self.wait = "waiting", wait
@@ -177,6 +180,128 @@ class UploadState:
     @property
     def retry_in(self) -> float:
         return max(0.0, self.wait_until - time.monotonic())
+
+
+@dataclass
+class Learned:
+    """What was read from a file while it was being stored."""
+    info: dict                     # for set_info
+    thumb: bytes | None = None     # its thumbnail, from make_thumbnail
+    unreadable: bool = False       # an image no thumbnail can be made of
+
+
+class Watcher(Protocol):
+    """Reads a file while it is being stored (see Storage.watch and passing.py).
+    Neither method raises: the upload matters more."""
+    def feed(self, start: int, data: bytes, final: bool) -> None: ...
+    async def result(self) -> Learned | None: ...
+
+
+class _ContentHash:
+    """Hashes a file as its chunks are stored (nodes.content_hash). Chunks are
+    hashed in order in worker threads, alongside their sending. Never raises:
+    a file that can't be hashed is stored without one."""
+
+    def __init__(self, keys: crypto.DriveKeys):
+        self._mac = keys.content_hasher()
+        self._passed = 0
+        self._lost = False   # a chunk was missed, or couldn't be hashed
+        self._last: asyncio.Task[None] | None = None
+
+    def feed(self, start: int, data: bytes) -> None:
+        """The file's bytes from `start` on. A chunk seen already (sent again) is let by."""
+        if self._lost or start < self._passed:
+            return
+        if start > self._passed:   # an upload begun before a restart
+            self._lost = True
+            return
+        self._passed += len(data)
+        self._last = asyncio.create_task(self._update(self._last, data))
+
+    async def _update(self, before: asyncio.Task[None] | None, data: bytes) -> None:
+        if before is not None:
+            await before
+        try:
+            await asyncio.to_thread(self._mac.update, data)
+        except Exception:
+            log.warning("could not hash a file being uploaded", exc_info=True)
+            self._lost = True
+
+    async def caught_up(self) -> None:
+        """Waits until all that was fed is hashed, so no more is held than needed."""
+        if self._last is not None:
+            await asyncio.shield(self._last)   # a request cut off here may come again
+
+    async def result(self, size: int) -> bytes | None:
+        """The hash, or None if not all `size` bytes of the file were seen."""
+        await self.caught_up()
+        return None if self._lost or self._passed != size else self._mac.digest()
+
+
+#: A stored file being read is studied in pieces of this size.
+STUDY_BLOCK = 1024 * 1024
+
+
+class _Study:
+    """Learns all that isn't known yet of a stored file (its hash, date, tags,
+    thumbnail) from one read of the whole of it, whatever that is for, so it
+    isn't fetched again for each. See Storage.study. Never raises, and a read
+    that stops early leaves nothing."""
+
+    def __init__(self, store: Storage, drive: Drive, node_id: str, size: int,
+                 hasher: _ContentHash | None, watcher: Watcher | None):
+        self.store, self.drive, self.node_id, self.size = store, drive, node_id, size
+        self._hasher, self._watcher = hasher, watcher
+        self._buf = bytearray()
+        self._read = 0
+        self._saving: asyncio.Task[None] | None = None
+
+    async def take(self, piece: bytes) -> None:
+        """The next bytes of the file. With the last, saving begins."""
+        self._buf += piece
+        self._read += len(piece)
+        final = self._read >= self.size
+        if self._saving is None and (final or len(self._buf) >= STUDY_BLOCK):
+            data = bytes(self._buf)
+            self._buf.clear()
+            await self.feed(self._read - len(data), data, final)
+
+    async def feed(self, start: int, data: bytes, final: bool) -> None:
+        if self._watcher is not None:
+            self._watcher.feed(start, data, final)
+        if self._hasher is not None:
+            self._hasher.feed(start, data)
+            await self._hasher.caught_up()
+        if final and self._saving is None:
+            # A task of its own: a reader may leave as soon as it has the last byte.
+            self._saving = asyncio.create_task(self._save())
+            self.store._background.add(self._saving)
+            self._saving.add_done_callback(self.store._background.discard)
+
+    async def saved(self) -> None:
+        if self._saving is not None:
+            await asyncio.shield(self._saving)
+
+    async def _save(self) -> None:
+        store, node_id = self.store, self.node_id
+        try:
+            learned = await self._watcher.result() if self._watcher is not None else None
+            content_hash = await self._hasher.result(self.size) if self._hasher is not None else None
+            if content_hash is not None:
+                with store.conn:
+                    store.conn.execute("UPDATE nodes SET content_hash = ? WHERE id = ?", (content_hash, node_id))
+            if learned is not None:
+                known = store.info(self.drive, node_id)   # by now; what is there stays
+                learned.info = {k: v for k, v in learned.info.items() if k not in known}
+                if learned.thumb is not None and store.has_thumbnail(node_id):
+                    learned.thumb = None
+                store._keep_learned(self.drive, node_id, learned)
+            if content_hash is not None or learned is not None:
+                store.on_change()
+        except NotFound:
+            pass   # deleted meanwhile
+        except Exception:
+            log.warning("could not save what was read from %s", node_id, exc_info=True)
 
 
 @dataclass(eq=False)
@@ -385,6 +510,16 @@ class _Sends:
         self.running.clear()
 
 
+#: Picks a drive's (?1) files that are neither in the trash nor under a folder in it.
+_LIVE_DIRS = (
+    "WITH RECURSIVE dirs(id) AS ("
+    "SELECT id FROM nodes WHERE drive_id = ?1 AND parent_id IS NULL AND kind = 'dir' AND trashed_at IS NULL "
+    "UNION ALL SELECT c.id FROM dirs CROSS JOIN nodes c ON c.drive_id = ?1 AND c.parent_id = dirs.id "
+    "WHERE c.kind = 'dir' AND c.trashed_at IS NULL) ")
+_LIVE_FILE = ("drive_id = ?1 AND kind = 'file' AND state = 'ready' AND trashed_at IS NULL "
+              "AND (parent_id IS NULL OR parent_id IN (SELECT id FROM dirs))")
+
+
 class Storage:
     """All database access happens on the event loop thread. Only pure crypto
     is pushed to worker threads, so the SQLite connection is never shared.
@@ -459,6 +594,13 @@ class Storage:
         #: Called after a change the caller did not ask for (a legacy drive
         #: being upgraded on unlock), so it can be backed up.
         self.on_change: Callable[[], None] = lambda: None
+        #: Given a new file's name, what reads its chunks as they pass through on
+        #: their way to the transport, or None for nothing.
+        self.watch: Callable[[str], Watcher | None] = lambda name: None
+        #: Gives a stored file being read whole a reader for what isn't known of
+        #: it yet: (name, size, details, whether it wants a thumbnail) -> one, or
+        #: None. While this is unset, reads teach nothing, hashes included (see study).
+        self.watch_stored: Callable[[str, int, dict, bool], Watcher | None] | None = None
         #: Goes up whenever a file or folder is added, renamed, moved, deleted,
         #: or has its details or thumbnail changed, in any drive; what is
         #: built from the tree (the music library) is rebuilt when it moves.
@@ -998,7 +1140,8 @@ class Storage:
     # --- files --------------------------------------------------------------
 
     async def upload(self, drive: Drive, parent_id: str | None, name: str,
-                     source: AsyncIterator[bytes]) -> str:
+                     source: AsyncIterator[bytes], real_name: str | None = None) -> str:
+        """`real_name` is what the file will be called, when `name` is only for now."""
         self._check_target(drive, parent_id, name)
         node_id = _new_id()
         file_key, wrapped = drive.keys.new_file_key(node_id)
@@ -1012,23 +1155,46 @@ class Storage:
         total = 0
         idx = 0
         sends = _Sends(self.upload_parallel)
+        watcher = self.watch(real_name or name)
+        hasher = _ContentHash(drive.keys)
         try:
             async for data, final in _rechunk(source, self.chunk_size):
                 for _, error in await sends.room():
                     if error is not None:
                         raise error
+                if watcher is not None:
+                    watcher.feed(total, data, final)
+                hasher.feed(total, data)
                 sends.start(idx, self._send_chunk(file_key, node_id, idx, final, data))
                 total += len(data)
                 idx += 1
             for _, error in await sends.settle():
                 if error is not None:
                     raise error
+            learned = await watcher.result() if watcher is not None else None
+            content_hash = await hasher.result(total)
         except BaseException:
             await sends.cancel()
             await self._purge(node_id)
             raise
-        self._finish(node_id, total)
+        self._finish(node_id, total, content_hash)
+        self._keep_learned(drive, node_id, learned)
         return node_id
+
+    def _keep_learned(self, drive: Drive, node_id: str, learned: Learned | None) -> None:
+        """Saves what was read from a file just stored. The file is safe by
+        now, so a failure here (a full disk) is only logged."""
+        if learned is None:
+            return
+        try:
+            if learned.info:
+                self.set_info(drive, node_id, learned.info)
+            if learned.thumb is not None:
+                self._put_thumbnail(self._file_key(drive, node_id), node_id, learned.thumb)
+            elif learned.unreadable:
+                self._thumb_failed.add(node_id)
+        except Exception:
+            log.warning("could not save what was read from %s", node_id, exc_info=True)
 
     async def _send_chunk(self, file_key: bytes, node_id: str, idx: int, final: bool, data: bytes) -> None:
         """_store_chunk, with its failures in the words callers act on:
@@ -1059,9 +1225,10 @@ class Storage:
                 (node_id, idx, ref.chat_id, ref.message_id, ref.file_id, len(data)),
             )
 
-    def _finish(self, node_id: str, size: int) -> None:
+    def _finish(self, node_id: str, size: int, content_hash: bytes | None = None) -> None:
         with self.conn:
-            self.conn.execute("UPDATE nodes SET size = ?, state = 'ready' WHERE id = ?", (size, node_id))
+            self.conn.execute("UPDATE nodes SET size = ?, state = 'ready', content_hash = ? WHERE id = ?",
+                              (size, content_hash, node_id))
             self.conn.execute("DELETE FROM uploads WHERE node_id = ?", (node_id,))
         self.version += 1
 
@@ -1309,7 +1476,12 @@ class Storage:
                 raise Gone("upload was cancelled")
             if offset < 0 or offset > state.stored:
                 raise Conflict(f"upload has {state.stored} bytes; resume from there")
-            file_key = drive.keys.unwrap_file_key(node_id, self._node(drive, node_id)["wrapped_key"])
+            node = self._node(drive, node_id)
+            file_key = drive.keys.unwrap_file_key(node_id, node["wrapped_key"])
+            if not state.watched:
+                state.watched = True
+                state.watcher = self.watch(drive.keys.decrypt_name(node_id, node["name_enc"]))
+                state.hasher = _ContentHash(drive.keys)
             skip = state.stored - offset
             buf = bytearray()
             sends = _Sends(self.upload_parallel)
@@ -1344,8 +1516,13 @@ class Storage:
                 state.touched = time.monotonic()
             if state.next_idx < state.chunks:
                 return False
-            self._finish(node_id, state.size)
+            learned = await state.watcher.result() if state.watcher is not None else None
+            content_hash = await state.hasher.result(state.size) if state.hasher is not None else None
+            if state.gone:
+                raise Gone("upload was cancelled")
+            self._finish(node_id, state.size, content_hash)
             self._uploads.pop(node_id, None)
+            self._keep_learned(drive, node_id, learned)
             return True
 
     def _chunk_length(self, state: UploadState, idx: int) -> int:
@@ -1362,6 +1539,10 @@ class Storage:
                 break
             data = bytes(buf[:length])
             del buf[:length]
+            if state.watcher is not None:
+                state.watcher.feed(taken * self.chunk_size, data, taken == state.chunks - 1)
+            if state.hasher is not None:
+                state.hasher.feed(taken * self.chunk_size, data)
             if taken not in state.ahead:   # stored by an earlier try already
                 if sends.full:
                     state.phase = "storing"
@@ -1409,11 +1590,102 @@ class Storage:
             await self._purge(node_id)
         return len(stale)
 
+    def study(self, drive: Drive, node_id: str) -> _Study | None:
+        """For anything about to read all of a file: feed it what is read, and
+        whatever isn't known of the file yet is learned and saved from it.
+        None when there is nothing to learn. download() does this by itself."""
+        if self.watch_stored is None:
+            return None
+        try:
+            node = self._node(drive, node_id)
+            if node["kind"] != "file" or node["state"] != "ready":
+                return None
+            hasher = _ContentHash(drive.keys) if node["content_hash"] is None else None
+            name = drive.keys.decrypt_name(node_id, node["name_enc"])
+            wants_thumb = (self.thumb_dir is not None and node_id not in self._thumb_failed
+                           and not self.has_thumbnail(node_id))
+            watcher = self.watch_stored(name, node["size"], self.info(drive, node_id), wants_thumb)
+        except Exception:   # the read itself matters more
+            log.warning("could not look at what is known of %s", node_id, exc_info=True)
+            return None
+        if hasher is None and watcher is None:
+            return None
+        return _Study(self, drive, node_id, node["size"], hasher, watcher)
+
+    def is_hashed(self, drive: Drive, node_id: str) -> bool:
+        return self._node(drive, node_id)["content_hash"] is not None
+
+    def unhashed(self, drive: Drive) -> list[tuple[str, int, bool]]:
+        """(id, size, twin) of each file with no content hash, those in the
+        trash left out, in upload order (which keeps a pack's files together).
+        `twin`: another file in the drive has the same size, so one may be a
+        copy of the other; a file with a size of its own can't be."""
+        rows = self.conn.execute(
+            f"{_LIVE_DIRS}SELECT id, size, content_hash IS NULL AS unhashed FROM nodes WHERE {_LIVE_FILE} "
+            "ORDER BY rowid", (drive.id,)).fetchall()
+        sizes = Counter(r["size"] for r in rows)
+        return [(r["id"], r["size"], sizes[r["size"]] > 1) for r in rows if r["unhashed"]]
+
+    def _copies(self, drive: Drive) -> list[list[sqlite3.Row]]:
+        """Files with the same contents as another in the drive, those in the
+        trash and empty ones left out: a list of rows for each content, the
+        first uploaded first."""
+        groups: dict[bytes, list[sqlite3.Row]] = {}
+        for r in self.conn.execute(
+                f"{_LIVE_DIRS}SELECT * FROM nodes WHERE {_LIVE_FILE} AND size > 0 AND content_hash IN ("
+                "SELECT content_hash FROM nodes WHERE drive_id = ?1 AND content_hash IS NOT NULL "
+                "GROUP BY content_hash HAVING COUNT(*) > 1) ORDER BY created_at, rowid", (drive.id,)):
+            groups.setdefault(r["content_hash"], []).append(r)
+        return [rows for rows in groups.values() if len(rows) > 1]
+
+    def duplicates(self, drive: Drive, limit: int | None = None) -> dict:
+        """The files there is more than one of, by content hash. `total` is how
+        many different contents that is, `copies` how many files could go with
+        one of each kept, and `wasted` their bytes. `groups` has the `limit`
+        that waste the most: (size, [(entry, the folders it is in)])."""
+        groups = self._copies(drive)
+        groups.sort(key=lambda rows: -rows[0]["size"] * (len(rows) - 1))
+        starred = self._starred_ids(drive)
+        paths: dict[str | None, list[Entry]] = {}
+        shown = []
+        for rows in groups[:limit]:
+            files = []
+            for r in rows:
+                if r["parent_id"] not in paths:
+                    paths[r["parent_id"]] = self.path(drive, r["parent_id"])
+                files.append((self._entry(drive, r, starred), paths[r["parent_id"]]))
+            shown.append((rows[0]["size"], files))
+        return {"total": len(groups), "copies": sum(len(rows) - 1 for rows in groups),
+                "wasted": sum(rows[0]["size"] * (len(rows) - 1) for rows in groups), "groups": shown}
+
+    def trash_copies(self, drive: Drive, node_ids: list[str]) -> None:
+        """Puts copies in the trash, only if each has another copy that stays:
+        what was a copy when it was chosen may be the last one by now."""
+        going = set(node_ids)
+        safe = {r["id"] for rows in self._copies(drive) if any(r["id"] not in going for r in rows) for r in rows}
+        for node_id in node_ids:
+            if node_id not in safe:
+                raise Conflict(f"no other copy of {self.stat(drive, node_id).name} would be left; nothing was moved")
+        self.trash(drive, node_ids)
+
     async def download(self, drive: Drive, node_id: str,
                        start: int = 0, end: int | None = None) -> AsyncIterator[bytes]:
         """Yields the plaintext of bytes [start, end). Only the chunks that
         overlap the range are fetched from the transport, and of a format 2
-        chunk only the segments that do (when the transport takes ranges)."""
+        chunk only the segments that do (when the transport takes ranges).
+        A read of the whole file also learns what isn't known of it yet (see
+        study), saved by the time the read is over."""
+        whole = start == 0 and end in (None, self._node(drive, node_id)["size"])
+        study = self.study(drive, node_id) if whole else None
+        async with contextlib.aclosing(self._download(drive, node_id, start, end)) as pieces:
+            async for piece in pieces:
+                if study is not None:
+                    await study.take(piece)
+                yield piece
+        if study is not None:
+            await study.saved()
+
+    async def _download(self, drive: Drive, node_id: str, start: int, end: int | None) -> AsyncIterator[bytes]:
         node = self._node(drive, node_id)
         if node["kind"] != "file" or node["state"] != "ready":
             raise StorageError("not a downloadable file")
@@ -2150,10 +2422,12 @@ class Storage:
             return None
 
     async def reformat_chunk(self, file_key: bytes, node_id: str, idx: int,
-                             fetched: tuple[tuple[str, int], bytes] | None = None) -> bool:
+                             fetched: tuple[tuple[str, int], bytes] | None = None,
+                             study: _Study | None = None) -> bool:
         """Rewrites one format 1 chunk as format 2. False when there was
         nothing to do: the chunk is gone, already rewritten, or in a pack.
-        `fetched` is what fetch_legacy returned, used if it's still the right message."""
+        `fetched` is what fetch_legacy returned, used if it's still the right message.
+        `study` is the file's, for a caller rewriting all its chunks in order."""
         row = self._chunk_row(node_id, idx)
         if row is None or row["format"] != 1 or row["pack_offset"] is not None:
             return False
@@ -2170,6 +2444,8 @@ class Storage:
             if blob is None:
                 blob = await self.transport.get(ref)
         data = await asyncio.to_thread(crypto.decrypt_chunk, file_key, node_id, idx, final, blob)
+        if study is not None:
+            await study.feed(idx * node["chunk_size"], data, final)
         return await self._replace_chunk(file_key, node_id, row, final, data)
 
     def _reformat_soon(self, file_key: bytes, node_id: str, row: sqlite3.Row, final: bool, data: bytes) -> None:
@@ -2234,7 +2510,7 @@ class Storage:
 
         async def run():
             try:
-                await self.reformat_pack(pack, keys)
+                await self.reformat_pack(pack, keys, drive=drive)
             except Exception:
                 log.warning("could not rewrite pack %s/%s in the new format", *pack, exc_info=True)
             finally:
@@ -2244,7 +2520,8 @@ class Storage:
         task.add_done_callback(self._background.discard)
 
     async def reformat_pack(self, pack: tuple[str, int], keys: dict[str, bytes],
-                            fetched: tuple[tuple[str, int], bytes] | None = None) -> tuple[int, int]:
+                            fetched: tuple[tuple[str, int], bytes] | None = None,
+                            drive: Drive | None = None) -> tuple[int, int]:
         """Rewrites a pack of small files as a new message, sealing as format 2
         each format 1 file whose key is in `keys`, and copying every other one
         across exactly as it is: each is sealed on its own, bound to its file
@@ -2252,7 +2529,8 @@ class Storage:
         All the files move to the new message in one transaction, and the old
         one is retired. Returns (rewritten, failed): failed ones didn't pass
         their integrity check, so they too were copied as they are.
-        `fetched` is what fetch_legacy returned, used if it's still the right message."""
+        `fetched` is what fetch_legacy returned, used if it's still the right message.
+        With `drive`, which `keys` are of, its files rewritten are studied too."""
         async with self._reformat_gate:
             rows = self.conn.execute(
                 "SELECT c.*, n.size AS node_size, n.chunk_size FROM chunks c JOIN nodes n ON n.id = c.node_id "
@@ -2280,6 +2558,9 @@ class Storage:
                                   r["node_id"], *pack)
                         failed += 1
                     else:
+                        study = self.study(drive, r["node_id"]) if drive is not None else None
+                        if study is not None:   # a packed file is all in its one chunk
+                            await study.feed(0, data, final)
                         sealed = await asyncio.to_thread(
                             crypto.encrypt_segments, keys[r["node_id"]], r["node_id"], r["idx"], final, data)
                         fmt = 2
@@ -2669,15 +2950,29 @@ class Storage:
         file_key = self._file_key(drive, node_id)
         webp = await asyncio.to_thread(thumbs.make, image)
         self._file_key(drive, node_id)   # not deleted meanwhile, or the row couldn't be written
+        old = self._put_thumbnail(file_key, node_id, webp)
+        if old:
+            await self.discard([old])
+
+    async def make_thumbnail(self, image: bytes) -> bytes | None:
+        """A thumbnail of any image, for _put_thumbnail; None when they are
+        turned off. Raises thumbs.BadImage."""
+        if not self.thumb_dir:
+            return None
+        async with self._thumb_gate:
+            return await asyncio.to_thread(thumbs.make, image)
+
+    def _put_thumbnail(self, file_key: bytes, node_id: str, webp: bytes) -> BlobRef | None:
+        """Stores a thumbnail already made. Returns the message to discard, if
+        it replaced one that was the last in its message."""
         blob = crypto.encrypt_thumbnail(file_key, node_id, webp)
-        self._write_thumb(path, blob)
+        self._write_thumb(self._thumb_path(node_id), blob)
         self._thumb_failed.discard(node_id)
         old = self._forget_thumb_row(node_id)
         self._queue_thumb(node_id, len(blob))
         self._trim_thumbnails()
         self.version += 1
-        if old:
-            await self.discard([old])
+        return old
 
     async def remove_thumbnail(self, drive: Drive, node_id: str) -> None:
         """Forgets the file's thumbnail everywhere, so one can be made afresh
@@ -2728,16 +3023,19 @@ class Storage:
                     if not os.path.exists(path):
                         async with self._thumb_fetch_gate:
                             data = b"".join([c async for c in self.download(drive, node_id)])
-                            async with self._thumb_gate:
-                                # The whole image is here anyway, so its details cost nothing extra.
-                                details = await asyncio.to_thread(thumbs.describe, data)
-                                if details:
-                                    self.set_info(drive, node_id, details)
-                                try:
-                                    await self.set_thumbnail(drive, node_id, data)
-                                except thumbs.BadImage:
-                                    self._thumb_failed.add(node_id)
-                                    return None
+                            if node_id in self._thumb_failed:
+                                return None
+                            if not os.path.exists(path):   # else made as it was read (see study)
+                                async with self._thumb_gate:
+                                    # The whole image is here anyway, so its details cost nothing extra.
+                                    details = await asyncio.to_thread(thumbs.describe, data)
+                                    if details:
+                                        self.set_info(drive, node_id, details)
+                                    try:
+                                        await self.set_thumbnail(drive, node_id, data)
+                                    except thumbs.BadImage:
+                                        self._thumb_failed.add(node_id)
+                                        return None
             finally:
                 if not lock.locked():
                     self._thumb_locks.pop(node_id, None)

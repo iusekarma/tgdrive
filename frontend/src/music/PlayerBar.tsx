@@ -330,7 +330,7 @@ function QueuePanel({ tab, onTab, onClose }: { tab: PanelTab; onTab: (tab: Panel
         <h2 className="text-base font-semibold">Now playing</h2>
         <span className="flex items-center gap-2">
           <Segmented label="Show" value={tab} onChange={onTab} options={[{ value: "queue", label: "Queue" }, { value: "lyrics", label: "Lyrics" }]} />
-          <button type="button" onClick={onClose} aria-label="Close" className={ICON_BUTTON}>
+          <button type="button" onClick={onClose} aria-label="Close" title="Close (Esc)" className={ICON_BUTTON}>
             <X size={18} aria-hidden="true" />
           </button>
         </span>

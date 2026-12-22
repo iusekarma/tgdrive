@@ -2,8 +2,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Copy, TriangleAlert } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 
-import { api, type ReformatStatus, type WebDavStatus } from "../api";
-import { DRIVE_NAME, formatDate, PASSWORD_MIN } from "../format";
+import { api, type HashStatus, type ReformatStatus, type WebDavStatus } from "../api";
+import { DRIVE_NAME, formatDate, formatSize, PASSWORD_MIN } from "../format";
 import { rewriteStatsText, useDebug } from "../debug";
 import { sheetsAfterRewrite } from "../sheets";
 import { Button, Dialog, DialogActions, ErrorNote, Field, useSubmit } from "./ui";
@@ -842,6 +842,118 @@ export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () 
               >
                 Rewrite all
               </Button>
+            )}
+          </DialogActions>
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+/** Hashing the files stored without a content hash, so copies can be found.
+ * New uploads are hashed on their way in; older ones have to be downloaded
+ * whole. Runs on the server, so this dialog can be closed while it works. */
+export function HashDialog({ drive, onClose }: { drive: string; onClose: () => void }) {
+  const queryClient = useQueryClient();
+  const status = useQuery({
+    queryKey: ["hashes", drive],
+    queryFn: () => api.hashes(drive),
+    staleTime: 0,
+    refetchInterval: (query) => {
+      const state = query.state.data?.job?.state;
+      return state === "running" || state === "waiting" ? 2000 : false;
+    },
+  });
+  const { busy, error, run } = useSubmit();
+  const act = (call: () => Promise<HashStatus | void>) =>
+    void run(async () => {
+      const next = await call();
+      if (next) queryClient.setQueryData(["hashes", drive], next);
+      else await queryClient.invalidateQueries({ queryKey: ["hashes", drive] });
+    });
+
+  const d = status.data;
+  const job = d?.job ?? null;
+  const unfinished = job !== null && job.state !== "done";
+  const handled = job ? job.done + job.skipped + job.failed : 0;
+  const percent = job && job.total ? Math.round((handled / job.total) * 100) : 0;
+
+  return (
+    <Dialog title={`File hashes of ${drive}`} onClose={onClose}>
+      {status.isPending && <p className="text-sm text-muted">Loading…</p>}
+      {status.error && <ErrorNote>{status.error.message}</ErrorNote>}
+      {d && (
+        <div className="space-y-4">
+          <p className="text-sm text-muted">
+            A hash tells whether two files are the same. New files get one as they are uploaded; older ones have to be
+            downloaded from Telegram to the server for it. Missing thumbnails, photo dates and music tags are filled in from
+            the same download.
+          </p>
+          <p className="text-sm">
+            {d.unhashed.files === 0
+              ? "Every file in this drive has a hash."
+              : `${plural(d.unhashed.files, "file")} (${formatSize(d.unhashed.size)}) without a hash. ` +
+                (d.twins.files === 0
+                  ? "None is the same size as another file, so none can be a copy."
+                  : `${d.twins.files.toLocaleString()} of them (${formatSize(d.twins.size)}) could be copies, being the same size as another file.`)}
+          </p>
+
+          {job && unfinished && (
+            <div>
+              <div
+                className="h-1.5 overflow-hidden rounded-full bg-ink/10"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={percent}
+                aria-label="Hashed"
+              >
+                <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${percent}%` }} />
+              </div>
+              <p className="mt-2 text-[13px] text-muted">
+                {handled.toLocaleString()} of {plural(job.total, "file")}
+                {job.state === "paused" && " · paused"}
+                {job.state === "waiting" && job.wait && ` · ${WAIT_REASONS[job.wait.reason]}, trying again in ${Math.ceil(job.wait.retry_in)} s`}
+              </p>
+            </div>
+          )}
+          {job?.state === "done" && job.total > 0 && (
+            <p className="text-[13px] text-muted">Last run: {plural(job.done, "file")} hashed.</p>
+          )}
+          {job && job.failed > 0 && <ErrorNote>{plural(job.failed, "file")} couldn't be read in full.</ErrorNote>}
+          {job?.error && <ErrorNote>{job.error}</ErrorNote>}
+          <ErrorNote>{error}</ErrorNote>
+
+          <DialogActions>
+            {unfinished && (
+              <Button variant="danger" className="mr-auto" disabled={busy} onClick={() => act(() => api.cancelHashes(drive))}>
+                Stop
+              </Button>
+            )}
+            <Button onClick={onClose}>Close</Button>
+            {job?.state === "running" || job?.state === "waiting" ? (
+              <Button disabled={busy} onClick={() => act(() => api.pauseHashes(drive))}>
+                Pause
+              </Button>
+            ) : unfinished ? (
+              <Button variant="primary" disabled={busy} onClick={() => act(() => api.resumeHashes(drive))}>
+                Resume
+              </Button>
+            ) : (
+              <>
+                {d.unhashed.files > d.twins.files && (
+                  <Button disabled={busy} onClick={() => act(() => api.startHashes(drive, true))}>
+                    Hash all
+                  </Button>
+                )}
+                <Button
+                  variant="primary"
+                  disabled={busy || d.twins.files === 0}
+                  onClick={() => act(() => api.startHashes(drive, false))}
+                >
+                  Hash possible copies
+                </Button>
+              </>
             )}
           </DialogActions>
         </div>

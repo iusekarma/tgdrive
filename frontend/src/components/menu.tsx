@@ -46,6 +46,10 @@ function Popup({
     el.style.left = `${Math.max(EDGE, Math.min(left, window.innerWidth - el.offsetWidth - EDGE))}px`;
     el.style.top = `${up ? anchor.top - GAP - el.offsetHeight : anchor.bottom + GAP}px`;
     el.focus({ preventScroll: true });
+    // Closing with the focus inside gives it back to the button: a dialog opened from here returns to it too.
+    return () => {
+      if (el.contains(document.activeElement)) button.current?.focus({ preventScroll: true });
+    };
   }, [align, button]);
 
   useEffect(() => {
@@ -111,6 +115,7 @@ function Popup({
 
 export function Menu({
   label,
+  title = label,
   trigger = <MoreVertical size={17} />,
   buttonClass = ICON_BUTTON,
   align = "end",
@@ -118,6 +123,8 @@ export function Menu({
   children,
 }: {
   label: string;
+  /** The button's tooltip, when it says more than the label. */
+  title?: string;
   /** What the button shows. */
   trigger?: ReactNode;
   buttonClass?: string;
@@ -135,7 +142,7 @@ export function Menu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={label}
-        title={label}
+        title={title}
         onClick={() => setOpen((o) => !o)}
         className={`${buttonClass} ${open ? "bg-ink/8 text-ink" : ""}`}
       >

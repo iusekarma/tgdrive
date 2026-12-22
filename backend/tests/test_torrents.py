@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from app import crypto, db
@@ -115,7 +116,13 @@ class TorrentJobTest(unittest.IsolatedAsyncioTestCase):
 
     def manager(self, aria2):
         self.done = []
-        return Torrents(self.store, aria2, self.staging, on_done=lambda d, e: self.done.append(e.name), poll=0.01)
+        self.on_disk = {}
+
+        def on_done(drive, entry, path):
+            self.done.append(entry.name)
+            with open(path, "rb") as f:
+                self.on_disk[entry.name] = f.read()
+        return Torrents(self.store, aria2, self.staging, on_done=on_done, poll=0.01)
 
     async def read(self, node_id) -> bytes:
         return b"".join([c async for c in self.store.download(self.drive, node_id)])
@@ -135,6 +142,7 @@ class TorrentJobTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.read(names["ep1.mkv"].id), layout["Show/ep1.mkv"])
         self.assertEqual([e.name for e in self.store.list(self.drive, names["extras"].id)], ["notes.txt"])
         self.assertEqual(sorted(self.done), ["ep1.mkv", "ep2.mkv", "notes.txt"])
+        self.assertEqual(self.on_disk, {os.path.basename(k): v for k, v in layout.items()})   # whole, when told of it
         self.assertEqual((job.sent, job.stored, job.size), (3002, 3002, 3002))
         self.assertFalse(os.path.exists(os.path.join(self.staging, job.id)))   # nothing left on disk
 
@@ -157,6 +165,23 @@ class TorrentJobTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(sent), 5)   # 4 chunks, and only the one that failed sent again
         self.assertEqual(job.stored, len(data))
         self.assertEqual(self.store.unfinished_uploads(self.drive), [])
+
+    async def test_a_file_can_be_taken_and_room_is_made(self):
+        kept = os.path.join(self.staging, "kept")
+        asked = []
+
+        def make_room(folder, need):
+            asked.append(need)
+            return need
+        torrents = Torrents(self.store, FakeAria2({"film.mp4": b"x" * 2500}), self.staging, poll=0.01,
+                            on_done=lambda d, e, path: os.rename(path, kept), make_room=make_room)
+        with mock.patch("app.torrents.shutil.disk_usage", side_effect=AssertionError):
+            [job] = torrents.add_magnets(self.drive, "main", None, ["magnet:?xt=urn:btih:aa"])
+            await job.task
+        self.assertEqual(job.status, "done", job.error)
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(os.path.getsize(kept), 2500)   # not deleted with the job's folder
+        self.assertFalse(os.path.exists(os.path.join(self.staging, job.id)))
 
     async def test_one_file(self):
         torrents = self.manager(FakeAria2({"film.mp4": b"x" * 2500}))

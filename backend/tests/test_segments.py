@@ -669,7 +669,8 @@ class ReformatJobTest(StoreCase):
         self.assertEqual(self.store.legacy_count(self.drive), 3)
 
         path = Path(self.blobs, f"{self.rows(a)[1]['message_id']}.bin")
-        path.write_bytes(path.read_bytes()[:-1] + b"\0")
+        blob = path.read_bytes()
+        path.write_bytes(blob[:-1] + bytes([blob[-1] ^ 1]))
         jobs.resume(self.drive)
         await jobs.jobs[self.drive.id].task
         status = jobs.status(self.drive)

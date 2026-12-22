@@ -21,6 +21,8 @@ flowchart TD
     server --> zipstream
     server --> reformat
     reformat --> storage
+    server --> hashing
+    hashing --> storage
     webdav --> storage
     webdav --> httprange
     cli --> storage
@@ -41,6 +43,7 @@ flowchart TD
 - [db.py](#dbpy)
 - [storage.py](#storagepy)
 - [reformat.py](#reformatpy)
+- [hashing.py](#hashingpy)
 - [transport/](#transport)
 - [sessions.py](#sessionspy)
 - [uploadqueue.py](#uploadqueuepy)
@@ -98,7 +101,7 @@ no I/O, so they are safe to run in worker threads. Explained in full in
   connection is in practice used only from the event loop thread.
 - `_migrate(conn)`: upgrades a pre-vault `drives` table (see
   [data-model.md](data-model.md#notes-on-the-tables)). Columns added since
-  (`info_enc`, the pack columns, `chunks.format`) are added in `connect`.
+  (`info_enc`, `trashed_at`, `content_hash`, the pack columns, `chunks.format`) are added in `connect`.
 - `snapshot(conn)`: `VACUUM INTO` a temporary file (a consistent, compacted
   copy taken while the database stays live) and gzips it (level 6). It is
   `snapshot_raw` (the copy, quick, needs the connection) then
@@ -215,7 +218,9 @@ There are two ways in:
     body ends is dropped, to be sent again. It returns `True` once every
     chunk is stored. `upload()` (one request, no resume) sends the same
     way, and purges everything if any send fails. Both report Telegram
-    failures as `TransportUnavailable`.
+    failures as `TransportUnavailable`. Both also hash the file as its
+    chunks go by (`_ContentHash`, in order, in worker threads) and save the
+    hash as `nodes.content_hash` when the file is finished.
   - `upload_state()`, `cancel_upload()`, and `expire_uploads(idle)`.
 
 `UploadState` fields that the UI shows:
@@ -557,7 +562,31 @@ forgets the job. A transport failure pauses it with `error` set, leaving
 that message first for `resume`; a piece that fails its integrity check
 is counted in `failed` and left as it is. Retries are reported through
 `on_wait`, as for uploads. Jobs live in memory only: after a restart,
-starting again picks up what is still in format 1.
+starting again picks up what is still in format 1. A file whose chunks are
+all rewritten has been read whole, so it is studied on the way (see
+[Reading a whole file once](#reading-a-whole-file-once)).
+
+---
+
+## hashing.py
+
+`HashScanner` hashes files stored without a content hash. It is the music
+`TagScanner` (one job per drive in memory, paused on a Telegram failure, held
+with other background work, listed in Tasks as `hashes`) reading two files at
+a time. It only reads each file from start to end: `Storage.download` does the
+rest. A file being read when the job is paused, held or cancelled is dropped,
+and read again from its start on resume, as it may be gigabytes.
+
+`Storage.unhashed(drive)` lists what is left, and which of it are twins:
+the same size as another file in the drive. `POST /hashes` queues only those,
+as a file with a size of its own can't be a copy; `{"all": true}` queues
+everything.
+
+`Storage.duplicates(drive, limit)` groups the files with the same
+`content_hash`, leaving out the trash, empty files and files with no hash,
+those that waste the most first. `trash_copies` puts copies in the trash, but
+raises `Conflict` and moves nothing if one of them would have no copy left
+outside it: the page they were chosen on may be out of date.
 
 ---
 
@@ -593,6 +622,12 @@ one folder, not in the folders inside it.
 depth (`_under`); on the timeline that includes hidden folders, as an album
 does. Stars are read at each request, so starring needs no rebuild.
 
+`select(query=...)` (`q` on `GET /gallery`) keeps what has every word, in any
+case, in the file's name or in the name of a folder above it (`_matching`), so
+"italy beach" finds `Italy/beach.jpg`. In one folder's page only the files' own names
+count, since the folder's would match everything. The order stays by date. Names
+are decrypted for each search, not kept in the index.
+
 `Item.undated` marks a file whose date isn't when it was taken and that
 hasn't been read for one (`dated` in its details).
 
@@ -601,6 +636,45 @@ leaves out anything else and says how many were new. The name is sealed
 with `DriveKeys.seal_album`. `albums()` counts only what the index has, so
 items in the trash aren't counted; the cover is the one chosen, else the
 newest.
+
+## passing.py
+
+Reads new files as their chunks pass through on the way to Telegram, so
+nothing has to be fetched back for it. `Storage.watch` (set to `watcher` by
+the server) gives each upload a reader by its file name; `upload` and
+`write_upload` feed it every chunk just before it is sealed, then save what
+it learned (`Learned`) once the file is stored. WebDAV, links and torrents
+go the same way.
+
+| File | Read from | Learned |
+|---|---|---|
+| MP4, MOV | Box by box (`photodates.mp4_steps`), keeping at most 64 KB between chunks | When it was taken |
+| Photo | Its first chunk | When taken, size, camera; its thumbnail if the chunk is all of it |
+| Song | Its first 8 MB and last 4 MB (all of it if one chunk) | Tags, length, cover as thumbnail |
+
+A reader never fails an upload. What it can't tell is left to what reads
+stored files: `DateScanner`, the music `TagScanner` (started from the UI)
+and `Storage.thumbnail` (on first view, for images). That is an upload
+resumed after a restart, a photo over one chunk, and a song whose tags are
+in neither part kept. A browser leaves out a thumbnail the server has made.
+
+### Reading a whole file once
+
+A stored file fetched whole again teaches everything not known of it yet in
+that one read, whatever it was fetched for. `Storage.download`, asked for all
+of a file, gives a `_Study` each piece as it goes by: it hashes the file if it
+has no `content_hash`, and feeds a reader from `stored_watcher` (set as
+`Storage.watch_stored`) for a missing date, tags or thumbnail. That covers the
+hashing job, thumbnails made on first view, HEIC previews, downloads, zips,
+WebDAV copies, and the date and tag jobs when they read all of a file.
+Rewriting old chunks doesn't go through `download`, so `Reformatter` and
+`reformat_pack` feed a study themselves (`Storage.study`).
+
+What is already known is never replaced. A read that stops early, or of only
+a range, saves nothing. Saving begins with the last piece, in a task of its
+own, so a client that leaves once it has the file doesn't lose it. A new job
+that needs whole files should add what it learns here rather than fetch them
+itself. Video preview sheets stay apart: they read only the ranges they need.
 
 ## photodates.py
 
@@ -615,6 +689,17 @@ anywhere). An MP4 or MOV video's is its `mvhd` creation time (UTC, from
 video with `moov` at its end costs a few small reads, not the whole file.
 Either way the details get `dated: 1`, so a file with no date in it isn't
 read again. `POST /gallery/dates` with no ids queues every undated file.
+
+A new file's date is read as it is stored, with nothing fetched back (see
+[passing.py](#passingpy)).
+
+What that can't settle is queued by `after_upload`: uploads resumed after a
+restart, and photos over one chunk with no date in the first. Those from
+the web UI and WebDAV wait `AFTER_UPLOAD` (30) seconds, as a browser sends
+a JPEG's date itself by then; link downloads and torrents don't.
+A job that Telegram stopped goes on again with the next file queued this
+way; one the user paused stays paused. The wait is in memory: after a restart, what was waiting is
+still undated, and `POST /gallery/dates` reads it.
 
 ## music/
 
@@ -1080,7 +1165,7 @@ too, without actions.
   before every other (`ServerSheets.first`).
 - Tasks in a drive the session hasn't unlocked are left out, and only
   counted in `hidden`. Acting on one answers 404.
-- **`hold(True)`** pauses background work: `Reformatter`, `TagScanner` and
+- **`hold(True)`** pauses background work: `Reformatter`, `TagScanner`, `HashScanner` and
   `ServerSheets` stop after what they are doing now (a job paused on its own
   stays paused when the hold is lifted), and `PriorityGate.hold(BACKGROUND)`
   keeps sends at background priority (thumbnails, preview sheets, rewritten
@@ -1178,7 +1263,16 @@ tell who made them.
   only the containers in `FORMATS` (no playlists, which could name other
   files or URLs), only over `http`/`tcp`, one run at a time, under `nice`,
   for at most 2 minutes a run.
-- **Jobs.** `after_upload` (called for uploads from the web UI and WebDAV)
+- **Downloads.** `after_import` (called by torrents, and by links that went
+  via disk) is handed the downloaded file, still on disk, before it is
+  deleted. For a video it renames it to `preview-<id>.video` in the same
+  download folder and makes every level from it, at once, with nothing read
+  from Telegram; the file goes when the job ends, however it ends. A
+  download short of disk space calls `make_room`, which deletes files still
+  waiting their turn (their first two levels are then made from Telegram).
+  A restart forgets the queue, so `clear_local` deletes what is left.
+- **Jobs.** `after_upload` (called for uploads from the web UI and WebDAV,
+  and links streamed straight to Telegram)
   queues a new video for `AFTER_UPLOAD` seconds later, and then makes its
   first two levels only if it still has no sheet: a browser that had the
   file has made them from its local copy by then. `ask` (`POST
@@ -1350,6 +1444,7 @@ runs against `LocalTransport` in a temporary folder.
 | `test_subsonic.py` | The Subsonic API end to end: API keys (plain, as `p=`, `enc:`, wrong, revoked, another drive's, token sign-in refused, conflicting sign-ins), managing them (password to make and show, last use, sealed in the database), the password for apps and its cache, throttling, browsing by tags and by folder, `getAlbumList` paging, `search3` listing everything, XML replies, streaming with ranges, covers (thumbnail and the full one inside the song), scrobbles and now playing, stars and ratings, playlists, the play queue shared with the web player, similar songs, a drive with no library, deleting the drive |
 | `test_api.py` | The HTTP API end to end with FastAPI's `TestClient`: files and folders, locking, cookies and errors, drive passwords, rename, resumable upload, thumbnails, search, zip downloads (read back with `zipfile`, ZIP64 included), admin-password setup, static UI serving, another server's snapshot (shown by `/api/snapshot`, loaded at the next startup, or kept out while changes here are unsaved) |
 | `test_parallel.py` | Send slots handed out by priority, a shared flood wait, uploads read while chunks are sent (several at once, out of order, resumed past those stored), packs sent in the background, and reading on into the next chunk |
+| `test_hashing.py` | One whole read of a stored file learning its hash, date, details and thumbnail (a plain read, a thumbnail, a rewrite of its old chunks), nothing from part of a file, what is known kept; the hashing job: twins, trash, damaged and deleted files, stopping part-way; duplicates grouped, the last copy never trashed; the API |
 | `test_duplicates.py` | Copies posted by sends that seemed to fail (a lost answer, a gateway error, every try failing) found and deleted, others' messages left alone, nothing looked into when the connection never opened; a check during a backup not taking its new snapshot for another server's, and only a newer pin counting |
 | `test_tasks.py` | The one list of tasks: browser uploads (cancel, to the front), a failed download (retry, dismiss), tasks in a locked drive hidden; holding background work (held sends wait, others pass; tag reading waits) |
 | `test_restart.py` | Restarts: a resumable upload carries on (chunks out of order, every chunk stored, a changed chunk size), a job's upload is its own; link downloads carry on from what is stored and from the `.part` file, with their cookies, failed ones stay failed, cancelled ones go; torrents carry on storing and downloading; snapshots leave jobs out |

@@ -47,12 +47,17 @@ CREATE TABLE IF NOT EXISTS nodes (
     state       TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('uploading', 'ready')),
     created_at  INTEGER NOT NULL,
     info_enc    BLOB,
-    trashed_at  INTEGER
+    trashed_at  INTEGER,
+    content_hash BLOB
 );
 CREATE INDEX IF NOT EXISTS nodes_by_parent ON nodes(drive_id, parent_id);
 -- trashed_at is set on an item put in the trash (not on what is under it):
 -- it stays where it was, hidden, until restored or deleted for good.
 CREATE INDEX IF NOT EXISTS nodes_in_trash ON nodes(drive_id, trashed_at) WHERE trashed_at IS NOT NULL;
+-- content_hash is an HMAC-SHA256 of a file's contents under a key of its
+-- drive's: the same for two files in a drive only if they are the same. NULL
+-- if not known (files from before it, uploads a restart interrupted).
+CREATE INDEX IF NOT EXISTS nodes_by_content ON nodes(drive_id, content_hash) WHERE content_hash IS NOT NULL;
 
 -- At most one WebDAV password per drive; wrapped_key is the drive's master key under it.
 CREATE TABLE IF NOT EXISTS webdav (
@@ -338,6 +343,9 @@ def connect(path: str) -> sqlite3.Connection:
     if node_cols and "trashed_at" not in node_cols:
         # Databases from before the trash; before the schema, whose index needs the column.
         conn.execute("ALTER TABLE nodes ADD COLUMN trashed_at INTEGER")
+    if node_cols and "content_hash" not in node_cols:
+        # Databases from before content hashes; before the schema for the same reason.
+        conn.execute("ALTER TABLE nodes ADD COLUMN content_hash BLOB")
     conn.executescript(SCHEMA)
     if "info_enc" not in [r["name"] for r in conn.execute("PRAGMA table_info(nodes)")]:
         conn.execute("ALTER TABLE nodes ADD COLUMN info_enc BLOB")   # databases from before file details

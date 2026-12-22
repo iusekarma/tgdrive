@@ -21,7 +21,11 @@ for at most RUN_SECONDS.
 
 Jobs come from two places. After an upload (after_upload), a video that
 still has no sheet AFTER_UPLOAD seconds later gets FIRST_LEVELS levels: by
-then a browser that had the file has made its own from its local copy. And
+then a browser that had the file has made its own from its local copy. After
+a torrent, or a link downloaded to disk (after_import), the job is given the
+downloaded file itself, and makes every level from it at once, reading
+nothing back from Telegram; the file is deleted when the job ends, or sooner
+if a download needs the room (make_room). And
 browsers ask (ask), for videos they can't make sheets of themselves, or to
 have the server do the work. The queue lives in memory and holds the keys
 of the drives it has work in until that work is done, like a rewrite does;
@@ -384,10 +388,36 @@ class _Job:
     exact: bool
     asked: bool          # by a browser, rather than after an upload
     after: float         # when it may start (time.monotonic)
+    local: str | None = None   # the whole file on this server's disk, this job's to delete
     state: str = "queued"   # queued, working, done, failed, cancelled
     progress: float = 0.0
     error: str | None = None
     finished: float = 0.0
+
+
+#: A download kept for its video's sheets, in the folder it was downloaded to.
+_LOCAL_FILE = re.compile(r"^preview-[0-9a-f]{32}\.video$")
+
+
+def clear_local(folders: list[str]) -> None:
+    """Deletes the downloads a run before a restart had kept: its queue is gone."""
+    for folder in folders:
+        with contextlib.suppress(OSError):
+            for name in os.listdir(folder):
+                if _LOCAL_FILE.match(name):
+                    with contextlib.suppress(OSError):
+                        os.remove(os.path.join(folder, name))
+
+
+async def _read_file(path: str, start: int, end: int) -> AsyncIterator[bytes]:
+    with open(path, "rb") as f:
+        f.seek(start)
+        while start < end:
+            piece = await asyncio.to_thread(f.read, min(BLOCK, end - start))
+            if not piece:
+                return
+            start += len(piece)
+            yield piece
 
 
 class ServerSheets:
@@ -434,6 +464,8 @@ class ServerSheets:
             with contextlib.suppress(BaseException):
                 await self._task
         await self.source.stop()
+        for job in self._jobs.values():
+            self._drop_local(job)
 
     # --- asking -----------------------------------------------------------
 
@@ -445,6 +477,48 @@ class ServerSheets:
         if job is not None and job.state in ("queued", "working"):
             return
         self._add(_Job(drive, entry.id, FIRST_LEVELS, False, False, time.monotonic() + AFTER_UPLOAD))
+
+    def after_import(self, drive: Drive, entry: Entry, path: str, folder: str) -> None:
+        """A file the server downloaded has just been stored, and is still
+        whole at `path`, on the same disk as `folder`. For a video, it is
+        moved there and its sheets are made from it; otherwise it stays."""
+        if not self.auto or entry.kind != "file" or not is_video(entry.name, entry.size):
+            return
+        job = self._jobs.get(entry.id)
+        if job is not None and job.state in ("queued", "working"):
+            return
+        local = os.path.join(folder, f"preview-{entry.id}.video")
+        try:
+            if os.path.islink(path) or os.path.getsize(path) != entry.size:
+                raise OSError("it isn't the file that was stored")
+            os.rename(path, local)
+        except OSError as e:
+            log.info("video %s is read back from Telegram for its preview: %s", entry.id, e)
+            self.after_upload(drive, entry)
+            return
+        self._add(_Job(drive, entry.id, None, False, False, 0.0, local=local))
+
+    def make_room(self, folder: str, need: int) -> int:
+        """Deletes downloads waiting for their turn until `need` bytes are free
+        where `folder` is, the last in line first; their sheets are then made
+        from Telegram. Returns what is free."""
+        free = shutil.disk_usage(folder).free
+        for job in reversed(list(self._jobs.values())):
+            if free >= need:
+                break
+            if job.state == "queued" and job.local is not None:
+                self._drop_local(job)
+                if not job.asked:
+                    job.levels = FIRST_LEVELS   # each further level costs far more to fetch
+                free = shutil.disk_usage(folder).free
+        return free
+
+    @staticmethod
+    def _drop_local(job: _Job) -> None:
+        if job.local is not None:
+            with contextlib.suppress(OSError):
+                os.remove(job.local)
+            job.local = None
 
     def ask(self, drive: Drive, node_id: str, levels: int | None, exact: bool) -> dict:
         """Makes the video's sheets up to `levels` (None: all), before any
@@ -506,6 +580,7 @@ class ServerSheets:
 
     def _finish(self, job: _Job, state: str, error: str | None = None) -> None:
         job.state, job.error, job.finished = state, error, time.monotonic()
+        self._drop_local(job)
 
     def _prune(self) -> None:
         now = time.monotonic()
@@ -560,7 +635,11 @@ class ServerSheets:
         info = store.info(drive, node_id)
         going = info.get("sheets") if (info.get("sheets") or {}).get("levels", 0) > 0 else None
 
+        local = job.local
+
         def opener(a: int, b: int) -> AsyncIterator[bytes]:
+            if local is not None:
+                return _read_file(local, a, b)
             return store.download(drive, node_id, a, b)
 
         with self.source.serve(entry.size, opener) as url:

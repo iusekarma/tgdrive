@@ -147,7 +147,7 @@ class ImportTest(unittest.IsolatedAsyncioTestCase):
                           "/files/": b"index"})
         self.done = []
         self.imports = UrlImports(
-            self.store, on_done=lambda d, e: self.done.append(e.name), retry_base=0.01,
+            self.store, on_done=lambda d, e, path: self.done.append(e.name), retry_base=0.01,
             client=lambda verify: httpx.AsyncClient(transport=httpx.MockTransport(self.site.handler),
                                                     follow_redirects=True))
 
@@ -301,8 +301,15 @@ class DiskFirstTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_goes_via_disk_and_cleans_up(self):
         self.assertEqual(os.listdir(self.spool), ["notes.txt"])
+        told = []
+
+        def on_done(drive, entry, path):   # told of it while all of it is still on disk
+            with open(path, "rb") as f:
+                told.append(f.read())
+        self.imports.on_done = on_done
         job = self.add()
         await job.task
+        self.assertEqual(told, [self.data])
         self.assertEqual(job.status, "done", job.error)
         self.assertEqual(job.using, "disk")
         self.assertIn("big", job.reason)
@@ -311,8 +318,11 @@ class DiskFirstTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_small_or_unsized_files_stream(self):
         urlimport.DISK_MIN = len(self.data) + 1
+        told = []
+        self.imports.on_done = lambda d, e, path: told.append(path)
         job = self.add()
         await job.task
+        self.assertEqual(told, [None])   # never on disk
         self.assertEqual((job.using, job.reason), ("stream", "It's small, so it goes straight to Telegram."))
         urlimport.DISK_MIN = 0
         self.site.length = False

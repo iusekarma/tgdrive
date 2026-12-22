@@ -164,7 +164,7 @@ class LegacyTest(Base):
         conn.close()
         conn = db.connect(path)
         self.assertEqual(tuple(conn.execute("SELECT name, mode FROM drives").fetchone()), ("old", "legacy"))
-        self.assertEqual(conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0], 1)
+        self.assertEqual([tuple(r) for r in conn.execute("SELECT id, content_hash FROM nodes")], [("n1", None)])
         conn.execute("DELETE FROM drives")
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0], 0)   # cascade still works
         conn.close()
