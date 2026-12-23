@@ -677,6 +677,158 @@ class PackRewriteTest(StoreCase):
         self.assertEqual(len(await self.read(big)), CHUNK + 1)
 
 
+class CombineSmallTest(StoreCase):
+    """Small files stored before packing, each with a message of its own."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.old = {}   # name -> (id, data)
+
+    async def make(self, sizes, parent=None, prefix="s"):
+        """Uploaded with packing off; then it is turned on."""
+        self.store.pack_max_file = 0
+        for i, n in enumerate(sizes):
+            data = os.urandom(n)
+            self.old[f"{prefix}{i}"] = (await self.legacy_upload(f"{prefix}{i}", data, parent), data)
+        self.store.pack_max_file = 60_000
+        return [self.old[f"{prefix}{i}"][0] for i in range(len(sizes))]
+
+    def message(self, nid):
+        return self.rows(nid)[0]["message_id"]
+
+    def keys(self, ids):
+        return {n: self.store.file_key(self.drive, n) for n in ids}
+
+    async def check_all(self, but=()):
+        for nid, data in self.old.values():
+            if nid not in but:
+                self.assertEqual(await self.read(nid), data)
+
+    async def test_the_job_puts_them_together(self):
+        folder = self.store.mkdir(self.drive, None, "folder")
+        ids = await self.make((0, 10, 50_000, 60_000, 60_000, 60_000, 60_001))
+        inside = await self.make((20, 30), folder, "f")
+        big = await self.legacy_upload("big", os.urandom(CHUNK + 5))   # its last chunk is small; the file isn't
+        old = {self.message(n) for n in ids + inside}
+        groups = self.store.legacy_small(self.drive)
+        self.assertEqual(groups, [ids[:5], [ids[5], *inside]])
+        self.assertEqual(self.store.legacy_small(self.drive, [folder]), [inside])
+
+        jobs = Reformatter(self.store)
+        before = len(self.messages())
+        status = jobs.add(self.drive)
+        self.assertEqual((status["added"], status["total"]), (11, 11))
+        self.assertEqual(jobs.add(self.drive)["added"], 0)
+        await jobs.jobs[self.drive.id].task
+        status = jobs.status(self.drive)
+        self.assertEqual((status["state"], status["done"], status["skipped"], status["failed"]), ("done", 11, 0, 0))
+        self.assertEqual(len(self.messages()) - before, 2 + 1 + 2)   # two packs, the file just too big, the big one
+        self.assertEqual([len({self.message(n) for n in g}) for g in groups], [1, 1])
+        self.assertEqual(self.store.legacy_count(self.drive), 0)
+        await self.check_all()
+        self.assertEqual(len(await self.read(big)), CHUNK + 5)
+        self.assertEqual(await self.read(ids[2], 40_000, 40_010), self.old["s2"][1][40_000:40_010])
+
+        await self.store.backup()   # the old messages go, and nothing needed them
+        self.assertFalse(old & set(self.messages()))
+        await self.check_all()
+
+        # Deleting one leaves the others; the message goes with the last.
+        pack = self.message(ids[0])
+        for n in ids[:4]:
+            await self.store.delete(self.drive, n)
+        self.assertIn(pack, self.messages())
+        self.assertEqual(await self.read(ids[4]), self.old["s4"][1])
+        await self.store.delete(self.drive, ids[4])
+        self.assertNotIn(pack, self.messages())
+
+    async def test_groups_hold_only_so_many(self):
+        ids = await self.make([5] * 7)
+        with mock.patch.object(storage, "COMBINE_FILES", 3):
+            self.assertEqual(self.store.legacy_small(self.drive), [ids[:3], ids[3:6], ids[6:]])
+
+    async def test_with_packing_off_each_is_rewritten_alone(self):
+        ids = await self.make((10, 20))
+        self.store.pack_max_file = 0
+        self.assertEqual(self.store.legacy_small(self.drive), [])
+        jobs = Reformatter(self.store)
+        jobs.add(self.drive)
+        await jobs.jobs[self.drive.id].task
+        self.assertEqual(len({self.message(n) for n in ids}), 2)
+        self.assertEqual(self.store.legacy_count(self.drive), 0)
+
+    async def test_damaged_and_deleted_files(self):
+        ids = await self.make((100, 200, 300, 400))
+        damaged, gone, going, fine = ids
+        path = Path(self.blobs, f"{self.message(damaged)}.bin")
+        path.write_bytes(path.read_bytes()[:-1] + bytes([path.read_bytes()[-1] ^ 1]))
+        was = self.message(damaged)
+        jobs = Reformatter(self.store)
+        jobs.add(self.drive)
+        await self.store.delete(self.drive, gone)   # before its turn
+        real_put = self.transport.put
+
+        async def put(blob):
+            ref = await real_put(blob)
+            if self.store._chunk_row(going, 0) is not None:
+                await self.store.delete(self.drive, going)   # while it is sent
+            return ref
+
+        self.transport.put = put
+        await jobs.jobs[self.drive.id].task
+        status = jobs.status(self.drive)
+        self.assertEqual((status["state"], status["done"], status["failed"], status["skipped"]), ("done", 1, 1, 2))
+        self.assertEqual((self.rows(damaged)[0]["format"], self.message(damaged)), (1, was))
+        self.assertEqual(self.store.retired_count(), 1)
+        await self.check_all(but=(damaged, gone, going))
+
+        # All of them deleted while it is sent: nothing is left behind.
+        a, b = await self.make((5, 6), prefix="t")
+
+        async def put_all(blob):
+            ref = await real_put(blob)
+            await self.store.delete(self.drive, a)
+            await self.store.delete(self.drive, b)
+            return ref
+
+        self.transport.put = put_all
+        keys, before = self.keys([a, b]), set(self.messages()) - {self.message(a), self.message(b)}
+        self.assertEqual(await self.store.reformat_small(keys), (0, 0))
+        self.assertEqual(set(self.messages()), before)
+
+    async def test_a_failed_send_changes_nothing_and_is_tried_again(self):
+        ids = await self.make((10, 20, 30))
+        old = [self.message(n) for n in ids]
+        real_put = self.transport.put
+        self.transport.put = mock.AsyncMock(side_effect=RuntimeError("telegram is down"))
+        jobs = Reformatter(self.store)
+        jobs.add(self.drive)
+        await jobs.jobs[self.drive.id].task
+        status = jobs.status(self.drive)
+        self.assertEqual((status["state"], status["done"], status["left"]), ("paused", 0, 3))
+        self.assertEqual(([self.message(n) for n in ids], self.store.retired_count()), (old, 0))
+        self.transport.put = real_put
+        jobs.resume(self.drive)
+        await jobs.jobs[self.drive.id].task
+        self.assertEqual((jobs.status(self.drive)["state"], jobs.status(self.drive)["done"]), ("done", 3))
+        await self.check_all()
+
+    async def test_reading_one_leaves_it_for_the_job(self):
+        small, other = await self.make((1000, 60_001))
+        self.store.reformat_on_read = True
+        await self.check_all()
+        await asyncio.gather(*self.store._background)
+        self.assertEqual([self.rows(n)[0]["format"] for n in (small, other)], [1, 2])
+
+    async def test_what_was_cached_still_is(self):
+        self.store.blob_cache_bytes = 20 * CHUNK
+        ids = await self.make((1000, 2000))
+        await self.check_all()
+        self.assertEqual(await self.store.reformat_small(self.keys(ids)), (2, 0))
+        self.transport.stream = self.transport.get = None
+        await self.check_all()
+
+
 class ReformatJobTest(StoreCase):
     async def test_whole_drive(self):
         files = {name: os.urandom(n) for name, n in (("a", 2 * CHUNK), ("b", 100))}

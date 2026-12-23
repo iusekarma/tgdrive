@@ -267,6 +267,8 @@ function describe(what: NonNullable<DebugTransfer["what"]>, name: (id: string | 
       return `pack of ${files.length} small files: ${list(files)}`;
     case "rewrite pack":
       return `rewriting a pack of ${files.length}: ${list(files)}`;
+    case "combine":
+      return `rewriting ${files.length} small files into one message: ${list(files)}`;
     case "thumbnails":
       return `${what.count ?? "some"} thumbnails and previews`;
     case "snapshot":

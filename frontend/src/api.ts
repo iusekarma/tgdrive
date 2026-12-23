@@ -207,7 +207,7 @@ export type DebugTransfer = {
   size: number;
   done: number;
   what: {
-    kind: "chunk" | "pack" | "rewrite" | "rewrite pack" | "thumbnails" | "snapshot" | "snapshot part";
+    kind: "chunk" | "pack" | "rewrite" | "rewrite pack" | "combine" | "thumbnails" | "snapshot" | "snapshot part";
     node?: string;
     nodes?: string[];
     idx?: number;

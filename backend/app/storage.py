@@ -381,6 +381,12 @@ PIECE = 1024 * 1024
 REFORMAT_WAITING = 32
 REFORMAT_HELD = 2
 
+#: Small files put together in one message when rewritten: at most this many,
+#: so a group of tiny ones doesn't take minutes to fetch, and this many
+#: fetched at once.
+COMBINE_FILES = 100
+COMBINE_FETCHES = 3
+
 #: Rewritten messages whose former contents are remembered, for the debug panel.
 REPLACED_KEPT = 500
 
@@ -2171,6 +2177,35 @@ class Storage:
             params).fetchall()
         return [(r["node_id"], r["idx"]) for r in rows]
 
+    def _packs(self, size: int) -> bool:
+        """Whether a file of this size shares its message with others."""
+        return 0 < self.pack_max_file and size <= self.pack_max_file
+
+    def legacy_small(self, drive: Drive, node_ids: list[str] | None = None) -> list[list[str]]:
+        """The small files (up to pack_max_file) among legacy_chunks, in groups
+        that fit one message together: what reformat_small takes. Files of a
+        folder are kept together. Empty when small files aren't packed."""
+        if not self.pack_max_file:
+            return []
+        prefix, files, params = self._files_in(drive, node_ids)
+        rows = self.conn.execute(
+            f"{prefix}SELECT o.id, o.parent_id, c.size FROM chunks c JOIN nodes o ON o.id = c.node_id "
+            f"WHERE c.node_id IN (SELECT n.id {files}) AND {_LEGACY_ALONE} AND o.size <= {int(self.pack_max_file)} "
+            f"AND o.size <= o.chunk_size ORDER BY o.rowid", params).fetchall()
+        folders: dict[str | None, list[sqlite3.Row]] = {}
+        for r in rows:
+            folders.setdefault(r["parent_id"], []).append(r)
+        groups: list[list[str]] = []
+        total = 0
+        for r in (r for folder in folders.values() for r in folder):
+            sealed = crypto.sealed_size(2, r["size"])
+            if not groups or total + sealed > self._pack_limit or len(groups[-1]) >= COMBINE_FILES:
+                groups.append([])
+                total = 0
+            groups[-1].append(r["id"])
+            total += sealed
+        return groups
+
     def legacy_packs(self, drive: Drive, node_ids: list[str] | None = None) -> list[tuple[str, int]]:
         """(chat id, message id) of the packs holding a format 1 chunk of the
         given files (folders' contents included), or of any file in the drive."""
@@ -2443,6 +2478,90 @@ class Storage:
             log.debug("could not fetch %s %s ahead", kind, ref, exc_info=True)
             return None
 
+    async def fetch_small(self, node_ids: tuple[str, ...]) -> dict[tuple[str, int], bytes]:
+        """fetch_legacy for reformat_small: the files' messages, by where they
+        came from. Any that failed are missing."""
+        gate = asyncio.Semaphore(COMBINE_FETCHES)
+
+        async def fetch(node_id: str):
+            async with gate:
+                return await self.fetch_legacy("chunk", (node_id, 0))
+        return dict(got for got in await asyncio.gather(*map(fetch, node_ids)) if got is not None)
+
+    async def reformat_small(self, keys: dict[str, bytes],
+                             fetched: dict[tuple[str, int], bytes] | None = None,
+                             drive: Drive | None = None) -> tuple[int, int]:
+        """Rewrites small format 1 files that each have a message to themselves
+        (a group from legacy_small, with their keys) as format 2, together in
+        one new message: a pack, as if they were uploaded now. They move to it
+        in one transaction, and their old messages are retired. Returns
+        (rewritten, failed): failed ones didn't pass their integrity check and
+        stay where they are. Those deleted or rewritten meanwhile are neither.
+        `fetched` is what fetch_small returned. With `drive`, whose files they
+        are, they are studied too."""
+        fetched = fetched or {}
+        async with self._reformat_gate:
+            plan: list[tuple[sqlite3.Row, int]] = []   # the row as read, its new offset
+            parts: list[bytes] = []
+            offset = failed = 0
+            for node_id, key in keys.items():
+                row = self._chunk_row(node_id, 0)
+                if row is None or row["format"] != 1 or row["pack_offset"] is not None:
+                    continue
+                message = (row["chat_id"], row["message_id"])
+                blob = fetched.pop(message, None) or self._cached_blob((*message, 0))
+                if blob is None:
+                    try:
+                        blob = await self.transport.get(BlobRef(*message, row["file_id"]))
+                    except Exception:
+                        if self._chunk_row(node_id, 0) is None:
+                            continue   # deleted just now, and its message with it
+                        raise
+                try:
+                    data = await asyncio.to_thread(crypto.decrypt_chunk, key, node_id, 0, True, blob)
+                except crypto.BadKey:
+                    log.error("file %s failed its integrity check; left as it is", node_id)
+                    failed += 1
+                    continue
+                study = self.study(drive, node_id) if drive is not None else None
+                if study is not None:
+                    await study.feed(0, data, True)
+                sealed = await asyncio.to_thread(crypto.encrypt_segments, key, node_id, 0, True, data)
+                plan.append((row, offset))
+                parts.append(sealed)
+                offset += len(sealed)
+            if not plan:
+                return 0, failed
+            with labelled(kind="combine", nodes=[r["node_id"] for r, _ in plan]), prioritized(BACKGROUND):
+                ref = await self.transport.put(b"".join(parts))
+            moved: list[tuple[sqlite3.Row, int, bytes]] = []
+            with self.conn:
+                for (r, at), sealed in zip(plan, parts):
+                    old = (r["chat_id"], r["message_id"])
+                    if self.conn.execute(
+                            "UPDATE chunks SET chat_id = ?, message_id = ?, file_id = ?, pack_offset = ?, "
+                            "pack_length = ?, format = 2 WHERE node_id = ? AND idx = 0 AND chat_id = ? "
+                            "AND message_id = ? AND format = 1 AND pack_offset IS NULL",
+                            (ref.chat_id, ref.message_id, ref.file_id, at, len(sealed),
+                             r["node_id"], *old)).rowcount != 1:
+                        continue   # deleted while it was sent
+                    moved.append((r, at, sealed))
+                    if self._message_unused(old):
+                        self.conn.execute("INSERT INTO retired (chat_id, message_id, file_id) VALUES (?, ?, ?)",
+                                          (*old, r["file_id"]))
+            if not moved:
+                await self.discard([ref])
+                return 0, failed
+            cached = [(at, sealed) for r, at, sealed in moved if (r["chat_id"], r["message_id"], 0) in self._blobs]
+            for r, _, _ in moved:
+                self._note_replaced((r["chat_id"], r["message_id"]),
+                                    {"kind": "chunk", "nodes": [r["node_id"]], "idx": 0})
+            self._forget_blobs({(r["chat_id"], r["message_id"]) for r, _, _ in moved})
+            for at, sealed in cached:
+                self._remember_blob((ref.chat_id, ref.message_id, at), sealed)
+            self.on_change()
+            return len(moved), failed
+
     async def reformat_chunk(self, file_key: bytes, node_id: str, idx: int,
                              fetched: tuple[tuple[str, int], bytes] | None = None,
                              study: _Study | None = None) -> bool:
@@ -2476,7 +2595,10 @@ class Storage:
         the reader. They are sent one at a time, slower than they can be read:
         REFORMAT_HELD wait with their plaintext, the others only by name, and
         are taken from the chunk cache in their turn. One no longer there
-        stays as it is: it isn't downloaded again for this."""
+        stays as it is: it isn't downloaded again for this. So does a small
+        file: it is to share a message, which the rewrite job sees to."""
+        if row["idx"] == 0 and final and self._packs(row["size"]):
+            return
         key = (node_id, row["idx"])
         if not self.reformat_on_read or key in self._reformat_pending or len(self._reformat_pending) >= REFORMAT_WAITING:
             return

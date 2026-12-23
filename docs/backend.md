@@ -373,7 +373,8 @@ rewritten chunks are removed from disk too.
 
 Rewrites format 1 chunks as format 2 in new messages, so old files stream
 and seek like new ones. A chunk with a message to itself is rewritten on
-its own; small files sharing a message are rewritten a whole pack at once.
+its own; small files sharing a message are rewritten a whole pack at once;
+small files with a message each are put together in packs.
 
 - `reformat_chunk(file_key, id, idx)`: fetches the chunk (bypassing the
   chunk cache, so a drive's worth doesn't push out what people are reading),
@@ -397,6 +398,15 @@ its own; small files sharing a message are rewritten a whole pack at once.
   pack's files in one drive, which is all a drive open now can rewrite:
   files of a locked drive sharing the pack stay in format 1, in the new
   message, until a pass with their drive open.
+- `reformat_small(keys)`: small files stored before packing have a message
+  each. `legacy_small(drive, ids)` groups those up to `pack_max_file`,
+  folder by folder, into what fits one message (at most `COMBINE_FILES`),
+  and this seals a group as format 2 and sends it as one pack. Each file's
+  row moves in the same transaction, guarded on its old message, and the old
+  messages are retired. A file that fails its check stays where it is; one
+  deleted meanwhile is skipped, leaving its bytes unused in the pack. A
+  small file on its own in a selection is rewritten alone, and with
+  packing off they all are.
 - With `reformat_on_read` (`TGDRIVE_REFORMAT_ON_READ`, on by default),
   every format 1 chunk a reader fetched whole and checked is rewritten in
   the background (`_reformat_soon`), at no cost to the reader. A file read
@@ -408,6 +418,8 @@ its own; small files sharing a message are rewritten a whole pack at once.
   A chunk that was in the cache stays there under its new message. Only
   chunks someone read are rewritten, so a thumbnail can leave a file with
   both formats, which reads the same; the rewrite job does whole files.
+  Small files with a message of their own are left for the job, which puts
+  them together.
 - `legacy_count(drive)`, `legacy_chunks(drive, ids)` (chunks alone),
   `legacy_packs(drive, ids)`, `chunk_formats(drive, id)` and
   `chunk_totals(drive, ids)` say what is left, for a file, a selection

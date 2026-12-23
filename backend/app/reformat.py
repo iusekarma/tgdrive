@@ -1,8 +1,9 @@
 """Rewriting old (format 1) chunks in the current format, in the background.
 
 One job per drive, kept in memory. Its work is a queue of messages to
-rewrite: a chunk with a message to itself, or a pack of small files, which
-is rewritten whole. It holds the file keys it needs, so it carries on while
+rewrite: a chunk with a message to itself, a pack of small files, which is
+rewritten whole, or a group of small files with a message each, which are
+put together in one (Storage.reformat_small). It holds the file keys it needs, so it carries on while
 the drive is locked again; a restart forgets it, and asking again picks up
 from what is still in format 1, as each message is rewritten on its own.
 Messages are rewritten one at a time across all drives
@@ -33,8 +34,9 @@ log = logging.getLogger("tgdrive.reformat")
 class _Item:
     """One message to rewrite. For a chunk, `ref` is (node id, idx) and its
     key is in the job's `keys`; for a pack, `ref` is (chat id, message id)
-    and the keys of its files in this drive come with it."""
-    kind: str                       # 'chunk' | 'pack'
+    and the keys of its files in this drive come with it. For small files
+    to put together, `ref` is their node ids, and their keys come with it."""
+    kind: str                       # 'chunk' | 'pack' | 'small'
     ref: tuple
     pieces: int                     # format 1 chunks it covers
     keys: dict = field(default_factory=dict, compare=False, hash=False)
@@ -123,9 +125,18 @@ class Reformatter:
         if job is None or (not job.todo and not job.running):
             job = self.jobs[drive.id] = ReformatJob(drive)   # a finished one starts its counts over
         queued = {(item.kind, item.ref) for item in job.todo}
+        grouped = {node_id for item in job.todo if item.kind == "small" for node_id in item.ref}
         added = 0
+        for group in self.store.legacy_small(drive, node_ids):
+            group = [n for n in group if n not in grouped and ("chunk", (n, 0)) not in queued]
+            if len(group) < 2:
+                continue   # nothing to put it with: rewritten on its own below
+            grouped.update(group)
+            job.todo.append(_Item("small", tuple(group), len(group),
+                                  {n: self.store.file_key(drive, n) for n in group}))
+            added += len(group)
         for node_id, idx in chunks:
-            if ("chunk", (node_id, idx)) in queued:
+            if ("chunk", (node_id, idx)) in queued or node_id in grouped:
                 continue
             if node_id not in job.keys:
                 job.keys[node_id] = self.store.file_key(drive, node_id)
@@ -189,6 +200,10 @@ class Reformatter:
         if job.todo and not job.running and not self.held:
             job.task = asyncio.create_task(self._run(job))
 
+    def _fetch(self, item: _Item) -> asyncio.Task:
+        return asyncio.create_task(self.store.fetch_small(item.ref) if item.kind == "small"
+                                   else self.store.fetch_legacy(item.kind, item.ref))
+
     async def _do(self, job: ReformatJob, item: _Item, fetched=None) -> None:
         """Rewrites one item and counts what happened to its pieces."""
         if item.kind == "chunk":
@@ -206,14 +221,18 @@ class Reformatter:
             else:
                 job.skipped += 1
             return
-        rewritten, failed = await self.store.reformat_pack(item.ref, item.keys, fetched, job.drive)
+        if item.kind == "small":
+            rewritten, failed = await self.store.reformat_small(item.keys, fetched, job.drive)
+        else:
+            rewritten, failed = await self.store.reformat_pack(item.ref, item.keys, fetched, job.drive)
         job.done += rewritten
         job.failed += failed
         job.skipped += max(0, item.pieces - rewritten - failed)
 
     async def _run(self, job: ReformatJob) -> None:
         """One message is sent while the next is downloaded, so the two don't
-        take turns. Only one is fetched ahead, as each is held whole."""
+        take turns. Only one (or one group of small files) is fetched ahead,
+        as each is held whole."""
         ahead: tuple[_Item, asyncio.Task] | None = None
         last_send = 0.0
         counting = job_meter.set(job.meter)   # this task's reads and sends, and the fetches it starts
@@ -227,12 +246,12 @@ class Reformatter:
                         ahead[1].cancel()   # the queue changed under it
                         ahead = None
                     if ahead is None:
-                        ahead = (item, asyncio.create_task(self.store.fetch_legacy(item.kind, item.ref)))
+                        ahead = (item, self._fetch(item))
                     fetched = await ahead[1]
                     ahead = None
                     if len(job.todo) > 1:
                         nxt = job.todo[1]
-                        ahead = (nxt, asyncio.create_task(self.store.fetch_legacy(nxt.kind, nxt.ref)))
+                        ahead = (nxt, self._fetch(nxt))
                     # Telegram allows about 20 messages a minute to one chat.
                     pause = last_send + SEND_GAP - time.monotonic()
                     if pause > 0:
