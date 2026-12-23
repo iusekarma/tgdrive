@@ -12,7 +12,7 @@ import httpx
 
 from app import crypto, db
 from app.chunkcache import DiskCache
-from app import reformat
+from app import reformat, storage
 from app.reformat import Reformatter
 from app.storage import Storage, StorageError
 from app.transport import BlobRef
@@ -457,6 +457,59 @@ class ReformatTest(StoreCase):
         await asyncio.gather(*self.store._background)
         self.assertEqual([r["format"] for r in self.rows(nid)], [2, 2])
         self.assertEqual(self.store.retired_count(), 2)
+
+    async def test_looking_into_an_old_chunk_fetches_only_that_chunk(self):
+        # As a browser does for a video's thumbnail: asks for all of it, takes a little, hangs up.
+        data = os.urandom(4 * CHUNK)
+        nid = await self.legacy_upload("f", data)
+        self.store.blob_cache_bytes = 10 * CHUNK
+        messages = [r["message_id"] for r in self.rows(nid)]
+        asked = []
+        real_stream = self.transport.stream
+
+        async def stream(ref, start, end):
+            asked.append(ref.message_id)
+            async for piece in real_stream(ref, start, end):
+                yield piece
+
+        self.transport.stream = stream
+        with mock.patch.object(storage, "PIECE", 1000), mock.patch.object(storage, "READ_AHEAD_AFTER", CHUNK // 2):
+            reader = self.store.download(self.drive, nid)
+            self.assertEqual(await anext(reader), data[:1000])
+            await reader.aclose()
+            await asyncio.sleep(0.05)
+            self.assertEqual(asked, messages[:1])
+            self.assertEqual(await self.read(nid), data)   # one that reads on still gets all of it, once
+        self.assertEqual(sorted(asked), sorted(messages))
+
+    async def test_every_old_chunk_read_is_rewritten_however_slow_sending_is(self):
+        data = os.urandom(6 * CHUNK)
+        nid = await self.legacy_upload("f", data)
+        old = [r["message_id"] for r in self.rows(nid)]
+        self.store.blob_cache_bytes = 20 * CHUNK
+        self.store.reformat_on_read = True
+        real_put, go = self.transport.put, asyncio.Event()
+
+        async def put(blob):
+            await go.wait()
+            return await real_put(blob)
+
+        self.transport.put = put
+        self.assertEqual(await self.read(nid), data)
+        self.assertLessEqual(self.store._reformat_held, storage.REFORMAT_HELD)
+        go.set()
+        await asyncio.gather(*self.store._background)
+        self.assertEqual({r["format"] for r in self.rows(nid)}, {2})
+        self.assertEqual((self.store._reformat_held, self.store._reformat_pending), (0, set()))
+
+        # What was in the cache still is, under the new messages.
+        self.transport.stream = self.transport.get = None
+        self.assertEqual(await self.read(nid), data)
+
+        # And the debug panel can still say what the old messages were.
+        chat = self.rows(nid)[0]["chat_id"]
+        self.assertEqual(self.store.describe_messages({(chat, old[3])})[(chat, old[3])],
+                         {"kind": "chunk", "nodes": [nid], "idx": 3})
 
     async def test_file_deleted_while_its_chunk_is_sent(self):
         data = os.urandom(CHUNK)

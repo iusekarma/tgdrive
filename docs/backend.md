@@ -327,7 +327,9 @@ being saved, a video playing), and from then on the chunk after the one it
 is reading is fetched whole alongside it into the chunk cache, one chunk
 ahead: the two downloads from Telegram overlap, and reaching the next chunk
 means taking what has already come rather than starting a new request.
-Nothing is fetched ahead when the cache couldn't hold two chunks; the
+What counts is what the reader took: a format 1 chunk arrives whole, but is
+handed over `PIECE` (1 MiB) at a time, so looking into one doesn't bring the
+next. Nothing is fetched ahead when the cache couldn't hold two chunks; the
 reader then still keeps its window size from chunk to chunk (`_Window`)
 instead of starting again at 512 KiB. A download stopped early leaves at
 most the one chunk ahead fetched, which lands in the cache.
@@ -399,7 +401,13 @@ its own; small files sharing a message are rewritten a whole pack at once.
   every format 1 chunk a reader fetched whole and checked is rewritten in
   the background (`_reformat_soon`), at no cost to the reader. A file read
   from a format 1 pack has its whole pack rewritten (`_reformat_pack_soon`),
-  which fetches the pack once more. At most two wait at once.
+  which fetches the pack once more; at most two packs wait. Chunks are sent
+  one at a time: up to `REFORMAT_WAITING` wait, `REFORMAT_HELD` of them with
+  their plaintext in memory, the rest taken from the chunk cache in their
+  turn (one evicted by then stays in format 1; it isn't downloaded again).
+  A chunk that was in the cache stays there under its new message. Only
+  chunks someone read are rewritten, so a thumbnail can leave a file with
+  both formats, which reads the same; the rewrite job does whole files.
 - `legacy_count(drive)`, `legacy_chunks(drive, ids)` (chunks alone),
   `legacy_packs(drive, ids)`, `chunk_formats(drive, id)` and
   `chunk_totals(drive, ids)` say what is left, for a file, a selection

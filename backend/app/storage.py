@@ -371,6 +371,19 @@ RANGE_WINDOW_MAX = 8 * 1024 * 1024
 #: waste the chunk ahead.
 READ_AHEAD_AFTER = 4 * 1024 * 1024
 
+#: A format 1 chunk, which arrives whole, is handed to its reader in pieces
+#: of this size, so that how far the reader really got can be told.
+PIECE = 1024 * 1024
+
+#: Chunks read and waiting to be rewritten (see _reformat_soon), and how many
+#: of those are held in memory decrypted; the rest are taken from the chunk
+#: cache when their turn comes.
+REFORMAT_WAITING = 32
+REFORMAT_HELD = 2
+
+#: Rewritten messages whose former contents are remembered, for the debug panel.
+REPLACED_KEPT = 500
+
 
 class _Window:
     """How much a ranged read asks for next, carried from one chunk to the
@@ -630,6 +643,10 @@ class Storage:
         self._head_fetches: dict[tuple[str, int, int], asyncio.Future[bytes]] = {}
         self.reformat_on_read = reformat_on_read
         self._reformat_gate = asyncio.Semaphore(1)   # one chunk rewritten at a time
+        self._reformat_turn = asyncio.Semaphore(1)   # chunks read, rewritten in the order they were
+        self._reformat_held = 0                      # those waiting with their plaintext in memory
+        #: What messages held before they were rewritten, as describe_messages has it.
+        self._replaced: OrderedDict[tuple[str, int], dict] = OrderedDict()
         self._reformat_pending: set[tuple] = set()   # (node id, idx) or ("pack", chat, message), queued by reads
         self._background: set[asyncio.Task] = set()
         self.pack_dir = pack_dir
@@ -1717,11 +1734,13 @@ class Storage:
                     drive, file_key, node_id, idx, idx == count - 1,
                     max(start - base, 0), min(end - base, cs), window)) as pieces:
                 async for piece in pieces:
+                    yield piece
+                    # Counted once the reader is back for more: what it was
+                    # handed and never took doesn't mean it is reading on.
                     read += len(piece)
                     if ahead <= idx < last and read >= READ_AHEAD_AFTER:
                         ahead = idx + 1
                         self._read_ahead(node_id, ahead)
-                    yield piece
 
     def _chunk_row(self, node_id: str, idx: int) -> sqlite3.Row | None:
         return self.conn.execute(
@@ -1781,7 +1800,8 @@ class Storage:
                 self._reformat_pack_soon(drive, (ref.chat_id, ref.message_id))
             else:
                 self._reformat_soon(file_key, node_id, row, final, data)
-            yield data[lo:hi]
+            for at in range(lo, max(hi, lo + 1), PIECE):   # an empty chunk is one empty piece
+                yield data[at:min(at + PIECE, hi)]
             return
 
         seg_size, stride = crypto.SEGMENT_SIZE, crypto.SEGMENT_STRIDE
@@ -2371,6 +2391,8 @@ class Storage:
                 (str(chat_id), message_id)).fetchone()[0]
             if thumbs:
                 out[(chat_id, message_id)] = {"kind": "thumbnails", "count": thumbs}
+            elif (str(chat_id), message_id) in self._replaced:   # rewritten since it was read
+                out[(chat_id, message_id)] = self._replaced[(str(chat_id), message_id)]
         return out
 
     def describe_nodes(self, drives: list[Drive], node_ids: set[str]) -> dict[str, dict]:
@@ -2451,18 +2473,33 @@ class Storage:
     def _reformat_soon(self, file_key: bytes, node_id: str, row: sqlite3.Row, final: bool, data: bytes) -> None:
         """With reformat_on_read: a format 1 chunk was just read and checked,
         so its plaintext is here; rewrite it in the background, at no cost to
-        the reader. At most two wait at once, as each holds a whole chunk."""
+        the reader. They are sent one at a time, slower than they can be read:
+        REFORMAT_HELD wait with their plaintext, the others only by name, and
+        are taken from the chunk cache in their turn. One no longer there
+        stays as it is: it isn't downloaded again for this."""
         key = (node_id, row["idx"])
-        if not self.reformat_on_read or key in self._reformat_pending or len(self._reformat_pending) >= 2:
+        if not self.reformat_on_read or key in self._reformat_pending or len(self._reformat_pending) >= REFORMAT_WAITING:
             return
         self._reformat_pending.add(key)
+        held = data if self._reformat_held < REFORMAT_HELD else None
+        holds = held is not None
+        self._reformat_held += holds
 
         async def run():
             try:
-                await self._replace_chunk(file_key, node_id, row, final, data)
+                async with self._reformat_turn:
+                    plain = held
+                    if plain is None:
+                        blob = self._cached_blob((row["chat_id"], row["message_id"], 0))
+                        if blob is None:
+                            return
+                        plain = await asyncio.to_thread(
+                            crypto.decrypt_chunk, file_key, node_id, row["idx"], final, blob)
+                    await self._replace_chunk(file_key, node_id, row, final, plain)
             except Exception:
                 log.warning("could not rewrite chunk %d of %s in the new format", row["idx"], node_id, exc_info=True)
             finally:
+                self._reformat_held -= holds
                 self._reformat_pending.discard(key)
         task = asyncio.create_task(run())
         self._background.add(task)
@@ -2494,16 +2531,26 @@ class Storage:
             if not swapped:   # deleted while it was sent
                 await self.discard([ref])
                 return False
+            self._note_replaced(old, {"kind": "chunk", "nodes": [node_id], "idx": row["idx"]})
+            cached = (*old, 0) in self._blobs
             self._forget_blobs({old})
+            if cached:   # whoever is reading around in it needn't download it again
+                self._remember_blob((ref.chat_id, ref.message_id, 0), blob)
             self.on_change()
             return True
+
+    def _note_replaced(self, message: tuple[str, int], what: dict) -> None:
+        self._replaced[message] = what
+        while len(self._replaced) > REPLACED_KEPT:
+            self._replaced.popitem(last=False)
 
     def _reformat_pack_soon(self, drive: Drive, pack: tuple[str, int]) -> None:
         """With reformat_on_read: a file in a format 1 pack was just read, so
         rewrite its whole pack in the background. Unlike a chunk read whole,
         the pack itself has to be fetched for that."""
         key = ("pack", *pack)
-        if not self.reformat_on_read or key in self._reformat_pending or len(self._reformat_pending) >= 2:
+        if (not self.reformat_on_read or key in self._reformat_pending
+                or sum(k[0] == "pack" for k in self._reformat_pending) >= 2):
             return
         keys, _ = self.pack_keys(drive, pack)
         self._reformat_pending.add(key)
@@ -2590,6 +2637,8 @@ class Storage:
             if not moved:   # every file in it was deleted while it was sent
                 await self.discard([ref])
                 return 0, failed
+            self._note_replaced(pack, {"kind": "pack" if len(rows) > 1 else "chunk",
+                                       "nodes": [r["node_id"] for r in rows[:50]], "idx": rows[0]["idx"]})
             self._forget_blobs({pack})
             self.on_change()
             return rewritten, failed
