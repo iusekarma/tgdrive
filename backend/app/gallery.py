@@ -66,6 +66,8 @@ class Item:
     hidden: bool = False
     #: Not dated by when it was taken, and not read for a date yet.
     undated: bool = False
+    #: A video with a preview sheet.
+    sheet: bool = False
 
 
 def _taken(text: str) -> int | None:
@@ -129,7 +131,8 @@ class Gallery:
                     elif isinstance(info.get("modified"), int):
                         at, source = info["modified"], "modified"
                 items.append(Item(r["id"], kind, at, source, r["parent_id"], hidden,
-                                  source != "taken" and not info.get("dated")))
+                                  source != "taken" and not info.get("dated"),
+                                  kind == "video" and (info.get("sheets") or {}).get("levels", 0) > 0))
         items.sort(key=lambda i: (-i.at, i.id))
         return items
 

@@ -20,6 +20,10 @@ ARG FFMPEG=false
 # MB. TGDRIVE_TORRENTS=true in the .env next to compose.yaml, or
 # --build-arg ARIA2=true.
 ARG ARIA2=false
+# What searching photos by what is in them runs on (see TGDRIVE_VISION): about
+# 150 MB. TGDRIVE_VISION=true in the .env next to compose.yaml, or
+# --build-arg VISION=true. The model itself is downloaded from the web UI.
+ARG VISION=false
 RUN packages=""; \
     if [ "$FFMPEG" = "true" ]; then packages="$packages ffmpeg"; fi; \
     if [ "$ARIA2" = "true" ]; then packages="$packages aria2"; fi; \
@@ -30,13 +34,18 @@ RUN packages=""; \
     fi
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
-COPY backend/requirements.txt .
-RUN pip install -r requirements.txt
+COPY backend/requirements.txt backend/requirements-search.txt ./
+# uv and its download cache are only mounted for this step, so neither ends up
+# in the image. Bytecode is compiled here because the server cannot save it
+# later (PYTHONDONTWRITEBYTECODE), which would slow down every start.
+RUN --mount=from=ghcr.io/astral-sh/uv:0.14.0,source=/uv,target=/bin/uv \
+    --mount=type=cache,target=/root/.cache/uv \
+    set -e; export UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1; \
+    uv pip install --system -r requirements.txt; \
+    if [ "$VISION" = "true" ]; then uv pip install --system -r requirements-search.txt; fi
 
 COPY backend/app ./app
 COPY --from=ui /src/dist ./static

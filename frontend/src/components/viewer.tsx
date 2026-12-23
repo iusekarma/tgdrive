@@ -1,7 +1,7 @@
 import { useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   BookImage, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, GalleryThumbnails, Download, File as FileIcon, FileArchive, FileText, Film, Folder, Image as ImageIcon, Images, Info, List,
-  Lock, Maximize, Minimize, Music, Play, RectangleVertical, Rows2, Scaling, Star, StretchHorizontal, Trash2, X, type LucideIcon,
+  Lock, Maximize, Minimize, Music, Play, RectangleVertical, Rows2, Scaling, ScanSearch, Star, StretchHorizontal, Trash2, X, type LucideIcon,
 } from "lucide-react";
 import {
   useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
@@ -226,12 +226,14 @@ function VideoPreview({
   drive,
   entry,
   url,
+  from,
   subtitles,
   learn,
 }: {
   drive: string;
   entry: Entry;
   url: string;
+  from?: number;
   subtitles: SubtitleFile[];
   learn: (info: FileInfo) => void;
 }) {
@@ -276,6 +278,7 @@ function VideoPreview({
     <VideoPlayer
       source={{ url, size: entry.size }}
       name={entry.name}
+      from={from}
       subtitles={subtitles}
       focus
       frameAt={sheets ? (time) => frameAt(drive, entry.id, sheets, time / sheets.span) : undefined}
@@ -1706,6 +1709,7 @@ function AudioPreview({ drive, entry, url, learn }: {
 function Stage({
   drive,
   entry,
+  from,
   subtitles,
   pager,
   idle,
@@ -1713,6 +1717,8 @@ function Stage({
 }: {
   drive: string;
   entry: Entry;
+  /** Where a video starts, in seconds. */
+  from?: number;
   subtitles: SubtitleFile[];
   pager: RefObject<Pager | null>;
   idle: boolean;
@@ -1781,7 +1787,7 @@ function Stage({
       />
     );
   }
-  if (kind === "video") return <VideoPreview drive={drive} entry={entry} url={inlineUrl} subtitles={subtitles} learn={learn} />;
+  if (kind === "video") return <VideoPreview drive={drive} entry={entry} url={inlineUrl} from={from} subtitles={subtitles} learn={learn} />;
   if (kind === "audio") return <AudioPreview drive={drive} entry={entry} url={inlineUrl} learn={learn} />;
   if (kind === "pdf") {
     if (file.failed) return <Unplayable what="PDF" />;
@@ -1957,6 +1963,8 @@ export function Viewer({
   onClose,
   onStar,
   onTrash,
+  onSimilar,
+  startOf,
 }: {
   drive: string;
   entries: Entry[];
@@ -1969,6 +1977,10 @@ export function Viewer({
   onStar?: (entry: Entry, starred: boolean) => Promise<boolean>;
   /** Given, a Trash button (and Delete) moves the file on screen to the trash; true once it is there. */
   onTrash?: (entry: Entry) => Promise<boolean>;
+  /** Given, a button finds photos and videos that look like the file on screen. */
+  onSimilar?: (entry: Entry) => void;
+  /** Where to start a video, in seconds, if not at its start. */
+  startOf?: (entry: Entry) => number | undefined;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [entry, setEntry] = useState(start);
@@ -2128,6 +2140,11 @@ export function Viewer({
             <GalleryThumbnails size={18} />
           </button>
         )}
+        {onSimilar && (kind === "image" || kind === "video") && (
+          <button type="button" onClick={() => onSimilar(entry)} aria-label="Find similar" title="Find similar" className={DARK_BUTTON}>
+            <ScanSearch size={18} />
+          </button>
+        )}
         {onStar && (
           <button
             type="button"
@@ -2186,6 +2203,7 @@ export function Viewer({
             key={entry.id}
             drive={drive}
             entry={entry}
+            from={startOf?.(entry)}
             subtitles={subtitles}
             pager={pager}
             idle={idle}

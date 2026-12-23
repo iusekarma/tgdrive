@@ -403,6 +403,8 @@ export interface VideoPlayerProps {
   onTimeUpdate?: (video: HTMLVideoElement) => void;
   /** The frame of the video's preview sheet nearest a time, to show over the seek bar. */
   frameAt?: (time: number) => Frame | null;
+  /** Where to start, in seconds. */
+  from?: number;
 }
 
 /** Fills the space it's given from the start, so nothing jumps once the video's size is known. */
@@ -411,7 +413,7 @@ export function VideoPlayer(props: VideoPlayerProps) {
   const [mode, setMode] = useState<Mode>(stream ? "stream" : "engine");
   const [failed, setFailed] = useState(false);
   // What was playing when one way of playing failed is where the next starts.
-  const resume = useRef(0);
+  const resume = useRef(props.from ?? 0);
   const giveUp = useCallback((time: number) => {
     resume.current = time;
     setMode((m) => {

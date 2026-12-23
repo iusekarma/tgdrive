@@ -687,6 +687,41 @@ with `DriveKeys.seal_album`. `albums()` counts only what the index has, so
 items in the trash aren't counted; the cover is the one chosen, else the
 newest.
 
+## vision/
+
+Searching photos and videos by what is in them. A CLIP model turns pictures
+and words into vectors that are close when they mean the same. It is optional
+(`TGDRIVE_VISION`, and the packages in `requirements-search.txt`), and off in
+each drive until turned on (`vision_drives`). One model is used for the whole
+server (`vision`), as vectors of different models can't be compared.
+
+- **`models.py`**: `CATALOG`, the models offered, the first one recommended.
+  Each is pinned to a revision with the size and SHA-256 of its files, so what
+  is run is what was tested. `Models.download` resumes a part file, checks the
+  sum, and only then moves the file into place.
+- **`worker.py`** runs the model in a process of its own, started for the first
+  request and ended after two idle minutes, so its memory (about 0.5 to 1 GB) is
+  only used while needed and running out of it doesn't take the server along.
+  It imports nothing of the app and gets none of its settings or secrets:
+  `client.py` starts it without the `TG_*` and `TGDRIVE_*` variables and sends
+  it pictures over a pipe.
+- **`search.py`**: `VisionSearch`, and `VectorScanner`, the background job
+  (a `TagScanner`, so it pauses, resumes and is held as the others are).
+
+**What is looked at.** A photo's thumbnail; one without gets it first, as when
+it is shown. For a video, its thumbnail and each frame of its first preview
+sheet, so a search says where in the video it is. Files already in the drive
+are queued, newest first, when it is turned on, and so is whatever is still
+missing when a drive is opened. `nudge()` does so 45 s after something new: an
+upload, a thumbnail or a video's previews. A video with neither thumbnail nor
+previews is `blank` until a browser or ffmpeg makes one.
+
+**Searching.** `find()` opens the drive's vectors into memory (dropped when the
+drive is locked, or after 10 minutes) and compares all of them; no index is
+needed for the tens of thousands of files a drive has. Matches below the
+model's floor, or far below the best one, are left out. What the gallery's
+other filters leave out is left out here too.
+
 ## passing.py
 
 Reads new files as their chunks pass through on the way to Telegram, so
@@ -1496,6 +1531,7 @@ runs against `LocalTransport` in a temporary folder.
 | `test_api.py` | The HTTP API end to end with FastAPI's `TestClient`: files and folders, locking, cookies and errors, drive passwords, rename, resumable upload, thumbnails, search, zip downloads (read back with `zipfile`, ZIP64 included), admin-password setup, static UI serving, another server's snapshot (shown by `/api/snapshot`, loaded at the next startup, or kept out while changes here are unsaved) |
 | `test_parallel.py` | Send slots handed out by priority, a shared flood wait, uploads read while chunks are sent (several at once, out of order, resumed past those stored), packs sent in the background, and reading on into the next chunk |
 | `test_hashing.py` | One whole read of a stored file learning its hash, date, details and thumbnail (a plain read, a thumbnail, a rewrite of its old chunks), nothing from part of a file, what is known kept; the hashing job: twins, trash, damaged and deleted files, stopping part-way; duplicates grouped, the last copy never trashed; folders with files in common paired, merged and put back; the API |
+| `test_vision.py` | Searching by content: from choosing a model to a search, new files, filters, similar photos, a video's moment, sealed vectors, another model, restarts, a model that stops; model downloads (cut off, resumed, changed files refused, cancelled); the worker process |
 | `test_duplicates.py` | Copies posted by sends that seemed to fail (a lost answer, a gateway error, every try failing) found and deleted, others' messages left alone, nothing looked into when the connection never opened; a check during a backup not taking its new snapshot for another server's, and only a newer pin counting |
 | `test_tasks.py` | The one list of tasks: browser uploads (cancel, to the front), a failed download (retry, dismiss), tasks in a locked drive hidden; holding background work (held sends wait, others pass; tag reading waits) |
 | `test_restart.py` | Restarts: a resumable upload carries on (chunks out of order, every chunk stored, a changed chunk size), a job's upload is its own; link downloads carry on from what is stored and from the `.part` file, with their cookies, failed ones stay failed, cancelled ones go; torrents carry on storing and downloading; snapshots leave jobs out |

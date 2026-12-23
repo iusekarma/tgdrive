@@ -171,7 +171,7 @@ class TagScanner:
             except Exception as e:
                 log.warning("could not read %s (%s)", node_id, type(self).__name__, exc_info=True)
                 job.todo.appendleft(node_id)   # first again, for resume
-                job.error = f"Telegram didn't send the {self.noun}: {e}"
+                job.error = self.failure(e)
                 job.paused = True
                 return
             finally:
@@ -186,6 +186,10 @@ class TagScanner:
                 job.failed += 1
             else:
                 job.skipped += 1
+
+    def failure(self, error: Exception) -> str:
+        """Why the job stopped, for people."""
+        return f"Telegram didn't send the {self.noun}: {error}"
 
     async def read(self, drive: Drive, node_id: str, again: bool = False) -> str:
         """Reads one song's tags and saves them: "done", "skipped" (gone, or

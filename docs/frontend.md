@@ -52,9 +52,10 @@ invalidation refreshes everything affected:
 | `["drives"]` | `GET /drives` | Drives created, renamed, deleted, locked, password changed |
 | `["nodes", drive, parent]` | One folder listing | Any change in that drive (`["nodes", drive]` prefix) |
 | `["nodes", drive, "search", q, scope, fuzzy]` | Search results | Same prefix, so results refresh with the folder |
-| `["nodes", drive, "gallery", kind, album, folder, starred, oldestFirst, q]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
+| `["nodes", drive, "gallery", kind, album, folder, starred, oldestFirst, q, fuzzy, byContent, like]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
 | `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
 | `["dates", drive]` | `GET /gallery/dates`: the date-reading job, and how many files are undated | Polled every 1.5 s while it runs, every 10 s while the timeline has undated files |
+| `["vision"]`, `["vision", drive]` | `GET /vision` and `/drives/{name}/vision` (`useContentSearch`) | Polled every 1 s while a model downloads, every 2 s while files are looked at |
 | `["nodes", drive, "albums", ...]` | `GET /albums`, and one album | Same prefix; and after adding to or taking out of an album |
 | `["nodes", drive, "starred"]` | `GET /drives/{name}/starred` | Same prefix, so starring, renaming or moving anything refreshes it |
 | `["info", drive, id]` | A file's details | Never refetched (`staleTime: Infinity`); updated in place by whatever learns more |
@@ -408,8 +409,9 @@ Tasks in locked drives are only counted.
 `/d/:drive/duplicates`, from **Duplicate files** in the drive's menu: files
 with the same contents, in groups (`["nodes", drive, "duplicates", limit]`, so
 any change to the drive's files refreshes it). Copies are selected one by one,
-or all but the oldest or newest of each group shown, and moved to the trash,
-with Undo. The last copy in a group can't be selected, and the server refuses
+or all but the oldest or newest of each group shown, or only the extras in the
+same folder (the oldest in each folder stays, so copies in different folders are
+left alone), and moved to the trash, with Undo. The last copy in a group can't be selected, and the server refuses
 to trash it too. When files that could be copies have no hash yet, a note
 says so and opens `HashDialog`; copies show as they are hashed.
 
@@ -459,6 +461,14 @@ The search box in the top bar (`/` focuses it) narrows the timeline, a folder or
 to what matches (`q` on `GET /gallery`), still by date and with the other filters. As
 in the file browser, the search lives in the URL (`?q=`), debounced by 250 ms; the last
 results stay up while the next load.
+
+The button in the search box searches by what is in the photos instead
+(`?by=content`, `content` on `GET /gallery`), and **Find similar**, in the viewer and
+in the selection menu, by a file (`?like=<id>`). Both show one section, best match
+first, and a video opens at the moment found (`startOf`). `ContentSearchDialog`
+(`components/ContentSearch.tsx`) opens when it isn't set up yet, and from the
+**⋯** menu: choosing and downloading the model, turning it on in the drive, how far it
+is, changing the model, previews for videos with no picture, and turning it off.
 
 A click opens the viewer over everything loaded, with Star (`s`) and Move to
 trash (Delete) for the file on screen (`onStar`, `onTrash`, passed by the gallery

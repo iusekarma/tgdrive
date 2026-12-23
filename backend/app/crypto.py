@@ -360,6 +360,15 @@ def decrypt_sheet(file_key: bytes, node_id: str, level: int, part: int, blob: by
     return _open(file_key, blob, _sheet_aad(node_id, level, part))
 
 
+def encrypt_vectors(file_key: bytes, node_id: str, data: bytes) -> bytes:
+    """What a model made of the file's pictures, to search by (see vision/search.py)."""
+    return _seal(file_key, data, b"tgdrive/vectors|" + node_id.encode())
+
+
+def decrypt_vectors(file_key: bytes, node_id: str, blob: bytes) -> bytes:
+    return _open(file_key, blob, b"tgdrive/vectors|" + node_id.encode())
+
+
 # --- file details -----------------------------------------------------------
 
 def encrypt_info(file_key: bytes, node_id: str, data: bytes) -> bytes:

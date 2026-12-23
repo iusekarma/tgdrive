@@ -434,6 +434,8 @@ class ServerSheets:
         self._current: tuple[_Job, asyncio.Task] | None = None
         #: Background work is held (see Tasks): none starts; the one working goes on.
         self.held = False
+        #: Called with the drive when a video in it got its first sheet.
+        self.on_made: Callable[[Drive], None] = lambda drive: None
 
     def hold(self, held: bool) -> None:
         self.held = held
@@ -698,3 +700,5 @@ class ServerSheets:
                     await store.set_sheet(drive, node_id, level, part, _png(sheet))
                 plan["levels"] = level + 1
                 store.set_info(drive, node_id, {"sheets": dict(plan)})
+                if level == 0:
+                    self.on_made(drive)

@@ -8,6 +8,8 @@ services:
         FFMPEG: ${TGDRIVE_FFMPEG:-false}
         # TGDRIVE_TORRENTS=true puts aria2c in the image, for torrents.
         ARIA2: ${TGDRIVE_TORRENTS:-false}
+        # TGDRIVE_VISION=true puts in what searching photos by content needs.
+        VISION: ${TGDRIVE_VISION:-false}
     image: tgdrive:latest
     container_name: tgdrive
     restart: unless-stopped
@@ -36,7 +38,8 @@ services:
       # from the snapshot pinned in the Telegram channel.
       - ./backend/data:/data
       # Thumbnails, cached. Disposable once sent to the channel (within a
-      # minute or so); capped by TGDRIVE_THUMB_CACHE_MB.
+      # minute or so); capped by TGDRIVE_THUMB_CACHE_MB. Also the model photos
+      # are searched with, if one is used: downloaded again from the web UI.
       - tgdrive-cache:/cache
 
     # On stop the server uploads a last database snapshot to Telegram.

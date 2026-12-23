@@ -196,6 +196,17 @@ function FileDuplicates({
     );
   }
 
+  /** Copies in the same folder as an older one. The oldest in each folder stays, so copies in different folders do too. */
+  const sameFolder = groups.flatMap((g) => {
+    const seen = new Set<string | undefined>();
+    return g.entries.filter((e) => {
+      const parent = e.path.at(-1)?.id;
+      if (seen.has(parent)) return true;
+      seen.add(parent);
+      return false;
+    });
+  });
+
   /** With copies from the whole drive shown: selects those in the folder, or those outside it. One of
    * each stays, so where every copy is in the folder, that is the first uploaded. */
   function selectWhere(where: "here" | "elsewhere") {
@@ -256,6 +267,18 @@ function FileDuplicates({
               <p className="min-w-0 flex-1 basis-64 text-sm text-muted">
                 {files(d.copies)} could go with one copy of each kept, freeing {formatSize(d.wasted)}.
               </p>
+              <Button
+                size="sm"
+                disabled={sameFolder.length === 0}
+                title={
+                  sameFolder.length === 0
+                    ? "None of the files shown have a copy in the same folder"
+                    : "Keeps the oldest copy in each folder. Copies in different folders are not selected."
+                }
+                onClick={() => setSelected(new Set(sameFolder.map((e) => e.id)))}
+              >
+                Select extras in the same folder
+              </Button>
               {scope.elsewhere ? (
                 <>
                   <Button size="sm" className="max-w-full" onClick={() => selectWhere("here")}>

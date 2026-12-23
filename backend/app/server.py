@@ -55,6 +55,9 @@ from .tasks import Tasks
 from .torrents import MAX_TORRENT_FILE, Aria2, TorrentError, Torrents, find_magnets
 from .urlimport import PasteError, UrlImports, parse_paste
 from .videosheets import FFmpeg, ServerSheets, clear_local
+from .vision.client import Worker, WorkerError
+from .vision.models import Models
+from .vision.search import VisionSearch
 from .webdav import router as webdav_router
 from .zipstream import Member, ZipStream
 
@@ -317,6 +320,14 @@ class DatesStart(BaseModel):
 
 class AlbumItems(BaseModel):
     ids: list[str] = Field(min_length=1, max_length=100_000)
+
+
+class VisionModel(BaseModel):
+    model: str = Field(max_length=64)
+
+
+class VisionDrive(BaseModel):
+    enabled: bool
 
 
 class NodeRename(BaseModel):
@@ -596,6 +607,7 @@ def _uploaded(request: Request, drive: Drive, entry: Entry) -> None:
     sheets: ServerSheets | None = request.app.state.server_sheets
     if sheets is not None:
         sheets.after_upload(drive, entry)
+    request.app.state.vision.nudge(drive)
 
 
 def _discard_later(request: Request, refs: list[BlobRef]) -> None:
@@ -758,9 +770,11 @@ async def unlock_drive(name: str, body: Unlock, request: Request, session: Sessi
 
 
 @router.post("/drives/{name}/lock")
-async def lock_drive(name: str, session: Session | None = Depends(get_session)):
+async def lock_drive(name: str, request: Request, session: Session | None = Depends(get_session)):
     if session:
-        session.drives.pop(name, None)
+        drive = session.drives.pop(name, None)
+        if drive is not None:
+            request.app.state.vision.forget(drive.id)   # opened again if another device searches it
     return Response(status_code=204)
 
 
@@ -865,6 +879,7 @@ async def delete_drive(name: str, body: Unlock, request: Request, session: Sessi
     request.app.state.music_access.forget_drive(drive.id)
     request.app.state.dates.cancel(drive)
     request.app.state.hashes.cancel(drive)
+    request.app.state.vision.cancel(drive)
     _changed(request)
     return Response(status_code=204)
 
@@ -995,13 +1010,19 @@ async def get_gallery(request: Request) -> Gallery:
     return request.app.state.gallery
 
 
+async def get_vision(request: Request) -> VisionSearch:
+    return request.app.state.vision
+
+
 @router.get("/drives/{name}/gallery")
 async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] = None,
                   album: str | None = None, folder: str | None = None, starred: bool = False,
                   q: Annotated[str, Query(max_length=200)] = "", fuzzy: bool = False,
+                  content: Annotated[str, Query(max_length=300)] = "", like: str | None = None,
                   order: Annotated[str, Query(pattern="^(newest|oldest)$")] = "newest",
                   offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=1000)] = 200,
-                  drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+                  drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery),
+                  vision: VisionSearch = Depends(get_vision)):
     """Photos and videos, newest first (or `order` "oldest" first), `limit` from `offset`: the timeline
     (folders hidden from the gallery left out), one album's, or those right
     in one folder (`folder` "root" for the top of the drive); of one `kind`
@@ -1009,22 +1030,94 @@ async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] 
     those with every word of it in their name or (except with `folder`) in a folder's they are in (`fuzzy`: or something close to it). `total`, `months` (how many in each, in the same order) and
     `undated` (not dated by when taken, nor read for it yet) count every one. `at` is when it was
     taken, last modified or added (`source`); a time taken is the camera's
-    own, given as UTC (`local`), so show it in UTC."""
+    own, given as UTC (`local`), so show it in UTC.
+
+    With `content`, those that words describe, or with `like` (a file's id),
+    those like it, of the ones above: the best match first, whatever `order`,
+    at most a few hundred, and `months` null. Each has a `score`, and in a
+    video `moment`, where in it that is (seconds). 409 when that isn't set up
+    (see /vision)."""
     items = gallery.select(drive, kind, album, folder, starred, q, fuzzy)
-    if order == "oldest":
+    ranked = None
+    if content.strip() or like is not None:
+        found = await vision.find(drive, items, words=content, like=like)
+        items, ranked = [item for item, _ in found], {m.id: m for _, m in found}
+    elif order == "oldest":
         items = items[::-1]   # a copy: `select` may hand back the cached list
     first = offset == 0
     return {
         "total": len(items),
-        "months": [{"month": m, "count": n} for m, n in gallery.months(items)] if first else None,
+        "months": [{"month": m, "count": n} for m, n in gallery.months(items)] if first and ranked is None else None,
         # Of these, how many have no date taken and weren't read for one yet.
         "undated": sum(i.undated for i in items) if first else None,
         "entries": [
             {**asdict(e), "media": item.kind, "at": item.at, "source": item.source, "local": item.source == "taken",
-             "path": [{"id": p.id, "name": p.name} for p in path]}
+             "path": [{"id": p.id, "name": p.name} for p in path],
+             **({"score": ranked[e.id].score, "moment": ranked[e.id].moment} if ranked is not None else {})}
             for e, item, path in gallery.page(drive, items, offset, limit)
         ],
     }
+
+
+# Searching photos and videos by what is in them: see app/vision/search.py.
+
+@router.get("/vision")
+async def vision_status(vision: VisionSearch = Depends(get_vision), _: Session = Depends(unlocked_vault)):
+    """Whether this server can search photos by content (`available`; if not,
+    `lacking` are the packages it needs, none when it is turned off), the
+    `model` chosen, whether it is downloaded (`ready`), and the `models` there
+    are, with how far a `download` is."""
+    return vision.status()
+
+
+@router.put("/vision")
+async def choose_vision_model(body: VisionModel, vision: VisionSearch = Depends(get_vision),
+                              _: Session = Depends(unlocked_vault)):
+    """Chooses the model for every drive, downloading it if it isn't here.
+    After a change, each drive's files are looked at again with the new one."""
+    vision.use(body.model)
+    return vision.status()
+
+
+@router.delete("/vision/models/{model_id}")
+async def remove_vision_model(model_id: str, vision: VisionSearch = Depends(get_vision),
+                              _: Session = Depends(unlocked_vault)):
+    """Deletes a downloaded model from the server's disk, or stops its download."""
+    await vision.remove_model(model_id)
+    return vision.status()
+
+
+@router.get("/drives/{name}/vision")
+async def drive_vision(request: Request, drive: Drive = Depends(unlocked_drive),
+                       vision: VisionSearch = Depends(get_vision)):
+    """Whether the drive can be searched by content (`enabled`), how many
+    photos and videos it has (`total`), are still to be looked at (`missing`)
+    and have no picture to look at (`blank`), and the job doing it (`task`: its id in /tasks)."""
+    return vision.drive_status(drive)
+
+
+@router.put("/drives/{name}/vision")
+async def set_drive_vision(body: VisionDrive, drive: Drive = Depends(unlocked_drive),
+                           vision: VisionSearch = Depends(get_vision)):
+    """Turns it on in the drive, which looks at every photo and video in it
+    and each new one, or off, which deletes all that was made of them."""
+    if body.enabled:
+        vision.enable(drive)
+    else:
+        vision.disable(drive)
+    return vision.drive_status(drive)
+
+
+@router.post("/drives/{name}/vision/previews", status_code=202)
+async def make_missing_previews(request: Request, drive: Drive = Depends(unlocked_drive),
+                                vision: VisionSearch = Depends(get_vision)):
+    """Has the server make previews of the videos it has no picture of, which
+    are then looked at. Each takes a few reads of the video from Telegram."""
+    sheets = _server_sheets(request)
+    ids = vision.without_picture(drive)
+    for node_id in ids:
+        sheets.ask(drive, node_id, 1, False)
+    return {"queued": len(ids)}
 
 
 @router.get("/drives/{name}/gallery/folders")
@@ -1900,10 +1993,13 @@ async def get_file_info(node_id: str, drive: Drive = Depends(unlocked_drive), st
 
 
 @router.put("/drives/{name}/files/{node_id}/info")
-async def put_file_info(node_id: str, body: FileInfo, drive: Drive = Depends(unlocked_drive),
+async def put_file_info(node_id: str, body: FileInfo, request: Request, drive: Drive = Depends(unlocked_drive),
                         store: Storage = Depends(get_store)):
     """Merges the fields sent into the file's details and returns them all."""
-    return store.set_info(drive, node_id, body.model_dump(exclude_none=True))
+    info = store.set_info(drive, node_id, body.model_dump(exclude_none=True))
+    if body.sheets is not None:
+        request.app.state.vision.nudge(drive)
+    return info
 
 
 @router.put("/drives/{name}/files/{node_id}/thumbnail", status_code=204)
@@ -1917,6 +2013,7 @@ async def put_thumbnail(node_id: str, request: Request, drive: Drive = Depends(u
         if len(data) > thumbs.UPLOAD_MAX:
             raise HTTPException(413, "thumbnail is too large")
     await store.set_thumbnail(drive, node_id, bytes(data))
+    request.app.state.vision.new_picture(drive, node_id)
     return Response(status_code=204)
 
 
@@ -3218,11 +3315,19 @@ async def lifespan(app: FastAPI):
     app.state.smart = smart.Smart()
     app.state.lyrics = Lyrics(store)
     app.state.server_sheets = None
+    app.state.vision = VisionSearch(
+        store, app.state.gallery, Models(cfg.model_dir), Worker(cfg.vision_threads), on=cfg.vision != "off",
+        # Vectors can be made again, so they don't hurry a snapshot along.
+        changed=functools.partial(backup.mark_dirty, cfg.music_backup_debounce))
+    if cfg.vision == "on" and app.state.vision.lacking:
+        log.warning("TGDRIVE_VISION is on, but %s aren't installed (requirements-search.txt): "
+                    "photos can't be searched by content", ", ".join(app.state.vision.lacking))
     clear_local([d for d in (cfg.download_dir, cfg.torrent_dir) if d])
     if cfg.ffmpeg != "off":
         ffmpeg = FFmpeg.find()
         if ffmpeg is not None:
             app.state.server_sheets = ServerSheets(store, ffmpeg, auto=cfg.ffmpeg_after_upload)
+            app.state.server_sheets.on_made = app.state.vision.nudge
             await app.state.server_sheets.start()
             log.info("video previews are made on the server with %s", ffmpeg.ffmpeg)
         elif cfg.ffmpeg == "on":
@@ -3237,6 +3342,7 @@ async def lifespan(app: FastAPI):
             sheets.after_import(drive, entry, path, folder)
         elif sheets is not None:
             sheets.after_upload(drive, entry)
+        app.state.vision.nudge(drive)
     make_room = app.state.server_sheets.make_room if app.state.server_sheets is not None else None
     app.state.imports = UrlImports(store, on_done=functools.partial(imported, cfg.download_dir),
                                    spool_dir=cfg.download_dir, make_room=make_room)
@@ -3249,7 +3355,7 @@ async def lifespan(app: FastAPI):
                                   make_room=make_room)
     app.state.tasks = Tasks(store, app.state.uploads, app.state.imports, app.state.torrents, app.state.reformat,
                             app.state.scanner, app.state.server_sheets, backup, dates=app.state.dates,
-                            hashes=app.state.hashes)
+                            hashes=app.state.hashes, vision=app.state.vision)
     try:
         yield
     finally:
@@ -3261,6 +3367,7 @@ async def lifespan(app: FastAPI):
         await app.state.torrents.stop()
         if app.state.server_sheets is not None:
             await app.state.server_sheets.stop()
+        await app.state.vision.stop()
         await app.state.scanner.stop()
         await app.state.dates.stop()
         await app.state.hashes.stop()
@@ -3298,6 +3405,7 @@ def create_app(cfg: Config | None = None) -> FastAPI:
     app.add_exception_handler(Gone, error(410))
     app.add_exception_handler(TransportUnavailable, error(503))
     app.add_exception_handler(StorageError, error(400))
+    app.add_exception_handler(WorkerError, error(503))
     app.add_exception_handler(thumbs.BadImage, error(400))
 
     @app.exception_handler(Locked)

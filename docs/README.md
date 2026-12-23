@@ -52,6 +52,7 @@ tgdrive/
 │   │   ├── config.py       environment variables → Config
 │   │   ├── cli.py          command-line access to storage.py
 │   │   ├── music/          the music library: the index, tags, history, favourites, playlists, queues, the Subsonic API and its sign-ins
+│   │   ├── vision/         searching photos by content: the models, the process that runs them, the search
 │   │   └── transport/
 │   │       ├── base.py     Transport interface, BlobRef, retry notifications
 │   │       ├── telegram.py Telegram Bot API transport

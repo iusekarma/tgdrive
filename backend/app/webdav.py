@@ -73,6 +73,7 @@ def _uploaded(request: Request, drive: Drive, node_id: str) -> None:
     sheets = getattr(request.app.state, "server_sheets", None)
     if sheets is not None:
         sheets.after_upload(drive, entry)
+    request.app.state.vision.nudge(drive)
 
 
 def _changed(request: Request) -> None:

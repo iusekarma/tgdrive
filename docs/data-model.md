@@ -110,6 +110,20 @@ erDiagram
         BLOB settings_enc "hidden folders, sealed with the album key"
         INTEGER updated_at
     }
+    vision {
+        INTEGER id PK "always 1"
+        TEXT model "used for every drive"
+    }
+    vision_drives {
+        TEXT drive_id PK,FK
+        INTEGER created_at
+    }
+    vectors {
+        TEXT node_id PK,FK
+        TEXT model
+        INTEGER frames "of a video looked at"
+        BLOB vectors_enc "sealed with the file's key; NULL: no readable picture"
+    }
     album_items {
         TEXT album_id PK,FK
         TEXT node_id PK,FK
@@ -197,6 +211,8 @@ erDiagram
     nodes ||--o| node_stars : "ON DELETE CASCADE"
     drives ||--o{ albums : "ON DELETE CASCADE"
     drives ||--o| gallery_settings : "ON DELETE CASCADE"
+    drives ||--o| vision_drives : "ON DELETE CASCADE"
+    nodes ||--o| vectors : "ON DELETE CASCADE"
     albums ||--o{ album_items : "ON DELETE CASCADE"
     nodes ||--o{ album_items : "ON DELETE CASCADE"
     nodes ||--o{ albums : "cover_id, ON DELETE SET NULL"
@@ -343,6 +359,11 @@ what is shown and counted.
 the gallery: their ids as JSON, sealed with the album key, so even which
 folders they are doesn't show. A hidden folder that is deleted stays in the
 list until the list is next saved, and is ignored.
+**`vision_drives`** are the drives whose photos can be searched by content, and
+**`vectors`** what the model made of each photo and video, about 1 KB for each
+picture looked at ([backend.md](backend.md#vision)). They say something about what a picture
+shows, so they are sealed with the file's key, and deleted when it is turned
+off in the drive. Rows of another model than **`vision`** names are made again.
 **`playlists`** keep their name and comment sealed with
 `DriveKeys.seal_music`; **`playlist_items`** are node ids in `position`
 order, so deleting a file takes it out of every playlist. **`queues`** are
@@ -410,6 +431,7 @@ Two ordering rules keep the database and the channel consistent:
 | Each drive's music index | `Library._cache` | Nothing: built again on first use |
 | Each drive's gallery index (photos and videos, by date) | `Gallery._cache` | Nothing: built again on first use |
 | Photo date reading in progress, and new files waiting for it | `DateScanner.jobs`, `DateScanner._waiting` | Starting it again reads what still has no date |
+| Photos being looked at, and a drive's opened vectors | `VectorScanner.jobs`, `VisionSearch` | Nothing: goes on when the drive is opened |
 | Each song's listen count | `History._stats` | Nothing: counted again on first use |
 | Each drive's stars and ratings | `Favourites._cache` | Nothing: read again on first use |
 | Tag reading in progress | `TagScanner.jobs` | Starting it again reads what still has no tags |

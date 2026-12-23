@@ -1,6 +1,7 @@
 """Every task going on, in one list: the files browsers are uploading, the
 server's downloads from links and torrents, rewriting old chunks, reading
-music tags, hashing files, making video previews, and what waits to go to Telegram on its
+music tags, hashing files, making video previews, looking at photos to search
+them by content and downloading the model for it, and what waits to go to Telegram on its
 own (small files for their pack, thumbnails, the database snapshot).
 
 Each queue keeps its own rules; this reads them all into one shape and
@@ -15,8 +16,8 @@ actions it takes, so the UI needn't know the rules:
     first    move a waiting task to the front of its line
 
 `hold(True)` pauses background work, for when Telegram should be left to
-what someone is watching or waiting for: rewriting, tag reading, hashing and
-video previews stop after what they are doing now, and sends of thumbnails,
+what someone is watching or waiting for: rewriting, tag reading, hashing,
+video previews and looking at photos stop after what they are doing now, and sends of thumbnails,
 preview sheets and rewritten chunks wait. Uploads and downloads someone
 asked for go on.
 """
@@ -47,7 +48,7 @@ class TaskError(StorageError):
 
 class Tasks:
     def __init__(self, store: Storage, uploads: UploadQueue, imports, torrents, reformat, scanner,
-                 sheets=None, backup=None, dates=None, hashes=None):
+                 sheets=None, backup=None, dates=None, hashes=None, vision=None):
         self.store = store
         self.uploads = uploads
         self.imports = imports
@@ -60,6 +61,8 @@ class Tasks:
         self.dates = dates
         #: Hashing files from before uploads were (hashing.HashScanner).
         self.hashes = hashes
+        #: Searching photos by what is in them (vision.search.VisionSearch).
+        self.vision = vision
         self.held = False
 
     # --- the list
@@ -100,6 +103,8 @@ class Tasks:
             runners.append(("dates", self.dates, "files"))
         if self.hashes is not None:
             runners.append(("hashes", self.hashes, "files"))
+        if self.vision is not None:
+            runners.append(("vision", self.vision.scanner, "files"))
         for kind, runner, unit in runners:
             for drive_id, job in list(runner.jobs.items()):
                 st = job.status()
@@ -113,11 +118,20 @@ class Tasks:
                 wait = st.get("wait")
                 add(drive_id, {"id": f"{kind}:{drive_id}", "kind": kind,
                                "name": {"reformat": "Rewriting old chunks", "tags": "Reading music tags",
-                                        "dates": "Reading photo dates", "hashes": "Hashing files"}[kind],
+                                        "dates": "Reading photo dates", "hashes": "Hashing files",
+                                        "vision": "Looking at photos and videos"}[kind],
                                "state": state, "actions": actions, "error": st["error"],
                                "note": wait and wait["reason"],
                                "progress": {"done": st["done"] + st["skipped"] + st["failed"], "total": st["total"],
                                             "unit": unit}})
+        if self.vision is not None:
+            for model in self.vision.models.list():
+                d = model["download"]
+                if d is not None and (d["running"] or d["error"]):
+                    add(None, {"id": f"model:{model['id']}", "kind": "model", "name": f"Downloading {model['name']}",
+                               "state": "running" if d["running"] else "error", "error": d["error"],
+                               "progress": _bytes(d["done"], d["total"]),
+                               "actions": ["cancel"] if d["running"] else ["retry", "dismiss"]})
         if self.sheets is not None:
             for job in self.sheets.jobs():
                 if job.state not in ("queued", "working"):
@@ -179,8 +193,19 @@ class Tasks:
             else:
                 raise TaskError(f"a download can't {action}")
             return
+        if kind == "model" and self.vision is not None:
+            models = self.vision.models
+            if ref not in models.downloads:
+                raise NotFound("no such task")
+            if action == "retry":
+                models.download(ref)
+            elif action in ("cancel", "dismiss"):
+                await models.cancel(ref)
+            else:
+                raise TaskError(f"a model's download can't {action}")
+            return
         runner = {"reformat": self.reformat, "tags": self.scanner, "dates": self.dates,
-                  "hashes": self.hashes}.get(kind)
+                  "hashes": self.hashes, "vision": self.vision and self.vision.scanner}.get(kind)
         if runner is not None:
             if ref not in runner.jobs or not visible(ref):
                 raise NotFound("no such task")
@@ -210,6 +235,8 @@ class Tasks:
             self.dates.hold(held)
         if self.hashes is not None:
             self.hashes.hold(held)
+        if self.vision is not None:
+            self.vision.scanner.hold(held)
         if self.sheets is not None:
             self.sheets.hold(held)
         gate = getattr(self.store.transport, "sends", None)

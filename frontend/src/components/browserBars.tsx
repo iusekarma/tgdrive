@@ -11,6 +11,7 @@ import {
   Pencil,
   PencilRuler,
   Plus,
+  ScanSearch,
   Search,
   SquareCheck,
   SquareDashed,
@@ -104,6 +105,8 @@ export function SearchBox({
   onClear,
   fuzzy,
   onFuzzy,
+  content,
+  onContent,
   expanded,
   onExpand,
   inputRef,
@@ -114,6 +117,9 @@ export function SearchBox({
   onClear: () => void;
   fuzzy: boolean;
   onFuzzy: (fuzzy: boolean) => void;
+  /** Searching by what is in photos, not by names; the button for it is there with `onContent`. */
+  content?: boolean;
+  onContent?: () => void;
   expanded: boolean;
   onExpand: (expanded: boolean) => void;
   inputRef: RefObject<HTMLInputElement | null>;
@@ -159,9 +165,24 @@ export function SearchBox({
               e.currentTarget.blur();
             }
           }}
-          className="h-9 w-full rounded-lg border border-line bg-transparent pl-8 pr-16 text-base text-ink placeholder:text-muted hover:border-ink/25 focus:border-accent sm:text-sm"
+          className={`h-9 w-full rounded-lg border border-line bg-transparent pl-8 ${onContent && !content ? "pr-24" : "pr-16"} text-base text-ink placeholder:text-muted hover:border-ink/25 focus:border-accent sm:text-sm`}
         />
-        <button
+        {onContent && (
+          <button
+            type="button"
+            aria-label="Search by content"
+            aria-pressed={content}
+            title={content ? "Searching by what is in the photos; click to search names" : "Search by what is in the photos, like “dog on a beach”"}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onContent}
+            className={`absolute ${content ? "right-8" : "right-15"} top-1 inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+              content ? "bg-accent/15 text-accent" : "text-muted hover:bg-ink/5 hover:text-ink"
+            }`}
+          >
+            <ScanSearch size={15} aria-hidden="true" />
+          </button>
+        )}
+        {!content && <button
           type="button"
           aria-label="Fuzzy search"
           aria-pressed={fuzzy}
@@ -174,7 +195,7 @@ export function SearchBox({
           }`}
         >
           <span aria-hidden="true">≈</span>
-        </button>
+        </button>}
         {value ? (
           <button
             type="button"

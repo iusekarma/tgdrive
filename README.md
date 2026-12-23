@@ -158,7 +158,7 @@ running it can open it. Set these two variables to change that:
 | `TGDRIVE_HOST` | `127.0.0.1` | Host address to listen on. `0.0.0.0` means all network interfaces |
 | `TGDRIVE_PORT` | `8000` | Port on your machine |
 
-Put them in a `.env` file **in the repository root**, next to
+Put them in a `.env` file **in the repository root** (copy [.env.example](.env.example)), next to
 [compose.yaml](compose.yaml). This is a different file from `backend/.env`:
 Compose reads the root `.env` to fill in `compose.yaml`, while `backend/.env`
 holds the app's settings.
@@ -441,6 +441,9 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_REFORMAT_ON_READ` | `true` | Files uploaded before chunks were sealed in segments are rewritten in the new format, chunk by chunk, as they are read. Costs one upload per chunk read; `false` leaves them until you choose **Storage format** in a drive's menu |
 | `TGDRIVE_FFMPEG` | `auto` | Video previews (the frames shown when scrubbing a video's tile or seek bar) made on the server with ffmpeg, for any video, including those browsers can't play (HEVC, AVI, MPEG-TS...). `auto` turns it on when `ffmpeg` and `ffprobe` are installed. In Docker, set `TGDRIVE_FFMPEG=true` in the `.env` next to `compose.yaml` and rebuild, which puts ffmpeg in the image (a few hundred MB larger) |
 | `TGDRIVE_FFMPEG_AFTER_UPLOAD` | `true` | With server previews on, a new video that has no preview two minutes after its upload (no browser could make one, or it came over WebDAV) gets one from the server. One from a torrent, or a link downloaded to disk, gets its previews at once from the downloaded file, which is deleted afterwards |
+| `TGDRIVE_VISION` | `auto` | Searching photos and videos by what is in them, like "dog on a beach", with a model that runs on this server. `auto` allows it when `backend/requirements-search.txt` is installed (about 150 MB). In Docker, set `TGDRIVE_VISION=true` in the `.env` next to `compose.yaml` and rebuild. It then does nothing until it is turned on for a drive in **Photos**, where the model is chosen and downloaded (325 or 581 MB) |
+| `TGDRIVE_MODEL_DIR` | `$TGDRIVE_CACHE_DIR/models` | Where its models are kept. They can be downloaded again from the web UI |
+| `TGDRIVE_VISION_THREADS` | `0` | CPU threads the model may use; `0` is half of them |
 | `TGDRIVE_DOWNLOAD_DIR` | `$TGDRIVE_CACHE_DIR/downloads` | Big files fetched from links download here at full speed while they are stored in Telegram, so a link that expires soon is needed for less time. Needs the file's size free; deleted once stored (a video, once its previews are made) |
 | `TGDRIVE_TRASH_DAYS` | `30` | Deleted files and folders go to the drive's trash first; after this many days there they are deleted for good. `0` keeps them until the trash is emptied. Hold Shift to delete permanently instead |
 | `TG_PARALLEL_SENDS` | `3` | Uploads to Telegram at once, across everything: browsers, link downloads, torrents, thumbnails. A freed slot goes to the snapshot first, then uploads, then downloads, then background work. When Telegram says to wait, everyone waits. More can be faster, but Telegram limits messages per minute in a channel |
@@ -594,6 +597,11 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/drives/{name}/duplicates/folders/undo` | Undo a merge, given what it answered with |
 | GET · POST · DELETE | `/api/drives/{name}/hashes` | Files with no content hash, those that could be copies (`twins`) and the hashing in progress / hash the possible copies, or every file with `{"all": true}` / stop |
 | POST | `/api/drives/{name}/hashes/pause` · `/resume` | Pause or resume the hashing |
+| GET · PUT | `/api/vision` | Searching photos by content: whether it can be used here, what is `lacking`, the models and their downloads / choose the `model`, and download it |
+| DELETE | `/api/vision/models/{id}` | Delete a downloaded model |
+| GET · PUT | `/api/drives/{name}/vision` | Whether it is on in the drive, the files still to look at (`missing`), those with no picture (`blank`) and the job / turn it on or off (`enabled`; off deletes what was made) |
+| POST | `/api/drives/{name}/vision/previews` | With `TGDRIVE_FFMPEG`: make previews of the videos with no picture, to be looked at |
+| GET | `/api/drives/{name}/gallery?content=X` · `?like=ID` | Photos and videos that look like the words, or like a file, best first, each with its `score` and, in a video, the `moment` in seconds |
 | GET · PUT · DELETE | `/api/drives/{name}/music` | The music library's settings, counts and tag reading / create it or change its settings (`{"folders", ...}`) / turn it off |
 | GET | `/api/drives/{name}/music/home` | The Home page: the mixes (`refresh` to make them again; `playing`, the song playing, for Supremacy; `tz`), recent listens and queues, top albums and artists of the last 30 days, albums added last |
 | GET | `/api/drives/{name}/music/mixes/{id}` · `/similar/{id}` | A mix with its songs / songs like a song (`count`) |

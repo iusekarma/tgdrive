@@ -42,6 +42,10 @@ class Config:
     upload_parallel: int = 2            # chunks of one file being sent at once
     trash_days: float = 30.0            # items in the trash longer than this are deleted for good; 0: kept until emptied
 
+    vision: str = "off"                 # searching photos by content: "auto" (if its packages are installed), "on" or "off"
+    model_dir: str = "./cache/models"   # models downloaded for it
+    vision_threads: int = 0             # CPU threads a model may use; 0: half of them
+
     @property
     def snapshot_mark(self) -> str:
         """The id of the last snapshot this database stored or came from, to
@@ -98,6 +102,10 @@ class Config:
             upload_parallel=max(1, int(os.environ.get("TGDRIVE_UPLOAD_PARALLEL", "2"))),
             download_dir=os.environ.get("TGDRIVE_DOWNLOAD_DIR")
             or os.path.join(os.environ.get("TGDRIVE_CACHE_DIR", "./cache"), "downloads"),
+            vision=_switch(os.environ.get("TGDRIVE_VISION", "auto")),
+            model_dir=os.environ.get("TGDRIVE_MODEL_DIR")
+            or os.path.join(os.environ.get("TGDRIVE_CACHE_DIR", "./cache"), "models"),
+            vision_threads=max(0, int(os.environ.get("TGDRIVE_VISION_THREADS", "0"))),
         )
 
     def make_transport(self):

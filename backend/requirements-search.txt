@@ -1,0 +1,5 @@
+# For searching photos by what is in them (see app/vision). Optional: without
+# these the rest of the app works, and Photos says what is missing.
+numpy>=2.0
+onnxruntime>=1.20
+tokenizers>=0.21

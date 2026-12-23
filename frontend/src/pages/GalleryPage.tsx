@@ -16,6 +16,7 @@ import {
   Pencil,
   Play,
   Plus,
+  ScanSearch,
   Star,
   StarOff,
   Trash2,
@@ -29,6 +30,7 @@ import {
   AddToAlbumDialog, albumsKey, countText, DeleteAlbumDialog, foldersKey, hiddenKey, Picture, useHideFolder,
 } from "../components/albums";
 import { SearchBox } from "../components/browserBars";
+import { ContentSearchDialog, useContentSearch } from "../components/ContentSearch";
 import { NameDialog } from "../components/fileDialogs";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
 import { Dock, Page, Toast, Topbar } from "../components/shell";
@@ -36,7 +38,7 @@ import { Button, ErrorNote, ICON_BUTTON, Segmented, TileSizeToggle, useSavedTile
 import { Viewer } from "../components/viewer";
 import { useFuzzySearch, useSavedFlag } from "../saved";
 import { compareNames } from "../sorting";
-import { albumsUrl, albumUrl, driveUrl, photoFoldersUrl, photoFolderUrl, photosUrl } from "../format";
+import { albumsUrl, albumUrl, driveUrl, formatLength, photoFoldersUrl, photoFolderUrl, photosUrl } from "../format";
 
 /** How many are fetched at a time, as the page nears the end of what it has. */
 const PAGE = 300;
@@ -148,6 +150,11 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   // The search lives in the URL, a moment after typing stops, as the file browser's does.
   const [params, setParams] = useSearchParams();
   const q = (params.get("q") ?? "").trim();
+  // By what is in the photos (?by=content), or like one of them (?like=its id), the best match first.
+  const vision = useContentSearch(drive);
+  const like = params.get("like");
+  const byContent = params.get("by") === "content";
+  const ranked = like !== null || (byContent && q !== "");
   const [typed, setTyped] = useState(q);
   const [searchOpen, setSearchOpen] = useState(false);
   const [fuzzy, setFuzzy] = useFuzzySearch();
@@ -157,13 +164,14 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   useEffect(() => {
     const next = typed.trim();
     if (next === q) return;
-    const timer = setTimeout(() => setParams(next ? { q: next } : {}, { replace: true }), 250);
+    const by: Record<string, string> = byContent ? { by: "content" } : {};
+    const timer = setTimeout(() => setParams(next ? { q: next, ...by } : by, { replace: true }), byContent ? 400 : 250);
     return () => clearTimeout(timer);
-  }, [typed, q, setParams]);
+  }, [typed, q, byContent, setParams]);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<number | null>(null);
   const [viewing, setViewing] = useState<Entry | null>(null);
-  const [dialog, setDialog] = useState<"add" | "rename" | "delete" | null>(null);
+  const [dialog, setDialog] = useState<"add" | "rename" | "delete" | "content" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [trashed, setTrashed] = useState<string[] | null>(null);
   const end = useRef<HTMLDivElement>(null);
@@ -183,11 +191,11 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   // Under "nodes", so a change anywhere in the drive (a move, the trash) refreshes it.
   const listKey = ["nodes", drive, "gallery", kind, albumId, folderId, starredOnly, oldestFirst];
   const gallery = useInfiniteQuery({
-    queryKey: [...listKey, q, q !== "" && fuzzy],
+    queryKey: [...listKey, q, q !== "" && !byContent && fuzzy, byContent && q !== "", like],
     queryFn: ({ pageParam }) =>
       api.gallery(
         drive,
-        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, starred: starredOnly, q, fuzzy, oldestFirst },
+        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, starred: starredOnly, q: byContent ? "" : q, content: byContent ? q : "", like, fuzzy, oldestFirst },
         pageParam,
         PAGE,
       ),
@@ -232,6 +240,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
     [gallery.data],
   );
   const months = useMemo(() => {
+    if (ranked) return entries.length ? [{ month: "", items: entries.map((entry, index) => ({ entry, index })) }] : [];
     const out: { month: string; items: { entry: GalleryEntry; index: number }[] }[] = [];
     entries.forEach((entry, index) => {
       const month = monthOf(entry.at);
@@ -239,7 +248,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
       out[out.length - 1].items.push({ entry, index });
     });
     return out;
-  }, [entries]);
+  }, [entries, ranked]);
 
   const chosen = entries.filter((e) => selected.has(e.id));
   const selecting = chosen.length > 0;
@@ -247,7 +256,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   useEffect(() => {
     setSelected(new Set());
     anchor.current = null;
-  }, [drive, albumId, kind, starredOnly, q]);
+  }, [drive, albumId, kind, starredOnly, q, byContent, like]);
 
   // Fetch more as the end of what is loaded comes near.
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = gallery;
@@ -365,6 +374,25 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
       ? { to: photoFoldersUrl(drive), label: "Back to folders" }
       : undefined;
 
+  function toggleContent() {
+    if (!byContent && !vision.ready) {
+      setDialog("content");
+      return;
+    }
+    const next = typed.trim();
+    setParams({ ...(next ? { q: next } : {}), ...(byContent ? {} : { by: "content" }) }, { replace: true });
+    searchInput.current?.focus();
+  }
+
+  /** Shows what looks like a file, with Back to where this was. */
+  function similar(entry: Entry) {
+    setViewing(null);
+    setSelected(new Set());
+    setTyped("");
+    setParams({ like: entry.id });
+    window.scrollTo({ top: 0 });
+  }
+
   async function readDates() {
     if (await act(() => api.readDates(drive), "Couldn't start reading dates.")) {
       await queryClient.invalidateQueries({ queryKey: ["dates", drive] });
@@ -376,12 +404,14 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
       <Page>
         <Bar drive={drive} title={title} back={back} covered={searchOpen || typed !== ""}>
           <SearchBox
-            label={timeline ? "Search photos" : `Search ${title}`}
+            label={byContent ? "Describe a photo" : timeline ? "Search photos" : `Search ${title}`}
             value={typed}
             onChange={setTyped}
             onClear={() => setTyped("")}
             fuzzy={fuzzy}
             onFuzzy={setFuzzy}
+            content={byContent}
+            onContent={vision.server ? toggleContent : undefined}
             expanded={searchOpen || typed !== ""}
             onExpand={setSearchOpen}
             inputRef={searchInput}
@@ -395,11 +425,22 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
                 <span className="truncate">
                   {folder && folder.path.length > 0 && `${[drive, ...folder.path.map((c) => c.name)].join(" › ")} · `}
                   {gallery.isPending ? "Loading…" : gallery.isPlaceholderData ? "Searching…" : countText(total)}
+                  {like && " like the one you chose"}
                   {q && !gallery.isPending && !gallery.isPlaceholderData && ` matching “${q}”`}
                   {kind !== "all" && ` (${kind === "image" ? "photos" : "videos"} only)`}
                   {starredOnly && " · starred"}
                   {folderHidden && " · hidden from Photos"}
                 </span>
+                {like && (
+                  <button type="button" onClick={() => setParams({})} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+                    Show all
+                  </button>
+                )}
+                {(byContent || like) && vision.here?.enabled && vision.here.missing > 0 && (
+                  <button type="button" onClick={() => setDialog("content")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+                    {vision.here.missing.toLocaleString()} not searchable yet
+                  </button>
+                )}
                 {reading && datesJob ? (
                   <span className="inline-flex shrink-0 items-center gap-1.5 text-[13px] tabular-nums">
                     <CalendarClock size={14} aria-hidden="true" />
@@ -432,6 +473,16 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
                 )}
               </p>
             </div>
+            {timeline && vision.server && (
+              <Menu label="Photos settings">
+                {(close) => (
+                  <MenuItem onSelect={() => (close(), setDialog("content"))}>
+                    <ScanSearch size={16} />
+                    Search by content…
+                  </MenuItem>
+                )}
+              </Menu>
+            )}
             {folderId && (
               <Menu label="Folder actions">
                 {(close) => (
@@ -498,11 +549,13 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
               <Star size={14} className={starredOnly ? "fill-current text-accent" : ""} aria-hidden="true" />
               <span className="hidden @2xl:inline">Starred</span>
             </button>
-            <OrderToggle
-              desc={!oldestFirst}
-              onChange={(desc) => setOldestFirst(!desc)}
-              labels={["Oldest first", "Newest first"]}
-            />
+            {!ranked && (
+              <OrderToggle
+                desc={!oldestFirst}
+                onChange={(desc) => setOldestFirst(!desc)}
+                labels={["Oldest first", "Newest first"]}
+              />
+            )}
             <Segmented
               label="Show"
               value={kind}
@@ -523,7 +576,14 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
           )}
 
           {gallery.isSuccess && !gallery.isPlaceholderData && entries.length === 0 && !missing &&
-            (q ? (
+            (like ? (
+              <Empty title="Nothing else looks like it">Only photos and videos that look a lot like it are shown.</Empty>
+            ) : byContent && q ? (
+              <Empty title={`Nothing looks like “${q}”`}>
+                Try other words, or describe the whole picture, like “two people at a table outside”.
+                {vision.here && vision.here.missing > 0 && " Some photos and videos haven’t been looked at yet."}
+              </Empty>
+            ) : q ? (
               <Empty title={`Nothing matches “${q}”`}>
                 {folderId
                   ? `Every word has to ${fuzzy ? "be close to one" : "be"} in the file’s name.`
@@ -549,10 +609,12 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
             ))}
 
           {months.map(({ month, items }) => (
-            <section key={month} className="mt-5" aria-label={monthName(month)}>
+            <section key={month} className="mt-5" aria-label={month ? monthName(month) : "Best matches"}>
               <h2 className="mb-2 text-sm font-semibold">
-                {monthName(month)}
-                <span className="ml-2 font-normal text-muted">{(counts.get(month) ?? items.length).toLocaleString()}</span>
+                {month ? monthName(month) : "Best matches first"}
+                {month && (
+                  <span className="ml-2 font-normal text-muted">{(counts.get(month) ?? items.length).toLocaleString()}</span>
+                )}
               </h2>
               <ul className="grid gap-1" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${px}px, 1fr))` }}>
                 {items.map(({ entry, index }) => (
@@ -641,6 +703,12 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
                         Show in folder
                       </MenuItem>
                     )}
+                    {vision.ready && chosen.length === 1 && (
+                      <MenuItem onSelect={() => (close(), similar(chosen[0]))}>
+                        <ScanSearch size={16} />
+                        Find similar
+                      </MenuItem>
+                    )}
                     {albumId && chosen.length === 1 && (
                       <MenuItem onSelect={() => (close(), void setCover(chosen[0]))}>
                         <ImageIcon size={16} />
@@ -670,8 +738,11 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
           onClose={() => setViewing(null)}
           onStar={(e, on) => act(() => api.starMany(drive, [e.id], on), "Couldn't change the star.")}
           onTrash={(e) => trash([e])}
+          onSimilar={vision.ready ? similar : undefined}
+          startOf={(e) => (e as GalleryEntry).moment ?? undefined}
         />
       )}
+      {dialog === "content" && <ContentSearchDialog drive={drive} onClose={() => setDialog(null)} />}
       {dialog === "add" && (
         <AddToAlbumDialog
           drive={drive}
@@ -741,9 +812,10 @@ function Tile({
       >
         <Picture drive={drive} id={entry.id} className="h-full w-full" />
         {entry.media === "video" && (
-          <span className="absolute bottom-1.5 left-1.5 flex items-center rounded bg-black/65 p-1 text-white" title="Video">
+          <span className="absolute bottom-1.5 left-1.5 flex items-center gap-1 rounded bg-black/65 p-1 text-white" title="Video">
             <Play size={11} className="fill-current" aria-hidden="true" />
             <span className="sr-only">Video</span>
+            {entry.moment != null && <span className="pr-0.5 text-[11px] leading-none tabular-nums">{formatLength(entry.moment)}</span>}
           </span>
         )}
         {entry.starred && (

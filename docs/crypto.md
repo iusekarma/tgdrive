@@ -149,6 +149,7 @@ around without detection:
 | Name | `tgdrive/name\|<node id>` |
 | Thumbnail | `tgdrive/thumbnail\|<node id>` |
 | File details | `tgdrive/info\|<node id>` |
+| What a model made of a photo or video, to search by | `tgdrive/vectors\|<node id>` |
 | Chunk, format 1 | `tgdrive/chunk\|<node id>\|<index: 8 bytes>\|<final: 1 byte>` |
 | Chunk segment, format 2 | `tgdrive/chunk2\|<node id>\|<index: 8 bytes>\|<final: 1 byte>\|<segment: 8 bytes>\|<last segment: 1 byte>` |
 | Snapshot | `tgdrive/snapshot` |

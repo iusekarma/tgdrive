@@ -36,6 +36,9 @@ export type GalleryEntry = Entry & {
   source: "taken" | "modified" | "added";
   local: boolean;
   path: Crumb[];
+  /** Of a search by content: how good a match it is, and where in a video that is, in seconds. */
+  score?: number;
+  moment?: number | null;
 };
 /** One page of the gallery; `months` (in the same order as the entries) only with the first. */
 export type GalleryPage = {
@@ -58,9 +61,26 @@ export type GalleryQuery = {
   q?: string;
   /** Find names close to `q` too. */
   fuzzy?: boolean;
+  /** What to find by how it looks, in words; best match first. */
+  content?: string;
+  /** Finds what looks like this file. */
+  like?: string | null;
   /** Newest first unless set. */
   oldestFirst?: boolean;
 };
+/** A model photos can be searched by content with. `download` is null when none is going or failed. */
+export type VisionModel = {
+  id: string;
+  name: string;
+  about: string;
+  license: string;
+  size: number;
+  source: string;
+  installed: boolean;
+  download: { done: number; total: number; running: boolean; error: string | null } | null;
+};
+/** Searching photos by content on this server. `lacking`: what has to be installed first. */
+export type Vision = { available: boolean; lacking: string[]; model: string | null; ready: boolean; models: VisionModel[] };
 /** `cover` is the id of the file that shows it, null when it is empty. */
 export type PhotoAlbum = { id: string; name: string; count: number; cover: string | null; created_at: number; updated_at: number };
 /** A starred item: when it was starred, and the folders it is in. */
@@ -338,6 +358,9 @@ export type MusicSettings = {
 };
 /** Reading songs' tags on the server, in the background. Same shape as ReformatJob. */
 export type ScanJob = ReformatJob;
+/** Searching a drive's photos by content: of `total` photos and videos, `missing` are still to be
+ * looked at and `blank` have no picture to look at. `task` is the job's id among the tasks. */
+export type DriveVision = { enabled: boolean; job: ScanJob | null; task: string | null; total: number; missing: number; blank: number };
 export type MusicCounts = {
   songs: number;
   albums: number;
@@ -662,7 +685,7 @@ export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss"
 /** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line. */
 export type Task = {
   id: string;
-  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "preview" | "pack" | "thumbs" | "backup";
+  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "vision" | "model" | "preview" | "pack" | "thumbs" | "backup";
   /** The drive it is in; null for uploads from browsers and the server's own work. */
   drive: string | null;
   name: string;
@@ -908,8 +931,16 @@ export const api = {
   gallery: (drive: string, q: GalleryQuery, offset: number, limit: number) =>
     request<GalleryPage>(
       "GET",
-      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, starred: q.starred || null, q: q.q || null, fuzzy: (q.q && q.fuzzy) || null, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
+      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, starred: q.starred || null, q: q.q || null, fuzzy: (q.q && q.fuzzy) || null, content: q.content || null, like: q.like, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
     ),
+  vision: () => request<Vision>("GET", "/vision"),
+  /** Chooses the model for the server, and downloads it if it isn't there. */
+  useVisionModel: (model: string) => request<Vision>("PUT", "/vision", { model }),
+  removeVisionModel: (model: string) => request<Vision>("DELETE", `/vision/models/${model}`),
+  driveVision: (drive: string) => request<DriveVision>("GET", `${drivePath(drive)}/vision`),
+  /** Turning it off deletes what was made of the drive's files. */
+  setDriveVision: (drive: string, enabled: boolean) => request<DriveVision>("PUT", `${drivePath(drive)}/vision`, { enabled }),
+  makeVisionPreviews: (drive: string) => request<{ queued: number }>("POST", `${drivePath(drive)}/vision/previews`),
   galleryFolders: (drive: string) => request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders`),
   galleryHidden: (drive: string) => request<{ folders: HiddenFolder[] }>("GET", `${drivePath(drive)}/gallery/hidden`),
   /** Replaces the folders hidden from the gallery. */

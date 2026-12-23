@@ -221,6 +221,27 @@ CREATE TABLE IF NOT EXISTS album_items (
 );
 CREATE INDEX IF NOT EXISTS album_items_by_node ON album_items(node_id);
 
+-- Searching photos and videos by what is in them (see vision/search.py):
+-- the model in use, and the drives it is turned on in.
+CREATE TABLE IF NOT EXISTS vision (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    model TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vision_drives (
+    drive_id   TEXT PRIMARY KEY REFERENCES drives(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL
+);
+
+-- What the model made of a photo or video, sealed with the file's key.
+-- frames is how many of a video's preview frames were looked at (0: only its
+-- thumbnail). vectors_enc is NULL when no picture of the file could be read.
+CREATE TABLE IF NOT EXISTS vectors (
+    node_id     TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    model       TEXT NOT NULL,
+    frames      INTEGER NOT NULL DEFAULT 0,
+    vectors_enc BLOB
+);
+
 -- Ratings, 1 to 5, of songs, albums and artists (their ids don't overlap).
 CREATE TABLE IF NOT EXISTS ratings (
     drive_id  TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
