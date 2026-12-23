@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from . import crypto
+from .fuzzy import Fuzzy, fold
 from .storage import Drive, Entry, NotFound, Storage, StorageError
 from .videosheets import is_video
 
@@ -152,13 +153,14 @@ class Gallery:
         return out
 
     def select(self, drive: Drive, kind: str | None = None, album_id: str | None = None,
-               folder_id: str | None = None, starred: bool = False, query: str = "") -> list[Item]:
+               folder_id: str | None = None, starred: bool = False, query: str = "",
+               fuzzy: bool = False) -> list[Item]:
         """The timeline (hidden folders left out), or one album's, or what is
         right in one folder (ROOT for the top of the drive), of one kind or both.
         `starred` keeps only what is starred, or in a starred folder at any
         depth; on the timeline that includes what is in hidden folders, as a
         star is chosen as an album is. `query` keeps what matches a search (see
-        `_matching`)."""
+        `_matching`), with `fuzzy` loosely (see fuzzy.py)."""
         items = self.items(drive)
         if kind:
             items = [i for i in items if i.kind == kind]
@@ -174,15 +176,21 @@ class Gallery:
             items = [i for i in items if i.parent_id == parent]
         elif not starred:
             items = [i for i in items if not i.hidden]
-        terms = query.casefold().split()
-        if terms:
-            items = self._matching(drive, items, terms, folders=folder_id is None)
+        if query.strip():
+            items = self._matching(drive, items, query, folder_id is None, fuzzy)
         return items
 
-    def _matching(self, drive: Drive, items: list[Item], terms: list[str], folders: bool) -> list[Item]:
-        """Those of `items`, in their order, with every one of `terms` (casefolded)
+    def _matching(self, drive: Drive, items: list[Item], query: str, folders: bool, fuzzy: bool) -> list[Item]:
+        """Those of `items`, in their order, with every word of `query`, in any case,
         in the file's name or, with `folders`, in the name of a folder it is in,
         at any depth. Names are decrypted for this and not kept."""
+        close = Fuzzy(query) if fuzzy else None
+        terms = close.terms if close else query.casefold().split()
+        plain = fold if close else str.casefold
+
+        def has(term: str, name: str) -> bool:
+            return close.term_cost(term, name) is not None if close else term in name
+
         wanted = {i.id for i in items}
         names: dict[str, str] = {}
         parents: dict[str, str | None] = {}
@@ -190,7 +198,7 @@ class Gallery:
                 "SELECT id, parent_id, kind, name_enc FROM nodes "
                 "WHERE drive_id = ? AND state = 'ready' AND trashed_at IS NULL", (drive.id,)):
             if r["id"] in wanted or (folders and r["kind"] == "dir"):
-                names[r["id"]] = drive.keys.decrypt_name(r["id"], r["name_enc"]).casefold()
+                names[r["id"]] = plain(drive.keys.decrypt_name(r["id"], r["name_enc"]))
                 parents[r["id"]] = r["parent_id"]
         left: dict[str | None, list[str]] = {}   # folder id -> the terms neither it nor one above it has
 
@@ -201,10 +209,10 @@ class Gallery:
                 while folders and at in names:
                     above.append(names[at])
                     at = parents[at]
-                left[folder] = [t for t in terms if not any(t in name for name in above)]
+                left[folder] = [t for t in terms if not any(has(t, name) for name in above)]
             return left[folder]
 
-        return [i for i in items if i.id in names and all(t in names[i.id] for t in missing(i.parent_id))]
+        return [i for i in items if i.id in names and all(has(t, names[i.id]) for t in missing(i.parent_id))]
 
     def _under(self, drive: Drive, roots: set[str]) -> set[str]:
         """The folders among `roots`, and every folder inside them."""

@@ -164,6 +164,14 @@ them: exact name or name-without-extension first, then names starting with
 the first word, then the rest; folders before files. It returns up to
 `limit` results with their folder path, plus the total match count.
 
+**`fuzzy.py`**: with `fuzzy`, `search`, `Gallery.select` and the music library's
+`find_*` match words with `Fuzzy` instead: as typed, with a typo (one edit in
+words of 4 to 7 letters, two from 8, against the start of a word in the name), or with
+letters left out ("itbch" for "Italy Beach"). Case and accents don't count; numbers
+have to be right. `cost()` says how close a name is: files and the music search show
+the closest first; photos stay by date, and song lists keep their sort. About
+half a second more per 100,000 names. Music apps' searches (Subsonic) stay exact.
+
 ### Uploading: the chunk pipeline
 
 ```mermaid
@@ -607,6 +615,28 @@ everything.
 those that waste the most first. `trash_copies` puts copies in the trash, but
 raises `Conflict` and moves nothing if one of them would have no copy left
 outside it: the page they were chosen on may be out of date.
+
+Given a folder, `duplicates` and `folder_pairs` look only at files in it and its
+subfolders. With `elsewhere`, a file in it is also matched with its copies in the
+rest of the drive, and a pair needs only one of its folders in there.
+
+`Storage.folder_pairs(drive, limit)` finds folders with files in common.
+Copies pair the folders they are right in. When two or more same-named folders
+inside two others pair up (A/disc 1 with B/disc 1, A/disc 2 with B/disc 2), or
+the two around them share files themselves, the outer two are the pair instead.
+Contents in more than `PAIR_FOLDERS` folders pair nothing, as the pairs grow with
+the square of that. Subfolders count, unless one folder of the pair is in
+the other: then only the files right in the outer one do.
+
+`merge_plan` works out a merge of one folder into another and `merge` does it
+in one transaction, from a new plan, so nothing rests on what a page showed
+earlier. A file is a copy if the target has its contents anywhere; files
+with no hash and empty ones never are. Copies go to the trash and the others move
+to the same subfolder of the target, under a free name if theirs is taken (or
+stay, without `move`). A folder left with nothing goes to the trash whole, with
+the copies in it, so it is one item there. Stars, albums and playlists stay with
+the file that has them, and don't pass from a copy to the one kept. `undo_merge`
+puts it all back from what `merge` returned; the server keeps nothing for it.
 
 ---
 
@@ -1460,11 +1490,12 @@ runs against `LocalTransport` in a temporary folder.
 | `test_vault.py` | Vault setup, unlock and recovery; open vs password drives; legacy drive migration; bulk move/delete; Telegram `deleteMessages` batching (with a fake); thumbnail encoding; search ranking |
 | `test_services.py` | `Storage` API surface, resumable uploads (including a flaky transport), the shared `Sessions` and its idle expiry, `UploadQueue`, `LoginThrottle`, Range parsing, `BackupScheduler` (including a longer delay brought forward by an ordinary change, and a conflict), two servers sharing a channel (`SnapshotConflict`, restore and `--force` clearing it, `catch_up` taking a newer snapshot or keeping unsaved changes, the `unsaved` mark) |
 | `test_webdav.py` | WebDAV end to end: turning it on and off, new passwords, sign-in and throttling, files and folders (PUT, overwrite, ranges, COPY, MOVE, DELETE), locks, PROPPATCH, read-only access and its binding to the key |
+| `test_fuzzy.py` | Fuzzy matching: typos, letters left out, accents, numbers, every word needed |
 | `test_music.py` | The music library: settings (sealed, folders checked), which files count, the whole drive as a folder, grouping into albums, artists and genres (album artists across folders, compilations, folders as albums, split artists and album artists, names kept whole), search, sorting and paging, the index following renames, moves and deletes, reading tags on the server (MP3 and FLAC built in the test, a cover becoming the thumbnail, files that aren't songs, reading again), and the tag reader on its own (a long file read only at its ends, a cover larger than the first read), and listening history (the listen rule and its settings, time heard only growing and capped, history pages and order, removing a play, a deleted file's plays, days by the listener's clock, top songs, albums, artists and genres, play-count sorts) |
 | `test_subsonic.py` | The Subsonic API end to end: API keys (plain, as `p=`, `enc:`, wrong, revoked, another drive's, token sign-in refused, conflicting sign-ins), managing them (password to make and show, last use, sealed in the database), the password for apps and its cache, throttling, browsing by tags and by folder, `getAlbumList` paging, `search3` listing everything, XML replies, streaming with ranges, covers (thumbnail and the full one inside the song), scrobbles and now playing, stars and ratings, playlists, the play queue shared with the web player, similar songs, a drive with no library, deleting the drive |
 | `test_api.py` | The HTTP API end to end with FastAPI's `TestClient`: files and folders, locking, cookies and errors, drive passwords, rename, resumable upload, thumbnails, search, zip downloads (read back with `zipfile`, ZIP64 included), admin-password setup, static UI serving, another server's snapshot (shown by `/api/snapshot`, loaded at the next startup, or kept out while changes here are unsaved) |
 | `test_parallel.py` | Send slots handed out by priority, a shared flood wait, uploads read while chunks are sent (several at once, out of order, resumed past those stored), packs sent in the background, and reading on into the next chunk |
-| `test_hashing.py` | One whole read of a stored file learning its hash, date, details and thumbnail (a plain read, a thumbnail, a rewrite of its old chunks), nothing from part of a file, what is known kept; the hashing job: twins, trash, damaged and deleted files, stopping part-way; duplicates grouped, the last copy never trashed; the API |
+| `test_hashing.py` | One whole read of a stored file learning its hash, date, details and thumbnail (a plain read, a thumbnail, a rewrite of its old chunks), nothing from part of a file, what is known kept; the hashing job: twins, trash, damaged and deleted files, stopping part-way; duplicates grouped, the last copy never trashed; folders with files in common paired, merged and put back; the API |
 | `test_duplicates.py` | Copies posted by sends that seemed to fail (a lost answer, a gateway error, every try failing) found and deleted, others' messages left alone, nothing looked into when the connection never opened; a check during a backup not taking its new snapshot for another server's, and only a newer pin counting |
 | `test_tasks.py` | The one list of tasks: browser uploads (cancel, to the front), a failed download (retry, dismiss), tasks in a locked drive hidden; holding background work (held sends wait, others pass; tag reading waits) |
 | `test_restart.py` | Restarts: a resumable upload carries on (chunks out of order, every chunk stored, a changed chunk size), a job's upload is its own; link downloads carry on from what is stored and from the `.part` file, with their cookies, failed ones stay failed, cancelled ones go; torrents carry on storing and downloading; snapshots leave jobs out |

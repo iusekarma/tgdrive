@@ -34,7 +34,7 @@ import { Menu, MenuDivider, MenuItem } from "../components/menu";
 import { Dock, Page, Toast, Topbar } from "../components/shell";
 import { Button, ErrorNote, ICON_BUTTON, Segmented, TileSizeToggle, useSavedTileSize, type TileSize } from "../components/ui";
 import { Viewer } from "../components/viewer";
-import { useSavedFlag } from "../saved";
+import { useFuzzySearch, useSavedFlag } from "../saved";
 import { compareNames } from "../sorting";
 import { albumsUrl, albumUrl, driveUrl, photoFoldersUrl, photoFolderUrl, photosUrl } from "../format";
 
@@ -150,6 +150,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   const q = (params.get("q") ?? "").trim();
   const [typed, setTyped] = useState(q);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [fuzzy, setFuzzy] = useFuzzySearch();
   const searchInput = useRef<HTMLInputElement>(null);
   // Follow the URL (Back) without undoing a space typed between words.
   useEffect(() => setTyped((t) => (t.trim() === q ? t : q)), [q]);
@@ -182,11 +183,11 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   // Under "nodes", so a change anywhere in the drive (a move, the trash) refreshes it.
   const listKey = ["nodes", drive, "gallery", kind, albumId, folderId, starredOnly, oldestFirst];
   const gallery = useInfiniteQuery({
-    queryKey: [...listKey, q],
+    queryKey: [...listKey, q, q !== "" && fuzzy],
     queryFn: ({ pageParam }) =>
       api.gallery(
         drive,
-        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, starred: starredOnly, q, oldestFirst },
+        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, starred: starredOnly, q, fuzzy, oldestFirst },
         pageParam,
         PAGE,
       ),
@@ -379,6 +380,8 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
             value={typed}
             onChange={setTyped}
             onClear={() => setTyped("")}
+            fuzzy={fuzzy}
+            onFuzzy={setFuzzy}
             expanded={searchOpen || typed !== ""}
             onExpand={setSearchOpen}
             inputRef={searchInput}
@@ -523,8 +526,9 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
             (q ? (
               <Empty title={`Nothing matches “${q}”`}>
                 {folderId
-                  ? "Every word has to be in the file’s name."
-                  : "Every word has to be in the file’s name, or in the name of a folder it is in."}
+                  ? `Every word has to ${fuzzy ? "be close to one" : "be"} in the file’s name.`
+                  : `Every word has to ${fuzzy ? "be close to one" : "be"} in the file’s name, or in the name of a folder it is in.`}
+                {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
                 {timeline && !starredOnly && " Folders hidden from Photos aren’t searched."}
               </Empty>
             ) : starredOnly ? (

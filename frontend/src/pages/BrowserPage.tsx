@@ -64,7 +64,7 @@ import { pickedFromInput, readDropped, useUploads, type Picked } from "../compon
 import { category, countCategories, type Category } from "../filters";
 import { refreshSoon } from "../refresh";
 import type { RenameItem } from "../rename";
-import { useSavedFlag } from "../saved";
+import { useFuzzySearch, useSavedFlag } from "../saved";
 import {
   canSheet, checkOldFormat, doneWaiting, FIRST_LEVELS, forgetSheets, isOldFormat, makeStoredSheets, rewrittenVideos,
   sheetsAfterRewrite, useWaitingForRewrite, type Waiting,
@@ -158,6 +158,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   const [dragging, setDragging] = useState(false);
   const [filter, setFilter] = useState<Category | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [fuzzy, setFuzzy] = useFuzzySearch();
   /** The cards for adding files are in view, so the top bar needn't offer it too. */
   const [cardsInView, setCardsInView] = useState(true);
   const [view, changeView] = useSavedView("tgdrive.view");
@@ -209,8 +210,8 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   const listing = useQuery({ queryKey: ["nodes", drive, parent], queryFn: () => api.list(drive, parent) });
   // Under "nodes", so every change that refreshes the folder refreshes the results too.
   const search = useQuery({
-    queryKey: ["nodes", drive, "search", query, scope],
-    queryFn: () => api.search(drive, query, scope),
+    queryKey: ["nodes", drive, "search", query, scope, fuzzy],
+    queryFn: () => api.search(drive, query, scope, fuzzy),
     enabled: searching,
     placeholderData: keepPreviousData,
   });
@@ -960,6 +961,17 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                   Download as zip
                 </MenuItem>
               )}
+              {entry.kind === "dir" && (
+                <MenuItem
+                  onSelect={() => {
+                    closeMenu();
+                    navigate(duplicatesUrl(drive, entry.id));
+                  }}
+                >
+                  <Copy size={16} />
+                  Find duplicates here
+                </MenuItem>
+              )}
               {entry.kind === "dir" && galleryHidden.data && (
                 <MenuItem
                   onSelect={() => {
@@ -1202,6 +1214,8 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
             value={typed}
             onChange={setTyped}
             onClear={clearSearch}
+            fuzzy={fuzzy}
+            onFuzzy={setFuzzy}
             expanded={searchOpen || typed !== ""}
             onExpand={setSearchOpen}
             inputRef={searchInput}
@@ -1314,6 +1328,10 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                               {hereStarred ? <StarOff size={16} /> : <Star size={16} />}
                               {hereStarred ? "Remove from starred" : "Add to starred"}
                             </MenuItem>
+                            <MenuItem onSelect={() => (close(), navigate(duplicatesUrl(drive, parent)))}>
+                              <Copy size={16} />
+                              Find duplicates here
+                            </MenuItem>
                             {galleryHidden.data &&
                               (hiddenWith && !hereHidden ? (
                                 <p className={`${MENU_ROW} pointer-events-none text-muted`}>
@@ -1422,7 +1440,8 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
 
           {searching && search.data && !stale && entries.length === 0 && (
             <Empty icon={<SearchX size={20} aria-hidden="true" />} title="No matches">
-              Nothing in {searched} has a name matching “{query}”.
+              Nothing in {searched} has a name {fuzzy ? "close to" : "matching"} “{query}”.
+              {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
             </Empty>
           )}
 

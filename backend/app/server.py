@@ -266,6 +266,28 @@ class NodesDelete(BaseModel):
     ids: NodeIds
 
 
+class FoldersMerge(BaseModel):
+    """`source` goes into `target`; null is the top of the drive. Without
+    `move`, only the copies in `source` go, and its other files stay."""
+    model_config = {"extra": "forbid"}
+    source: str | None
+    target: str | None
+    move: bool = True
+
+
+class MovedFile(BaseModel):
+    id: str
+    parent_id: str | None
+    name: str
+
+
+class MergeUndo(BaseModel):
+    """What the merge answered with."""
+    trashed: list[str] = Field(max_length=1_000_000)
+    moved: list[MovedFile] = Field(max_length=1_000_000)
+    made: list[str] = Field(max_length=1_000_000)
+
+
 class NodesStar(BaseModel):
     ids: NodeIds
     starred: bool = True
@@ -870,11 +892,13 @@ async def list_tree(parent: str | None = None, drive: Drive = Depends(unlocked_d
 
 @router.get("/drives/{name}/search")
 async def search(q: Annotated[str, Query(max_length=200)], parent: str | None = None,
-                 limit: Annotated[int, Query(ge=1, le=1000)] = 200, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+                 limit: Annotated[int, Query(ge=1, le=1000)] = 200, fuzzy: bool = False,
+                 drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
     """Searches file and folder names under the folder `parent`, or across the
-    whole drive. `total` counts every match; at most `limit` are returned,
+    whole drive; with `fuzzy`, also finds names close to what was typed (typos,
+    letters left out). `total` counts every match; at most `limit` are returned,
     best first."""
-    results, total = store.search(drive, q, limit, parent)
+    results, total = store.search(drive, q, limit, parent, fuzzy)
     return {
         "total": total,
         "results": [
@@ -974,7 +998,7 @@ async def get_gallery(request: Request) -> Gallery:
 @router.get("/drives/{name}/gallery")
 async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] = None,
                   album: str | None = None, folder: str | None = None, starred: bool = False,
-                  q: Annotated[str, Query(max_length=200)] = "",
+                  q: Annotated[str, Query(max_length=200)] = "", fuzzy: bool = False,
                   order: Annotated[str, Query(pattern="^(newest|oldest)$")] = "newest",
                   offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=1000)] = 200,
                   drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
@@ -982,11 +1006,11 @@ async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] 
     (folders hidden from the gallery left out), one album's, or those right
     in one folder (`folder` "root" for the top of the drive); of one `kind`
     or both; with `starred`, only what is starred or in a starred folder; with `q`, only
-    those with every word of it in their name or (except with `folder`) in a folder's they are in. `total`, `months` (how many in each, in the same order) and
+    those with every word of it in their name or (except with `folder`) in a folder's they are in (`fuzzy`: or something close to it). `total`, `months` (how many in each, in the same order) and
     `undated` (not dated by when taken, nor read for it yet) count every one. `at` is when it was
     taken, last modified or added (`source`); a time taken is the camera's
     own, given as UTC (`local`), so show it in UTC."""
-    items = gallery.select(drive, kind, album, folder, starred, q)
+    items = gallery.select(drive, kind, album, folder, starred, q, fuzzy)
     if order == "oldest":
         items = items[::-1]   # a copy: `select` may hand back the cached list
     first = offset == 0
@@ -1671,14 +1695,17 @@ async def cancel_hashes(request: Request, drive: Drive = Depends(unlocked_drive)
 
 
 @router.get("/drives/{name}/duplicates")
-async def list_duplicates(limit: Annotated[int, Query(ge=1, le=10_000)] = 100, drive: Drive = Depends(unlocked_drive),
+async def list_duplicates(limit: Annotated[int, Query(ge=1, le=10_000)] = 100, folder: str | None = None,
+                          elsewhere: bool = False, drive: Drive = Depends(unlocked_drive),
                           store: Storage = Depends(get_store)):
     """Files with the same contents as another in the drive, by content hash:
     `groups` of them, those that waste the most first and the first uploaded
     first in each, with where each file is. `total` counts every group,
     `copies` the files that could go with one of each kept, `wasted` their
-    bytes. A file with no hash yet isn't looked at (see /hashes)."""
-    found = store.duplicates(drive, limit)
+    bytes. A file with no hash yet isn't looked at (see /hashes). With
+    `folder`, only files in it, subfolders included, count; with `elsewhere`
+    too, those in it that have a copy anywhere in the drive, and that copy."""
+    found = store.duplicates(drive, limit, folder, elsewhere)
     return {**found, "groups": [
         {"size": size, "entries": [{**asdict(e), "path": [{"id": p.id, "name": p.name} for p in path]}
                                    for e, path in files]}
@@ -1691,6 +1718,69 @@ async def trash_duplicates(body: NodesDelete, request: Request, drive: Drive = D
     """Puts copies in the trash. 409, and nothing is moved, if that would
     leave no copy of one of them outside it."""
     store.trash_copies(drive, body.ids)
+    _changed(request)
+    return Response(status_code=204)
+
+
+@router.get("/drives/{name}/duplicates/folders")
+async def list_duplicate_folders(limit: Annotated[int, Query(ge=1, le=1000)] = 50, folder: str | None = None,
+                                 elsewhere: bool = False, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    """Pairs of folders with files in common, by content hash, those that
+    share the most first. `total` counts every pair; `common` the contents
+    left out for being in too many folders to say anything about them. With
+    `folder`, only pairs in it (or of it and one in it); with `elsewhere` too,
+    those with one of the two in it."""
+    found = store.folder_pairs(drive, limit, folder, elsewhere)
+    return {**found, "pairs": [
+        {**pair, "folders": [{**f, "path": [{"id": p.id, "name": p.name} for p in f["path"]]} for f in pair["folders"]]}
+        for pair in found["pairs"]]}
+
+
+@router.post("/drives/{name}/duplicates/folders/plan")
+async def plan_merge(body: FoldersMerge, limit: Annotated[int, Query(ge=0, le=10_000)] = 200,
+                     drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    """What merging the folders would do, changing nothing: the `copies` that
+    go to the trash, the files that move (`moves`, `renamed` counting those
+    whose name is taken there) and those that stay (`rest`), each with its
+    first `limit` `entries`: `place` is where in the folder the file is,
+    `new_name` the name it gets if it can't keep its own, and `kept` where the
+    file is that a copy is a copy of, from the top of the drive. `unhashed` of the files that aren't copies
+    have no hash yet, so could be."""
+    plan = store.merge_plan(drive, body.source, body.target, body.move)
+
+    def part(rows):
+        return {"files": len(rows), "size": sum(r["size"] for r in rows)}
+
+    def entries(rows):
+        return [{**asdict(store.stat(drive, r["id"])), "place": plan.names[r["id"]]} for r in rows[:limit]]
+    moved = [r for r, _, _ in plan.moves]
+    new_names = [None if plan.names[r["id"]].rpartition("/")[2] == name else name for r, _, name in plan.moves]
+    return {
+        "copies": {**part(plan.copies), "entries": [
+            {**e, "kept": "/".join(p.name for p in store.path(drive, plan.kept[e["id"]]))} for e in entries(plan.copies)]},
+        "moves": {**part(moved), "renamed": sum(n is not None for n in new_names),
+                  "entries": [{**e, "new_name": new} for e, new in zip(entries(moved), new_names)]},
+        "rest": {**part(plan.rest), "entries": entries(plan.rest)},
+        "unhashed": sum(r["content_hash"] is None and r["size"] > 0 for r in moved + plan.rest),
+        "empties": body.source is not None and body.source in plan.trash,
+    }
+
+
+@router.post("/drives/{name}/duplicates/folders/merge")
+async def merge_folders(body: FoldersMerge, request: Request, drive: Drive = Depends(unlocked_drive),
+                        store: Storage = Depends(get_store)):
+    """Merges `source` into `target`, all or nothing: files `target` has too
+    go to the trash, the others move there. Answers with what /undo takes."""
+    done = store.merge(drive, body.source, body.target, body.move)
+    _changed(request)
+    return done
+
+
+@router.post("/drives/{name}/duplicates/folders/undo", status_code=204)
+async def undo_merge(body: MergeUndo, request: Request, drive: Drive = Depends(unlocked_drive),
+                     store: Storage = Depends(get_store)):
+    """Puts everything a merge moved back where it was."""
+    store.undo_merge(drive, body.trashed, [(m.id, m.parent_id, m.name) for m in body.moved], body.made)
     _changed(request)
     return Response(status_code=204)
 
@@ -2010,13 +2100,13 @@ async def remove_music_library(request: Request, drive: Drive = Depends(unlocked
 
 @router.get("/drives/{name}/music/songs")
 async def music_songs(request: Request, q: Text = None, artist: str | None = None, album: str | None = None,
-                      genre: Text = None, sort: SongSort = "album", desc: bool = False,
+                      genre: Text = None, fuzzy: bool = False, sort: SongSort = "album", desc: bool = False,
                       offset: Offset = 0, limit: Limit = 500, drive: Drive = Depends(unlocked_drive)):
-    """Songs, filtered by words in their tags (`q`), by `artist` or `album`
+    """Songs, filtered by words in their tags (`q`, loosely with `fuzzy`), by `artist` or `album`
     id, or by `genre` name, and sorted: by their tags, or by how often or
     how lately they were listened to. `total` counts them all."""
     index = _library(request, drive)
-    found = music.find_songs(index, q, artist, album, genre)
+    found = music.find_songs(index, q, artist, album, genre, fuzzy)
     if sort in PLAY_SORTS:
         stats, by = request.app.state.history.song_stats(drive.id), PLAY_SORTS[sort]
         title = music.SONG_SORTS["title"]
@@ -2087,14 +2177,15 @@ async def music_genres(request: Request, drive: Drive = Depends(unlocked_drive))
 
 
 @router.get("/drives/{name}/music/search")
-async def music_search(request: Request, q: Annotated[str, Query(max_length=200)],
+async def music_search(request: Request, q: Annotated[str, Query(max_length=200)], fuzzy: bool = False,
                        limit: Annotated[int, Query(ge=1, le=200)] = 20, drive: Drive = Depends(unlocked_drive)):
     """Songs, albums and artists whose tags hold every word of `q`, up to
-    `limit` of each; `totals` counts all the matches."""
+    `limit` of each; `totals` counts all the matches. With `fuzzy`, something
+    close to a word will do, and the closest come first."""
     index = _library(request, drive)
-    songs = sorted(music.find_songs(index, q), key=music.SONG_SORTS["title"])
-    albums = sorted(music.find_albums(index, q), key=music.ALBUM_SORTS["name"])
-    artists = sorted(music.find_artists(index, q), key=music.ARTIST_SORTS["name"])
+    songs = music.find_songs(index, q, fuzzy=fuzzy, order=music.SONG_SORTS["title"])
+    albums = music.find_albums(index, q, fuzzy=fuzzy, order=music.ALBUM_SORTS["name"])
+    artists = music.find_artists(index, q, fuzzy=fuzzy, order=music.ARTIST_SORTS["name"])
     return {
         "totals": {"songs": len(songs), "albums": len(albums), "artists": len(artists)},
         "songs": _songs_json(request, drive, index, songs[:limit]),

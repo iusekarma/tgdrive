@@ -528,7 +528,10 @@ Telegram's rate limits, and cached on the server.
 in the folder you are in and everything below it; **Search whole drive**,
 next to the number of matches, widens it. Every word you type must appear in
 the name. Names are decrypted in memory for each search, about half a second
-per 100,000 items.
+per 100,000 items. The **≈** button in the box turns on fuzzy search, there and in
+the Photos and Music search boxes: names with a typo's difference ("vaction") or letters left
+out ("itbch" for "Italy Beach") match too, though numbers have to be right. The choice is
+remembered in the browser.
 
 **Deleting** removes entries at once; the Telegram messages are deleted in
 the background.
@@ -555,7 +558,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/drives/{name}/delete` | Delete the drive and all its files |
 | GET · POST · DELETE | `/api/drives/{name}/webdav` | WebDAV status / turn on or make a new password (`{"password", "read_only"}`; returns it once) / turn off |
 | GET | `/api/drives/{name}/nodes?parent=ID` | List a folder (with breadcrumb path) |
-| GET | `/api/drives/{name}/search?q=X&parent=ID` | Search names across the whole drive, or with `parent` only under that folder |
+| GET | `/api/drives/{name}/search?q=X&parent=ID` | Search names across the whole drive, or with `parent` only under that folder; `fuzzy=true` finds close names too (also on `/gallery`, `/music/songs` and `/music/search`) |
 | POST | `/api/drives/{name}/folders` | Create a folder (`"exist_ok": true` returns one already there) |
 | PATCH | `/api/drives/{name}/nodes/{id}` | Rename and/or move |
 | DELETE | `/api/drives/{name}/nodes/{id}` | Delete a file or folder |
@@ -584,8 +587,11 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/drives/{name}/chunks` | The same, summed over `ids` (files, and everything under folders) |
 | GET · POST · DELETE | `/api/drives/{name}/reformat` | Old-format chunks left and the rewrite in progress / rewrite those of `ids` (files and folders) or the whole drive, saying how many it `added` / stop |
 | POST | `/api/drives/{name}/reformat/pause` · `/resume` | Pause or resume the rewrite |
-| GET | `/api/drives/{name}/duplicates` | Files with the same contents, in groups, those that waste the most first (`limit` groups), with where each is |
+| GET | `/api/drives/{name}/duplicates` | Files with the same contents, in groups, those that waste the most first (`limit` groups), with where each is; only in `folder` and those in it, or with `elsewhere=true` also with the copies its files have in the rest of the drive |
 | POST | `/api/drives/{name}/duplicates/trash` | Move copies (`ids`) to the trash; refused if no copy of one would be left |
+| GET | `/api/drives/{name}/duplicates/folders` | Pairs of folders with files in common, those that share the most first (`limit` pairs); `folder` and `elsewhere` as above |
+| POST | `/api/drives/{name}/duplicates/folders/plan` · `/merge` | What merging the folder `source` into `target` (null: the top of the drive) would do / do it: files `target` has too go to the trash, the others move there, or stay with `{"move": false}` |
+| POST | `/api/drives/{name}/duplicates/folders/undo` | Undo a merge, given what it answered with |
 | GET · POST · DELETE | `/api/drives/{name}/hashes` | Files with no content hash, those that could be copies (`twins`) and the hashing in progress / hash the possible copies, or every file with `{"all": true}` / stop |
 | POST | `/api/drives/{name}/hashes/pause` · `/resume` | Pause or resume the hashing |
 | GET · PUT · DELETE | `/api/drives/{name}/music` | The music library's settings, counts and tag reading / create it or change its settings (`{"folders", ...}`) / turn it off |

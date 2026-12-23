@@ -93,12 +93,17 @@ export function Breadcrumbs({ drive, path }: { drive: string; path: Crumb[] }) {
   );
 }
 
-/** The search box. On a narrow bar it is a button, until pressed or in use; then it takes the bar over (`expanded`). */
+/**
+ * The search box, with a switch for fuzzy search in it. On a narrow bar it is a
+ * button, until pressed or in use; then it takes the bar over (`expanded`).
+ */
 export function SearchBox({
   label,
   value,
   onChange,
   onClear,
+  fuzzy,
+  onFuzzy,
   expanded,
   onExpand,
   inputRef,
@@ -107,6 +112,8 @@ export function SearchBox({
   value: string;
   onChange: (value: string) => void;
   onClear: () => void;
+  fuzzy: boolean;
+  onFuzzy: (fuzzy: boolean) => void;
   expanded: boolean;
   onExpand: (expanded: boolean) => void;
   inputRef: RefObject<HTMLInputElement | null>;
@@ -128,6 +135,8 @@ export function SearchBox({
         </button>
       )}
       <label
+        // Moving on to the buttons inside keeps it open.
+        onBlur={(e) => value === "" && !e.currentTarget.contains(e.relatedTarget) && onExpand(false)}
         className={`group relative @2xl:block @2xl:w-52 @2xl:flex-none @4xl:w-72 ${expanded ? "block min-w-0 flex-1" : "hidden"}`}
       >
         <span className="sr-only">{label}</span>
@@ -140,18 +149,32 @@ export function SearchBox({
           ref={inputRef}
           type="text"
           role="searchbox"
+          aria-label={label}
           placeholder={label}
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          onBlur={() => value === "" && onExpand(false)}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               onClear();
               e.currentTarget.blur();
             }
           }}
-          className="h-9 w-full rounded-lg border border-line bg-transparent pl-8 pr-8 text-base text-ink placeholder:text-muted hover:border-ink/25 focus:border-accent sm:text-sm"
+          className="h-9 w-full rounded-lg border border-line bg-transparent pl-8 pr-16 text-base text-ink placeholder:text-muted hover:border-ink/25 focus:border-accent sm:text-sm"
         />
+        <button
+          type="button"
+          aria-label="Fuzzy search"
+          aria-pressed={fuzzy}
+          title={`Fuzzy search is ${fuzzy ? "on" : "off"}: ${fuzzy ? "names close to what you type match too" : "words have to be in the name as typed"}`}
+          // The cursor stays in the box.
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => onFuzzy(!fuzzy)}
+          className={`absolute right-8 top-1 inline-flex h-7 w-7 items-center justify-center rounded-md text-base leading-none transition-colors ${
+            fuzzy ? "bg-accent/15 text-accent" : "text-muted hover:bg-ink/5 hover:text-ink"
+          }`}
+        >
+          <span aria-hidden="true">≈</span>
+        </button>
         {value ? (
           <button
             type="button"

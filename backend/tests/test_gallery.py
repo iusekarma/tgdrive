@@ -200,6 +200,11 @@ class GalleryTest(unittest.TestCase):
         self.assertEqual(found("rome beach trip"), [beach])
         self.assertEqual(found("italy", kind="video"), [clip])
         self.assertEqual(found("nowhere"), [])
+        # Loosely when asked: typos and letters left out, in folders' names too.
+        self.assertEqual(found("itlay beahc"), [])
+        self.assertEqual(found("itlay beahc", fuzzy="true"), [beach])
+        self.assertEqual(found("bch", fuzzy="true"), [beach, loose])
+        self.assertEqual(found("  ", fuzzy="true"), [beach, clip, loose])
         self.assertEqual(found("  "), [beach, clip, loose])
         # Inside a folder only the files' own names do.
         self.assertEqual(found("rome", folder=day), [])

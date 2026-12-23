@@ -32,8 +32,10 @@ import json
 import os
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from ..fuzzy import Fuzzy, fold
 from ..storage import Drive, Entry, NotFound, Storage, StorageError
 
 #: Files counted as songs, by extension. Some (WMA, APE...) don't play in
@@ -409,9 +411,38 @@ def _matches(words: list[str], *texts: str | None) -> bool:
     return all(w in hay for w in words)
 
 
-def find_songs(index: Index, q: str | None = None, artist_id: str | None = None,
-               album_id: str | None = None, genre: str | None = None) -> list[Song]:
+def _song_texts(s: Song) -> tuple[str | None, ...]:
+    """What a search looks for its words in."""
+    return s.title, s.artist, s.album, s.album_artist, s.genre, s.name
+
+
+def _album_texts(a: Album) -> tuple[str | None, ...]:
+    return a.name, a.artist
+
+
+def _artist_texts(a: Artist) -> tuple[str | None, ...]:
+    return (a.name,)
+
+
+def _search(pool: list, q: str | None, texts: Callable, fuzzy: bool, order: Callable | None) -> list:
+    """Those of `pool` with every word of `q` in their `texts`; with `fuzzy`
+    something close to it will do (see fuzzy.py), and the closest come first.
+    `order` is a sort key (with `fuzzy`, among those equally close)."""
     words = _words(q)
+    if order is not None:
+        pool = sorted(pool, key=order)
+    if not words:
+        return pool
+    if not fuzzy:
+        return [x for x in pool if _matches(words, *texts(x))]
+    close = Fuzzy(q)
+    costs = ((close.cost(fold(" ".join(t for t in texts(x) if t))), x) for x in pool)
+    return [x for _, x in sorted(((c, x) for c, x in costs if c is not None), key=lambda found: found[0])]
+
+
+def find_songs(index: Index, q: str | None = None, artist_id: str | None = None,
+               album_id: str | None = None, genre: str | None = None, fuzzy: bool = False,
+               order: Callable | None = None) -> list[Song]:
     if album_id is not None:
         album = index.albums.get(album_id)
         pool = [index.songs[s] for s in album.songs] if album else []
@@ -423,14 +454,12 @@ def find_songs(index: Index, q: str | None = None, artist_id: str | None = None,
         pool = [index.songs[s] for s in g.songs] if g else []
     else:
         pool = list(index.songs.values())
-    if words:
-        pool = [s for s in pool if _matches(words, s.title, s.artist, s.album, s.album_artist, s.genre, s.name)]
-    return pool
+    return _search(pool, q, _song_texts, fuzzy, order)
 
 
 def find_albums(index: Index, q: str | None = None, artist_id: str | None = None,
-                genre: str | None = None) -> list[Album]:
-    words = _words(q)
+                genre: str | None = None, fuzzy: bool = False,
+                order: Callable | None = None) -> list[Album]:
     if artist_id is not None:
         artist = index.artists.get(artist_id)
         pool = [index.albums[a] for a in artist.albums + artist.appears_on] if artist else []
@@ -439,17 +468,12 @@ def find_albums(index: Index, q: str | None = None, artist_id: str | None = None
         pool = [index.albums[a] for a in g.albums] if g else []
     else:
         pool = list(index.albums.values())
-    if words:
-        pool = [a for a in pool if _matches(words, a.name, a.artist)]
-    return pool
+    return _search(pool, q, _album_texts, fuzzy, order)
 
 
-def find_artists(index: Index, q: str | None = None) -> list[Artist]:
-    words = _words(q)
-    pool = list(index.artists.values())
-    if words:
-        pool = [a for a in pool if _matches(words, a.name)]
-    return pool
+def find_artists(index: Index, q: str | None = None, fuzzy: bool = False,
+                 order: Callable | None = None) -> list[Artist]:
+    return _search(list(index.artists.values()), q, _artist_texts, fuzzy, order)
 
 
 SONG_SORTS = {

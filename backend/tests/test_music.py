@@ -238,6 +238,11 @@ class MusicApiTest(unittest.TestCase):
         # Words from any tag, in any order; ids stay put from one build to the next.
         found = self.c.get("/api/drives/main/music/search", params={"q": "record band"}).json()
         self.assertEqual((found["totals"]["songs"], found["albums"][0]["id"]), (2, record["id"]))
+        typo = {"q": "recrod bnad"}
+        self.assertEqual(self.c.get("/api/drives/main/music/search", params=typo).json()["totals"]["songs"], 0)
+        loose = self.c.get("/api/drives/main/music/search", params={**typo, "fuzzy": "true"}).json()
+        self.assertEqual((loose["totals"], loose["albums"][0]["id"]), (found["totals"], record["id"]))
+        self.assertEqual(self.songs(**typo, fuzzy="true")["total"], 2)
         self.assertEqual([s["title"] for s in self.songs(sort="title", desc="true")["songs"]][:2], ["Z", "Y"])
         page = self.songs(sort="title", offset=1, limit=2)
         self.assertEqual((page["total"], [s["title"] for s in page["songs"]]), (7, ["Two", "V"]))

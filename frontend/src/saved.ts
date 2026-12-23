@@ -19,3 +19,6 @@ export function useSavedFlag(key: string): [boolean, (on: boolean) => void] {
   }
   return [on, change];
 }
+
+/** Whether searches are fuzzy (find names close to what was typed): one choice for every search box. */
+export const useFuzzySearch = () => useSavedFlag("tgdrive.fuzzySearch");

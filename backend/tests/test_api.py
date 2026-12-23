@@ -664,6 +664,9 @@ class ApiTest(unittest.TestCase):
         r = c.get("/api/drives/main/search", params={"q": "BEA"}).json()
         self.assertEqual(r["total"], 1)
         self.assertEqual((r["results"][0]["name"], r["results"][0]["path"]), ("beach.jpg", [{"id": folder, "name": "Trips"}]))
+        for fuzzy, total in (("false", 0), ("true", 1)):
+            r = c.get("/api/drives/main/search", params={"q": "baech", "fuzzy": fuzzy})
+            self.assertEqual(r.json()["total"], total)
         empty = c.post("/api/drives/main/folders", json={"name": "Empty"}).json()["id"]
         for parent, total in ((folder, 1), (empty, 0)):
             r = c.get("/api/drives/main/search", params={"q": "beach", "parent": parent})

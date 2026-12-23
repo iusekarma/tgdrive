@@ -11,7 +11,7 @@ from PIL import Image
 from app import crypto, db, passing
 from app.hashing import HashScanner
 from app.reformat import Reformatter
-from app.storage import Conflict, NotFound, Storage
+from app.storage import Conflict, NotFound, Storage, StorageError
 from app.tasks import Tasks
 from app.transport.local import LocalTransport
 from app.uploadqueue import UploadQueue
@@ -208,6 +208,183 @@ class DuplicatesTest(Base):
             s.trash_copies(d, ["nope"])
 
 
+class FolderPairsTest(Base):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.a = self.store.mkdir(self.drive, None, "A")
+        self.b = self.store.mkdir(self.drive, None, "B")
+
+    async def put(self, parent, **files):
+        return {n: await self.store.upload(self.drive, parent, n, gen(data)) for n, data in files.items()}
+
+    def tree(self, parent=None):
+        """{path: id} of every file outside the trash under the folder."""
+        return {path: e.id for top in self.store.list(self.drive, parent)
+                for path, e in self.store.walk(self.drive, top.id) if e.kind == "file"}
+
+    def pairs(self):
+        return [["/".join(p.name for p in f["path"]) for f in sorted(x["folders"], key=lambda f: [p.name for p in f["path"]])]
+                for x in self.store.folder_pairs(self.drive)["pairs"]]
+
+    async def test_collections_with_files_in_common(self):
+        s, d = self.store, self.drive
+        a = await self.put(self.a, a=b"aaa", b=b"bbb", c=b"ccc")
+        b = await self.put(self.b, b=b"bbb", c=b"ccc", e=b"eee")
+        before = self.tree()
+        found = s.folder_pairs(d)
+        self.assertEqual((found["total"], found["pairs"][0]["size"]), (1, 6))
+        self.assertEqual([(f["files"], f["copies"], f["direct"]) for f in found["pairs"][0]["folders"]], [(3, 2, False)] * 2)
+        self.assertEqual([[e.name for e in x["sample"]] for x in (found["pairs"][0], *found["pairs"][0]["folders"])],
+                         [["b", "c"], ["a"], ["e"]])
+        done = s.merge(d, self.b, self.a)
+        self.assertEqual(self.tree(), {"A/a": a["a"], "A/b": a["b"], "A/c": a["c"], "A/e": b["e"]})
+        self.assertEqual([e.id for e, _, _ in s.trashed(d)], [self.b])   # the copies in it, as one item
+        self.assertEqual(s.folder_pairs(d)["pairs"], [])
+        s.undo_merge(d, done["trashed"], [(m["id"], m["parent_id"], m["name"]) for m in done["moved"]], done["made"])
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(s.trashed(d), [])
+
+    async def test_files_are_listed_in_natural_order(self):
+        await self.put(self.b, **{"photo 10": b"1", "photo 4": b"2", "10": b"3", "Photo 5": b"4"})
+        plan = self.store.merge_plan(self.drive, self.b, self.a)
+        self.assertEqual([name for _, _, name in plan.moves], ["10", "photo 4", "Photo 5", "photo 10"])
+
+    async def test_only_the_copies(self):
+        s, d = self.store, self.drive
+        await self.put(self.a, x=b"same")
+        b = await self.put(self.b, y=b"same", z=b"mine")
+        done = s.merge(d, self.b, self.a, move=False)
+        self.assertEqual((done["trashed"], done["moved"]), ([b["y"]], []))
+        self.assertEqual(sorted(self.tree()), ["A/x", "B/z"])
+
+    async def test_names_and_subfolders(self):
+        s, d = self.store, self.drive
+        await self.put(self.a, **{"n.txt": b"one", "sub": b"a file"})
+        there = s.mkdir(d, self.a, "both")
+        await self.put(there, p=b"in both")
+        for name, data in (("both", b"q"), ("sub", b"r"), ("new", b"s")):
+            await self.put(s.mkdir(d, self.b, name), f=data)
+        s.mkdir(d, self.b, "hollow")
+        await self.put(self.b, **{"n.txt": b"two", "p": b"in both"})
+        before = self.tree()
+        done = s.merge(d, self.b, self.a)
+        self.assertEqual(sorted(self.tree()), ["A/both/f", "A/both/p", "A/n (2).txt", "A/n.txt", "A/new/f", "A/sub", "A/sub (2)/f"])
+        self.assertEqual(len(done["made"]), 2)
+        s.undo_merge(d, done["trashed"], [(m["id"], m["parent_id"], m["name"]) for m in done["moved"]], done["made"])
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(sorted(e.name for e in s.list(d, self.a)), ["both", "n.txt", "sub"])
+
+    async def test_unknown_and_empty_files_are_kept(self):
+        s, d = self.store, self.drive
+        await self.put(self.a, x=b"same", none=b"")
+        await self.old("x", b"same", self.b)
+        await self.put(self.b, none=b"")
+        s.merge(d, self.b, self.a)
+        self.assertEqual(sorted(self.tree()), ["A/none", "A/none (2)", "A/x", "A/x (2)"])
+
+    async def test_a_folder_in_the_other(self):
+        s, d = self.store, self.drive
+        inner = s.mkdir(d, self.a, "in")
+        deep = s.mkdir(d, inner, "in")
+        other = s.mkdir(d, self.a, "other")
+        await self.put(self.a, x=b"same", y=b"yy")
+        await self.put(inner, x2=b"same", z=b"zz")
+        await self.put(deep, w=b"ww")
+        await self.put(other, o=b"oo")
+        self.assertEqual(self.pairs(), [["A", "A/in"]])
+        done = s.merge(d, self.a, inner)   # the outer one: only what is right in it, and it stays
+        self.assertEqual(sorted(self.tree()), ["A/in/in/w", "A/in/x2", "A/in/y", "A/in/z", "A/other/o"])
+        s.undo_merge(d, done["trashed"], [(m["id"], m["parent_id"], m["name"]) for m in done["moved"]], done["made"])
+        s.merge(d, inner, self.a)
+        self.assertEqual(sorted(self.tree()), ["A/in (2)/w", "A/other/o", "A/x", "A/y", "A/z"])
+
+    async def test_the_top_of_the_drive(self):
+        s, d = self.store, self.drive
+        await self.put(None, x=b"same", y=b"yy")
+        await self.put(self.a, x=b"same", z=b"zz")
+        self.assertEqual(self.pairs(), [["", "A"]])
+        s.merge(d, None, self.a)
+        self.assertEqual(sorted(self.tree()), ["A/x", "A/y", "A/z"])
+
+    async def test_folders_of_the_same_name_pair_those_around_them(self):
+        s, d = self.store, self.drive
+        for disc in ("disc 1", "disc 2"):
+            for top in (self.a, self.b):
+                await self.put(s.mkdir(d, top, disc), f=disc.encode())
+        self.assertEqual(self.pairs(), [["A", "B"]])
+        c, e = s.mkdir(d, None, "C"), s.mkdir(d, None, "E")   # only one such pair says nothing of what is around
+        for top in (c, e):
+            await self.put(s.mkdir(d, top, "cam"), f=b"a much longer file")
+        self.assertEqual(self.pairs(), [["C/cam", "E/cam"], ["A", "B"]])
+
+    async def test_only_in_a_folder(self):
+        s, d = self.store, self.drive
+        one, two = s.mkdir(d, self.a, "one"), s.mkdir(d, self.a, "two")
+        await self.put(one, x=b"in both", y=b"over there")
+        await self.put(two, x=b"in both")
+        await self.put(self.b, x=b"in both", y=b"over there", z=b"none of A's")
+        await self.put(None, z=b"none of A's")
+
+        def names(**kw):
+            return sorted(sorted("/".join([p.name for p in path] + [e.name]) for e, path in files)
+                          for _, files in s.duplicates(d, **kw)["groups"])
+
+        def pairs(**kw):
+            return sorted(["/".join(p.name for p in f["path"]) for f in x["folders"]] for x in s.folder_pairs(d, **kw)["pairs"])
+        self.assertEqual(names(folder=self.a), [["A/one/x", "A/two/x"]])
+        self.assertEqual(names(folder=self.a, elsewhere=True), [["A/one/x", "A/two/x", "B/x"], ["A/one/y", "B/y"]])
+        self.assertEqual(names(folder=one), [])
+        self.assertEqual(len(names()), 3)
+        self.assertEqual(pairs(within=self.a), [["A/one", "A/two"]])
+        self.assertEqual(pairs(within=self.a, elsewhere=True), [["A/one", "A/two"], ["A/one", "B"], ["A/two", "B"]])
+        self.assertEqual(pairs(within=one, elsewhere=True), [["A/one", "A/two"], ["A/one", "B"]])
+        self.assertEqual(len(pairs()), 4)
+        s.trash(d, [self.a])
+        for look in (lambda: names(folder=one), lambda: pairs(within=one), lambda: names(folder="nope")):
+            with self.assertRaises(NotFound):
+                look()
+
+    async def test_pairs_around_stay_in_the_folder(self):
+        s, d = self.store, self.drive
+        for top in (self.a, self.b):
+            deep = s.mkdir(d, top, "same")
+            for disc in ("disc 1", "disc 2"):
+                await self.put(s.mkdir(d, deep, disc), f=disc.encode())
+        same = next(e.id for e in s.list(d, self.a))
+        for folder in (self.a, same):
+            found = s.folder_pairs(d, within=folder, elsewhere=True)["pairs"]
+            self.assertEqual([[p.name for p in f["path"]] for f in found[0]["folders"]], [["A", "same"], ["B", "same"]])
+            self.assertEqual(len(found), 1)
+            self.assertEqual(s.folder_pairs(d, within=folder)["pairs"], [])
+
+    async def test_a_file_that_is_everywhere(self):
+        for i in range(4):
+            await self.put(self.store.mkdir(self.drive, None, f"f{i}"), x=b"same")
+        with mock.patch("app.storage.PAIR_FOLDERS", 3):
+            found = self.store.folder_pairs(self.drive)
+        self.assertEqual((found["total"], found["common"]), (0, 1))
+        self.assertEqual(self.store.folder_pairs(self.drive, 2)["total"], 6)
+
+    async def test_refused(self):
+        s, d = self.store, self.drive
+        x = (await self.put(self.a, x=b"same"))["x"]
+        for source, target in ((self.a, self.a), (x, self.a)):
+            with self.assertRaises(StorageError):
+                s.merge(d, source, target)
+        s.trash(d, [self.b])
+        with self.assertRaises(NotFound):
+            s.merge(d, self.a, self.b)
+        self.assertEqual(self.tree(), {"A/x": x})
+
+    async def test_a_folder_still_being_uploaded_to_stays(self):
+        s, d = self.store, self.drive
+        await self.put(self.a, x=b"same")
+        x = (await self.put(self.b, x=b"same", y=b"yy"))
+        with s.conn:
+            s.conn.execute("UPDATE nodes SET state = 'uploading' WHERE id = ?", (x["y"],))
+        self.assertEqual(s.merge(d, self.b, self.a)["trashed"], [x["x"]])
+
+
 class HashJobTest(Base):
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -314,6 +491,29 @@ class HashApiTest(unittest.TestCase):
                 self.assertEqual(c.post(url + "/pause").json()["job"]["state"], "done")
                 self.assertEqual(c.delete(url).status_code, 204)
                 self.assertIsNone(c.get(url).json()["job"])
+
+                into = c.post("/api/drives/main/folders", json={"name": "f", "parent_id": None}).json()["id"]
+                c.put("/api/drives/main/files", params={"filename": "c", "parent": into}, content=b"same")
+                folders = "/api/drives/main/duplicates/folders"
+                both = c.get(folders).json()["pairs"][0]["folders"]
+                self.assertEqual([[p["name"] for p in f["path"]] for f in both], [[], ["f"]])
+                scope = {"folder": into}
+                self.assertEqual(c.get("/api/drives/main/duplicates", params=scope).json()["total"], 0)
+                self.assertEqual(c.get(folders, params=scope).json()["total"], 0)
+                scope["elsewhere"] = True
+                self.assertEqual(c.get("/api/drives/main/duplicates", params=scope).json()["copies"], 2)
+                self.assertEqual(c.get(folders, params=scope).json()["total"], 1)
+                merge = {"source": None, "target": into}
+                plan = c.post(folders + "/plan", json=merge).json()
+                self.assertEqual([(e["place"], e["kept"]) for e in plan["copies"]["entries"]], [("a", "f/c"), ("b", "f/c")])
+                self.assertEqual([(e["place"], e["new_name"]) for e in plan["moves"]["entries"]], [("c", "c (2)")])
+                self.assertFalse(plan["empties"])
+                done = c.post(folders + "/merge", json=merge).json()
+                names = lambda: [e["name"] for e in c.get("/api/drives/main/nodes").json()["entries"]]
+                self.assertEqual(names(), ["f"])
+                self.assertEqual(c.post(folders + "/undo", json=done).status_code, 204)
+                self.assertEqual(names(), ["f", "a", "b", "c"])
+                self.assertEqual(c.post(folders + "/merge", json={"source": into, "target": into}).status_code, 400)
 
 
 if __name__ == "__main__":

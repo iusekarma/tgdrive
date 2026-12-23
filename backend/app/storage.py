@@ -4,19 +4,23 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import hashlib
+import itertools
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import uuid
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Awaitable, Callable, Protocol
+from typing import AsyncIterator, Awaitable, Callable, Iterable, Protocol
 
 from . import crypto, db, thumbs
 from .chunkcache import DiskCache
+from .fuzzy import Fuzzy, fold
 from .transport import BACKGROUND, UPLOAD, BlobRef, Transport, Wait, labelled, on_wait, prioritized
 
 CHUNK_SIZE = 16 * 1024 * 1024  # plaintext bytes per Telegram message
@@ -331,6 +335,15 @@ def _new_id() -> str:
     return uuid.uuid4().hex
 
 
+def _unused_name(name: str, taken: set[str]) -> str:
+    """`name`, or "name (2).ext" and so on if it is taken."""
+    stem, dot, ext = name.rpartition(".") if "." in name.lstrip(".") else (name, "", "")
+    n, out = 2, name
+    while out in taken:
+        out, n = f"{stem} ({n}){dot}{ext}", n + 1
+    return out
+
+
 async def _rechunk(source: AsyncIterator[bytes], size: int) -> AsyncIterator[tuple[bytes, bool]]:
     """Regroup arbitrary-sized pieces into fixed-size chunks, flagging the last.
     Always yields at least one chunk, so an empty file is still authenticated."""
@@ -537,6 +550,70 @@ _LIVE_DIRS = (
     "WHERE c.kind = 'dir' AND c.trashed_at IS NULL) ")
 _LIVE_FILE = ("drive_id = ?1 AND kind = 'file' AND state = 'ready' AND trashed_at IS NULL "
               "AND (parent_id IS NULL OR parent_id IN (SELECT id FROM dirs))")
+
+
+class _Tree:
+    """A drive's files and folders that aren't in the trash themselves, to
+    walk without a query for each folder. Names stay encrypted."""
+
+    def __init__(self, conn: sqlite3.Connection, drive: Drive):
+        self.rows: dict[str, sqlite3.Row] = {}
+        self.children: dict[str | None, list[sqlite3.Row]] = {}
+        for r in conn.execute(
+                "SELECT id, parent_id, kind, name_enc, size, state, created_at, content_hash FROM nodes "
+                "WHERE drive_id = ? AND trashed_at IS NULL ORDER BY rowid", (drive.id,)):
+            self.rows[r["id"]] = r
+            self.children.setdefault(r["parent_id"], []).append(r)
+
+    def above(self, folder: str | None) -> list[str | None]:
+        """The folder and those it is in, up to the top of the drive (None)."""
+        out = [folder]
+        while folder is not None:
+            folder = self.rows[folder]["parent_id"]
+            out.append(folder)
+        return out
+
+    def folders(self, folder: str | None, other: str | None) -> list[str | None]:
+        """The folders that count as `folder` beside `other`: it and all those
+        in it, each before what it holds. Only itself if `other` is in it, or
+        the two would share files."""
+        return [folder] if folder in self.above(other) else self.under(folder)
+
+    def under(self, folder: str | None) -> list[str | None]:
+        """The folder and all those in it, each before what it holds."""
+        out = [folder]
+        for f in out:   # grows as it goes
+            out += [r["id"] for r in self.children.get(f, ()) if r["kind"] == "dir"]
+        return out
+
+    def files(self, folders: list[str | None]) -> list[sqlite3.Row]:
+        return [r for f in folders for r in self.children.get(f, ()) if r["kind"] == "file" and r["state"] == "ready"]
+
+
+def _contents(files: list[sqlite3.Row]) -> dict[bytes, int]:
+    """The size of each different content among the files, by hash; empty files
+    and those with no hash left out."""
+    return {r["content_hash"]: r["size"] for r in files if r["size"] and r["content_hash"] is not None}
+
+
+@dataclass
+class MergePlan:
+    """What merging a folder into another does (see Storage.merge_plan)."""
+    copies: list[sqlite3.Row]                         # files the other folder has too
+    moves: list[tuple[sqlite3.Row, str | None, str]]  # each file, the folder it goes to, and its name there
+    made: list[tuple[str, str | None, str]]           # folders to make for them: id, parent, name
+    trash: list[str]                                  # what goes to the trash: copies, or folders left with nothing else
+    rest: list[sqlite3.Row]                           # files with no copy that stay, as they aren't to be moved
+    names: dict[str, str]                             # each file's path in the folder, by id
+    kept: dict[str, str]                              # for each copy, the file in the other folder that stays
+
+
+#: Contents in more folders than this don't pair them up: every two of them
+#: would be a pair, over a file that is simply everywhere.
+PAIR_FOLDERS = 50
+#: Files shown of each part of a pair, and how many are looked at to find some with a thumbnail.
+PAIR_SAMPLE = 5
+PAIR_SAMPLE_FROM = 50
 
 
 class Storage:
@@ -977,8 +1054,9 @@ class Storage:
         return out
 
     def search(self, drive: Drive, query: str, limit: int = 200,
-               parent_id: str | None = None) -> tuple[list[tuple[Entry, list[tuple[str, str]]]], int]:
-        """Case-insensitive; every word must appear in the name. Looks through
+               parent_id: str | None = None, fuzzy: bool = False) -> tuple[list[tuple[Entry, list[tuple[str, str]]]], int]:
+        """Case-insensitive; every word must appear in the name, or with `fuzzy`
+        something close to it (see fuzzy.py), closest first. Looks through
         everything under `parent_id`, at any depth, or the whole drive. Names
         are encrypted, so this decrypts those it looks through in memory: about
         half a second per 100,000 items. Returns up to `limit` (entry, path)
@@ -1003,13 +1081,25 @@ class Storage:
         above = [(e.id, e.name) for e in self.path(drive, parent_id)]
         whole = " ".join(terms)
 
+        close = Fuzzy(query) if fuzzy else None
+        costs: dict[str, int] = {}   # of what matches
+
+        def matches(r: sqlite3.Row) -> bool:
+            if close is None:
+                name = names[r["id"]].casefold()
+                return all(t in name for t in terms)
+            cost = close.cost(fold(names[r["id"]]))
+            if cost is not None:
+                costs[r["id"]] = cost
+            return cost is not None
+
         def rank(r: sqlite3.Row) -> tuple:
             name = names[r["id"]].casefold()
             stem = os.path.splitext(name)[0]
             closeness = 0 if whole in (name, stem) else 1 if name.startswith(terms[0]) else 2
-            return closeness, r["kind"] != "dir", name
+            return costs.get(r["id"], 0), closeness, r["kind"] != "dir", name
 
-        hits = sorted((r for r in rows if all(t in names[r["id"]].casefold() for t in terms)), key=rank)
+        hits = sorted((r for r in rows if matches(r)), key=rank)
         results = []
         starred = self._starred_ids(drive)
         for r in hits[:limit]:
@@ -1043,12 +1133,7 @@ class Storage:
 
     def free_name(self, drive: Drive, parent_id: str | None, name: str) -> str:
         """`name`, or "name (2).ext" and so on if the folder already has it."""
-        taken = self._names_in(drive, parent_id)
-        stem, dot, ext = name.rpartition(".") if "." in name.lstrip(".") else (name, "", "")
-        n, out = 2, name
-        while out in taken:
-            out, n = f"{stem} ({n}){dot}{ext}", n + 1
-        return out
+        return _unused_name(name, self._names_in(drive, parent_id))
 
     @staticmethod
     def _check_name(name: str) -> None:
@@ -1661,12 +1746,34 @@ class Storage:
             groups.setdefault(r["content_hash"], []).append(r)
         return [rows for rows in groups.values() if len(rows) > 1]
 
-    def duplicates(self, drive: Drive, limit: int | None = None) -> dict:
-        """The files there is more than one of, by content hash. `total` is how
+    def _copies_in(self, drive: Drive, inside: set[str | None], elsewhere: bool) -> list[list[sqlite3.Row]]:
+        """_copies, only of files in the folders `inside`; with `elsewhere`,
+        their copies in the rest of the drive too."""
+        out = []
+        for rows in self._copies(drive):
+            here = [r for r in rows if r["parent_id"] in inside]
+            if here and elsewhere:
+                out.append(rows)
+            elif len(here) > 1:
+                out.append(here)
+        return out
+
+    def _live_dir(self, drive: Drive, folder: str | None) -> None:
+        self._dir(drive, folder)
+        if self._in_trash(drive, folder):
+            raise NotFound("that folder is in the trash")
+
+    def duplicates(self, drive: Drive, limit: int | None = None, folder: str | None = None,
+                   elsewhere: bool = False) -> dict:
+        """The files there is more than one of, by content hash, in `folder`
+        and those in it (None: the whole drive); with `elsewhere`, also those
+        in it with a copy anywhere else in the drive. `total` is how
         many different contents that is, `copies` how many files could go with
         one of each kept, and `wasted` their bytes. `groups` has the `limit`
         that waste the most: (size, [(entry, the folders it is in)])."""
-        groups = self._copies(drive)
+        self._live_dir(drive, folder)
+        groups = self._copies(drive) if folder is None else self._copies_in(
+            drive, set(_Tree(self.conn, drive).under(folder)), elsewhere)
         groups.sort(key=lambda rows: -rows[0]["size"] * (len(rows) - 1))
         starred = self._starred_ids(drive)
         paths: dict[str | None, list[Entry]] = {}
@@ -1690,6 +1797,220 @@ class Storage:
             if node_id not in safe:
                 raise Conflict(f"no other copy of {self.stat(drive, node_id).name} would be left; nothing was moved")
         self.trash(drive, node_ids)
+
+    def folder_pairs(self, drive: Drive, limit: int | None = None, within: str | None = None,
+                     elsewhere: bool = False) -> dict:
+        """Pairs of folders that have files with the same contents, those that
+        share the most bytes first. Copies pair the folders they are right in;
+        when several folders of the same name in two others pair up (A/disc 1
+        with B/disc 1, A/disc 2 with B/disc 2), the two around them are the
+        pair instead. `total` counts every pair, `common` the contents left
+        out for being in more than PAIR_FOLDERS folders. Of the first `limit`
+        pairs, `pairs` has the `size` of what both have and two `folders`:
+        `path` (empty for the top of the drive), how many `files` and their
+        `size`, how many of them are `copies` of one in the other, and
+        `direct` if files in its subfolders don't count, as the other folder
+        is in it. `sample` has a few entries of what both have, and each
+        folder's of what only it has, those with a thumbnail first. Only
+        folders in `within`, or that one itself, are paired; with `elsewhere`,
+        only one of the two has to be."""
+        self._live_dir(drive, within)
+        tree = _Tree(self.conn, drive)
+        inside = set(tree.under(within))
+        above = functools.cache(tree.above)
+        name = functools.cache(lambda f: drive.keys.decrypt_name(f, tree.rows[f]["name_enc"]))
+
+        def pair_of(a: str | None, b: str | None) -> tuple[str | None, str | None]:
+            return (a, b) if (a or "") < (b or "") else (b, a)
+
+        shared: Counter[tuple[str | None, str | None]] = Counter()
+        common = 0
+
+        def wanted(a: str | None, b: str | None) -> bool:
+            return (a in inside or b in inside) if elsewhere else (a in inside and b in inside)
+
+        for rows in self._copies_in(drive, inside, elsewhere):
+            folders = {r["parent_id"] for r in rows}
+            if len(folders) > PAIR_FOLDERS:
+                common += 1
+                continue
+            for a, b in itertools.combinations(folders, 2):
+                if wanted(a, b):
+                    shared[pair_of(a, b)] += rows[0]["size"]
+
+        def around(a: str | None, b: str | None) -> tuple[str | None, str | None] | None:
+            if a is None or b is None or name(a) != name(b):
+                return None
+            a, b = tree.rows[a]["parent_id"], tree.rows[b]["parent_id"]
+            return None if a in above(b) or b in above(a) or not wanted(a, b) else pair_of(a, b)
+
+        # Deepest first, so a pair made here can be part of one further up.
+        levels: dict[int, list[tuple[str | None, str | None]]] = {}
+        for a, b in shared:
+            levels.setdefault(len(above(a)) + len(above(b)), []).append((a, b))
+        for level in range(max(levels, default=0), 0, -1):
+            parts: dict[tuple[str | None, str | None], list[tuple[str | None, str | None]]] = {}
+            for pair in levels.get(level, ()):
+                up = around(*pair)
+                if up is not None:
+                    parts.setdefault(up, []).append(pair)
+            for up, pairs in parts.items():
+                if up not in shared:
+                    if len(pairs) == 1:
+                        continue
+                    levels.setdefault(level - 2, []).append(up)
+                shared[up] += sum(shared.pop(pair) for pair in pairs)
+
+        starred = self._starred_ids(drive)
+
+        def sample(rows: Iterable[sqlite3.Row]) -> list[Entry]:
+            some = [self._entry(drive, r, starred) for r in itertools.islice(rows, PAIR_SAMPLE_FROM)]
+            return sorted(some, key=lambda e: not e.thumb)[:PAIR_SAMPLE]
+
+        out = []
+        for (a, b), _ in shared.most_common(limit):
+            files = [tree.files(tree.folders(a, b)), tree.files(tree.folders(b, a))]
+            contents = [_contents(f) for f in files]
+            both = contents[0].keys() & contents[1].keys()
+            one_of_each = {r["content_hash"]: r for r in files[0] if r["size"] and r["content_hash"] in both}
+            out.append({"size": sum(contents[0][h] for h in both), "sample": sample(one_of_each.values()), "folders": [
+                {"path": self.path(drive, folder), "files": len(own), "size": sum(r["size"] for r in own),
+                 "copies": sum(r["size"] > 0 and r["content_hash"] in both for r in own), "direct": folder in above(other),
+                 "sample": sample(r for r in own if not r["size"] or r["content_hash"] not in both)}
+                for folder, other, own in ((a, b, files[0]), (b, a, files[1]))]})
+            out[-1]["folders"].sort(key=lambda f: [p.name.casefold() for p in f["path"]])
+        return {"total": len(shared), "common": common, "pairs": out}
+
+    def merge_plan(self, drive: Drive, source: str | None, target: str | None, move: bool = True) -> MergePlan:
+        """What merging `source` into `target` (None: the top of the drive)
+        would do. Files `target` has too, anywhere in it, go to the trash. The
+        others move to the same subfolder there, made if it isn't, under a free
+        name if theirs is taken; without `move` they stay. Folders left with
+        nothing go to the trash whole. A file with no hash, or an empty one,
+        is never taken for a copy. If one folder is in the other, only the
+        files right in the outer one count as its own."""
+        for folder in (source, target):
+            self._live_dir(drive, folder)
+        if source == target:
+            raise StorageError("a folder can't be merged into itself")
+        tree = _Tree(self.conn, drive)
+        folders = tree.folders(source, target)
+        there: dict[bytes, str] = {}
+        for r in tree.files(tree.folders(target, source)):
+            if r["size"] and r["content_hash"] is not None:
+                there.setdefault(r["content_hash"], r["id"])
+
+        def name_of(node_id: str) -> str:
+            return drive.keys.decrypt_name(node_id, tree.rows[node_id]["name_enc"])
+
+        prefix = {source: ""}   # each source folder's path in the source
+        for f in folders[1:]:
+            prefix[f] = f"{prefix[tree.rows[f]['parent_id']]}{name_of(f)}/"
+        files = tree.files(folders)
+        names = {r["id"]: prefix[r["parent_id"]] + name_of(r["id"]) for r in files}
+        # Numbers by their value: "photo 4" before "photo 10".
+        files.sort(key=lambda r: [(int(x), "") if x.isdecimal() else (-1, x)
+                                  for x in re.split(r"(\d+)", names[r["id"]].casefold())])
+        plan = MergePlan([], [], [], [], [], names, {})
+
+        goes_to: dict[str | None, str | None] = {source: target}   # source folder -> its place in the target
+        taken: dict[str | None, set[str]] = {}
+
+        def names_there(folder: str | None) -> set[str]:
+            if folder not in taken:
+                taken[folder] = {name_of(r["id"]) for r in tree.children.get(folder, ())}
+            return taken[folder]
+
+        def place(folder: str) -> str | None:
+            if folder not in goes_to:
+                parent, name = place(tree.rows[folder]["parent_id"]), name_of(folder)
+                there_already = next((r["id"] for r in tree.children.get(parent, ()) if r["kind"] == "dir"
+                                      and r["id"] != source and name_of(r["id"]) == name), None)
+                if there_already is None:
+                    name = _unused_name(name, names_there(parent))
+                    names_there(parent).add(name)
+                    there_already = _new_id()
+                    plan.made.append((there_already, parent, name))
+                goes_to[folder] = there_already
+            return goes_to[folder]
+
+        for r in files:
+            if r["size"] and r["content_hash"] in there:
+                plan.copies.append(r)
+                plan.kept[r["id"]] = there[r["content_hash"]]
+            elif not move:
+                plan.rest.append(r)
+            else:
+                folder = place(r["parent_id"])
+                name = _unused_name(name_of(r["id"]), names_there(folder))
+                names_there(folder).add(name)
+                plan.moves.append((r, folder, name))
+
+        # Folders left with nothing (uploads still arriving count as something).
+        going = {r["id"] for r in plan.copies} | {r["id"] for r, _, _ in plan.moves}
+        empty, emptied = set(), set()
+        if source not in tree.above(target):
+            for f in reversed(folders):
+                inside = [r["id"] for r in tree.children.get(f, ())]
+                if all(i in going or i in empty for i in inside):
+                    empty.add(f)
+                    if any(i in going or i in emptied for i in inside):
+                        emptied.add(f)
+        plan.trash = [f for f in folders if f in emptied and (f == source or tree.rows[f]["parent_id"] not in emptied)]
+        plan.trash += [r["id"] for r in plan.copies if r["parent_id"] not in emptied]
+        return plan
+
+    def merge(self, drive: Drive, source: str | None, target: str | None, move: bool = True) -> dict:
+        """Merges a folder into another (see merge_plan), all or nothing.
+        Returns what undo_merge takes: `trashed` and `made` ids, and where each
+        file `moved` was."""
+        plan = self.merge_plan(drive, source, target, move)
+        now = int(time.time())
+        moved = [{"id": r["id"], "parent_id": r["parent_id"], "name": drive.keys.decrypt_name(r["id"], r["name_enc"])}
+                 for r, _, _ in plan.moves]
+        with self.conn:
+            self.conn.executemany(
+                "INSERT INTO nodes (id, drive_id, parent_id, kind, name_enc, created_at) VALUES (?, ?, ?, 'dir', ?, ?)",
+                [(i, drive.id, parent, drive.keys.encrypt_name(i, name), now) for i, parent, name in plan.made])
+            self.conn.executemany(
+                "UPDATE nodes SET parent_id = ?, name_enc = ? WHERE id = ?",
+                [(folder, r["name_enc"] if name == was["name"] else drive.keys.encrypt_name(r["id"], name), r["id"])
+                 for (r, folder, name), was in zip(plan.moves, moved)])
+            self.conn.executemany("UPDATE nodes SET trashed_at = ? WHERE id = ?", [(now, i) for i in plan.trash])
+        self.version += 1
+        return {"trashed": plan.trash, "moved": moved, "made": [i for i, _, _ in plan.made]}
+
+    def undo_merge(self, drive: Drive, trashed: list[str], moved: list[tuple[str, str | None, str]],
+                   made: list[str]) -> None:
+        """Puts back what merge() did: `moved` is (id, folder, name) for each
+        file. Nothing changes if any of it is gone for good. Folders it made
+        go if nothing is in them."""
+        for node_id in trashed:
+            self._node(drive, node_id)
+        for node_id, parent_id, name in moved:
+            if self._node(drive, node_id)["kind"] != "file":
+                raise StorageError("only files are moved by a merge")
+            self._check_name(name)
+        for parent_id in {p for _, p, _ in moved}:
+            self._dir(drive, parent_id)
+        for node_id in made:
+            self._dir(drive, node_id)
+        self.restore(drive, trashed)
+        homes = {p: None if self._in_trash(drive, p) else p for p in {p for _, p, _ in moved}}
+        taken = {p: self._names_in(drive, p) for p in set(homes.values())}
+        with self.conn:
+            for node_id, parent_id, name in moved:
+                home = homes[parent_id]
+                if self._node(drive, node_id)["parent_id"] == home:
+                    continue   # back already
+                name = _unused_name(name, taken[home])
+                taken[home].add(name)
+                self.conn.execute("UPDATE nodes SET parent_id = ?, name_enc = ? WHERE id = ?",
+                                  (home, drive.keys.encrypt_name(node_id, name), node_id))
+            for node_id in reversed(made):
+                self.conn.execute(
+                    "DELETE FROM nodes WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ?1)", (node_id,))
+        self.version += 1
 
     async def download(self, drive: Drive, node_id: str,
                        start: int = 0, end: int | None = None) -> AsyncIterator[bytes]:
@@ -2832,6 +3153,7 @@ class Storage:
         """Takes the items out of the trash, back where they were, or to the
         top of the drive if that folder is in the trash itself. One whose name
         was taken meanwhile gets a free one ("name (2)")."""
+        taken: dict[str | None, set[str]] = {}   # each folder's names, read once
         for node_id in dict.fromkeys(node_ids):
             row = self._node(drive, node_id)
             if row["trashed_at"] is None:
@@ -2839,7 +3161,10 @@ class Storage:
             parent_id = row["parent_id"]
             if self._in_trash(drive, parent_id):
                 parent_id = None
-            name = self.free_name(drive, parent_id, drive.keys.decrypt_name(node_id, row["name_enc"]))
+            if parent_id not in taken:
+                taken[parent_id] = self._names_in(drive, parent_id)
+            name = _unused_name(drive.keys.decrypt_name(node_id, row["name_enc"]), taken[parent_id])
+            taken[parent_id].add(name)
             with self.conn:
                 self.conn.execute(
                     "UPDATE nodes SET trashed_at = NULL, parent_id = ?, name_enc = ? WHERE id = ?",

@@ -56,6 +56,8 @@ export type GalleryQuery = {
   starred?: boolean;
   /** Words to find in the names of the files or, outside `folder`, of the folders they are in. */
   q?: string;
+  /** Find names close to `q` too. */
+  fuzzy?: boolean;
   /** Newest first unless set. */
   oldestFirst?: boolean;
 };
@@ -278,6 +280,36 @@ export type ReformatStatus = { legacy: number; job: ReformatJob | null };
 export type DuplicateGroup = { size: number; entries: SearchResult[] };
 /** `total` groups in all; `copies` files could go with one of each kept, freeing `wasted` bytes. */
 export type Duplicates = { total: number; copies: number; wasted: number; groups: DuplicateGroup[] };
+/** Where duplicates are looked for: in a folder and those in it, or (null) the whole drive. `elsewhere`: with
+ * the copies the folder's files have in the rest of the drive. */
+export type DuplicateScope = { folder: string | null; elsewhere: boolean };
+const scopeQuery = (limit: number, { folder, elsewhere }: DuplicateScope) =>
+  new URLSearchParams({ limit: `${limit}`, ...(folder ? { folder, elsewhere: `${elsewhere}` } : {}) }).toString();
+/** One of two folders with files in common; an empty `path` is the top of the drive. `copies` of its
+ * files are in the other too. `direct`: its subfolders are left out, as the other is in it. `sample`: a
+ * few of those only it has. */
+export type PairedFolder = { path: Crumb[]; files: number; size: number; copies: number; direct: boolean; sample: Entry[] };
+/** `size`: what both have, and `sample` a few of those files. */
+export type FolderPair = { size: number; sample: Entry[]; folders: [PairedFolder, PairedFolder] };
+/** `common`: contents left out for being in too many folders. */
+export type DuplicateFolders = { total: number; common: number; pairs: FolderPair[] };
+/** `place`: where in the folder. `new_name`: if it can't keep its own. `kept`: where the file is that this is a copy of. */
+export type PlannedFile = Entry & { place: string; new_name?: string | null; kept?: string };
+export type PlannedFiles = { files: number; size: number; entries: PlannedFile[] };
+/** What a merge would do; the entries are of the first files only. `empties`: the folder merged goes to the trash. */
+export type MergePlan = {
+  copies: PlannedFiles;
+  moves: PlannedFiles & { renamed: number };
+  rest: PlannedFiles;
+  unhashed: number;
+  empties: boolean;
+};
+/** What a merge did, to undo it. */
+export type MergeDone = {
+  trashed: string[];
+  moved: { id: string; parent_id: string | null; name: string }[];
+  made: string[];
+};
 /** `unhashed`: files with no content hash. `twins`: those that share their size with another file, so could be copies. */
 export type HashStatus = {
   unhashed: { files: number; size: number };
@@ -806,12 +838,9 @@ export const api = {
   /** Every file under the folder `parent` (or the whole drive), subfolders included; no folders. */
   tree: (drive: string, parent: string | null) =>
     request<{ entries: Entry[] }>("GET", `${drivePath(drive)}/tree${parent ? `?parent=${encodeURIComponent(parent)}` : ""}`),
-  /** Everything under the folder `parent`, or the whole drive. */
-  search: (drive: string, q: string, parent: string | null) =>
-    request<SearchResults>(
-      "GET",
-      `${drivePath(drive)}/search?${new URLSearchParams(parent ? { q, parent } : { q }).toString()}`,
-    ),
+  /** Everything under the folder `parent`, or the whole drive; with `fuzzy`, names close to `q` too. */
+  search: (drive: string, q: string, parent: string | null, fuzzy: boolean) =>
+    request<SearchResults>("GET", `${drivePath(drive)}/search${query({ q, parent, fuzzy: fuzzy || null })}`),
   /** With `existOk`, a folder already of that name is returned instead of an error. */
   createFolder: (drive: string, parent: string | null, name: string, existOk = false) =>
     request<Entry>("POST", `${drivePath(drive)}/folders`, { name, parent_id: parent, exist_ok: existOk }),
@@ -879,7 +908,7 @@ export const api = {
   gallery: (drive: string, q: GalleryQuery, offset: number, limit: number) =>
     request<GalleryPage>(
       "GET",
-      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, starred: q.starred || null, q: q.q || null, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
+      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, starred: q.starred || null, q: q.q || null, fuzzy: (q.q && q.fuzzy) || null, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
     ),
   galleryFolders: (drive: string) => request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders`),
   galleryHidden: (drive: string) => request<{ folders: HiddenFolder[] }>("GET", `${drivePath(drive)}/gallery/hidden`),
@@ -991,11 +1020,21 @@ export const api = {
   cancelReformat: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/reformat`),
 
   /** The `limit` groups that waste the most. */
-  duplicates: (drive: string, limit: number) =>
-    request<Duplicates>("GET", `${drivePath(drive)}/duplicates?limit=${limit}`),
+  duplicates: (drive: string, limit: number, scope: DuplicateScope) =>
+    request<Duplicates>("GET", `${drivePath(drive)}/duplicates?${scopeQuery(limit, scope)}`),
   /** Refused, with nothing moved, if no copy of one of them would be left. */
   trashDuplicates: (drive: string, ids: string[]) =>
     request<void>("POST", `${drivePath(drive)}/duplicates/trash`, { ids }),
+  /** The `limit` pairs of folders that share the most. */
+  duplicateFolders: (drive: string, limit: number, scope: DuplicateScope) =>
+    request<DuplicateFolders>("GET", `${drivePath(drive)}/duplicates/folders?${scopeQuery(limit, scope)}`),
+  planMerge: (drive: string, source: string | null, target: string | null, move: boolean) =>
+    request<MergePlan>("POST", `${drivePath(drive)}/duplicates/folders/plan`, { source, target, move }),
+  /** Files `target` has too go to the trash; the others move there, or without `move` stay. */
+  mergeFolders: (drive: string, source: string | null, target: string | null, move: boolean) =>
+    request<MergeDone>("POST", `${drivePath(drive)}/duplicates/folders/merge`, { source, target, move }),
+  undoMerge: (drive: string, done: MergeDone) =>
+    request<void>("POST", `${drivePath(drive)}/duplicates/folders/undo`, done),
   hashes: (drive: string) => request<HashStatus>("GET", `${drivePath(drive)}/hashes`),
   /** Hashes the files that could be copies, or with `all` every file that has no hash. */
   startHashes: (drive: string, all: boolean) => request<HashStatus>("POST", `${drivePath(drive)}/hashes`, { all }),
@@ -1009,7 +1048,7 @@ export const api = {
     request<MusicOverview>("PUT", `${drivePath(drive)}/music`, settings),
   /** Turns the library off; the songs stay where they are. */
   removeMusic: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/music`),
-  songs: (drive: string, params: { q?: string; artist?: string; album?: string; genre?: string; sort?: SongSort; desc?: boolean; offset?: number; limit?: number }) =>
+  songs: (drive: string, params: { q?: string; fuzzy?: boolean; artist?: string; album?: string; genre?: string; sort?: SongSort; desc?: boolean; offset?: number; limit?: number }) =>
     request<{ total: number; songs: Song[] }>("GET", `${drivePath(drive)}/music/songs${query(params)}`),
   albums: (drive: string, params: { q?: string; artist?: string; genre?: string; sort?: AlbumSort; desc?: boolean; offset?: number; limit?: number }) =>
     request<{ total: number; albums: Album[] }>("GET", `${drivePath(drive)}/music/albums${query(params)}`),
@@ -1018,8 +1057,8 @@ export const api = {
     request<{ total: number; artists: Artist[] }>("GET", `${drivePath(drive)}/music/artists${query(params)}`),
   artist: (drive: string, id: string) => request<ArtistDetail>("GET", `${drivePath(drive)}/music/artists/${encodeURIComponent(id)}`),
   genres: (drive: string) => request<{ genres: Genre[] }>("GET", `${drivePath(drive)}/music/genres`),
-  searchMusic: (drive: string, q: string, limit = 20) =>
-    request<MusicSearch>("GET", `${drivePath(drive)}/music/search${query({ q, limit })}`),
+  searchMusic: (drive: string, q: string, fuzzy: boolean, limit = 20) =>
+    request<MusicSearch>("GET", `${drivePath(drive)}/music/search${query({ q, fuzzy: fuzzy || null, limit })}`),
   reportPlay: (drive: string, report: PlayReport) =>
     request<{ id: string; counted: boolean; listened_ms: number | null }>("POST", `${drivePath(drive)}/music/plays`, report),
   /** The same, for a page that is closing: the browser sends it even as the page goes. */

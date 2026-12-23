@@ -51,7 +51,7 @@ invalidation refreshes everything affected:
 | `["vault"]` | `GET /vault` (set up? unlocked?) | Login, logout, and any response saying `locked: "vault"` |
 | `["drives"]` | `GET /drives` | Drives created, renamed, deleted, locked, password changed |
 | `["nodes", drive, parent]` | One folder listing | Any change in that drive (`["nodes", drive]` prefix) |
-| `["nodes", drive, "search", q, scope]` | Search results | Same prefix, so results refresh with the folder |
+| `["nodes", drive, "search", q, scope, fuzzy]` | Search results | Same prefix, so results refresh with the folder |
 | `["nodes", drive, "gallery", kind, album, folder, starred, oldestFirst, q]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
 | `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
 | `["dates", drive]` | `GET /gallery/dates`: the date-reading job, and how many files are undated | Polled every 1.5 s while it runs, every 10 s while the timeline has undated files |
@@ -413,6 +413,20 @@ with Undo. The last copy in a group can't be selected, and the server refuses
 to trash it too. When files that could be copies have no hash yet, a note
 says so and opens `HashDialog`; copies show as they are hashed.
 
+**Find duplicates here**, in a folder's menu, opens the page for that folder and
+those in it (`?folder=`). A checkbox adds the copies its files have elsewhere in
+the drive (`&elsewhere=1`); the copies in the folder, or those outside it, can then
+be selected at once. A button goes on to the whole drive.
+
+**Folders** in the top bar (`?view=folders`, `components/FolderDuplicates.tsx`)
+lists pairs of folders with files in common, those that share the most first,
+each with a few thumbnails of what is only in one, in both, and only in the
+other. **Merge…** opens a dialog that asks which folder to keep (the one with
+more files, to begin with) and whether the other's own files move there or stay,
+and shows every file that goes or moves (`POST /duplicates/folders/plan`) as
+tiles that open in the viewer. Thumbnails load as they come into view. Undo sends back what the
+merge answered with.
+
 ## pages/GalleryPage.tsx
 
 The drive's photos and videos (`/d/:drive/photos`), the folders they are
@@ -491,7 +505,9 @@ The file browser for one drive and folder.
   each match's folder path. A search covers the open folder and everything
   below it (`scope`); the button beside the match count widens it to the
   whole drive (`?in=drive`), until the search is cleared or another folder
-  opened. `/` focuses the box.
+  opened. `/` focuses the box. The ≈ button in `SearchBox` turns on fuzzy search
+  (`fuzzy=true`; matching is the server's, see `fuzzy.py`), one choice for the
+  file, Photos and Music boxes, kept in `localStorage` (`tgdrive.fuzzySearch`, `useFuzzySearch`).
 - **Starred** (`/d/:drive/starred`, `<BrowserPage starred />`): what is
   starred anywhere in the drive stands in for the folder, as search results
   do (`gathered`), each with its folder path, in the order starred unless a

@@ -29,6 +29,7 @@ import { artistUrl, genreUrl, musicUrl } from "../music/links";
 import { AlbumTile, ArtistTile, Back, Empty, Grid, Heading, Hero, HERO_ART, More, PlayButtons, plural, Sort } from "../music/pieces";
 import { Rating, StarButton } from "../music/marks";
 import { QUEUE_MAX, usePlayer } from "../music/player";
+import { useFuzzySearch } from "../saved";
 import { SongList } from "../music/SongList";
 
 const PAGE = 300;
@@ -92,7 +93,7 @@ function ArtistsView({ drive }: { drive: string }) {
 }
 
 /** Songs, paged; `filter` narrows them (a search, a genre). Play and Shuffle take up to a full queue. */
-function Songs({ drive, filter, source }: { drive: string; filter: { q?: string; genre?: string }; source: string }) {
+function Songs({ drive, filter, source }: { drive: string; filter: { q?: string; fuzzy?: boolean; genre?: string }; source: string }) {
   const [sort, setSort] = useState<SongSort>("album");
   const desc = sort === "added" || sort === "plays" || sort === "last_played" || sort === "first_played";
   const songs = useInfiniteQuery({
@@ -247,12 +248,19 @@ function GenreView({ drive, name }: { drive: string; name: string }) {
   );
 }
 
-function SearchResults({ drive, q }: { drive: string; q: string }) {
-  const results = useQuery({ queryKey: ["music", drive, "search", q], queryFn: () => api.searchMusic(drive, q, 12), placeholderData: (prev) => prev });
+function SearchResults({ drive, q, fuzzy }: { drive: string; q: string; fuzzy: boolean }) {
+  const results = useQuery({ queryKey: ["music", drive, "search", q, fuzzy], queryFn: () => api.searchMusic(drive, q, fuzzy, 12), placeholderData: (prev) => prev });
   const data = results.data;
   if (!data) return <Empty>Searching…</Empty>;
   const { totals } = data;
-  if (!totals.songs && !totals.albums && !totals.artists) return <Empty>Nothing matches “{q}”.</Empty>;
+  if (!totals.songs && !totals.albums && !totals.artists) {
+    return (
+      <Empty>
+        Nothing matches “{q}”.
+        {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
+      </Empty>
+    );
+  }
   return (
     <>
       <h1 className="mb-6 truncate text-2xl font-semibold tracking-tight">Results for “{q}”</h1>
@@ -271,7 +279,7 @@ function SearchResults({ drive, q }: { drive: string; q: string }) {
       {totals.songs > 0 && (
         <>
           <Heading>Songs</Heading>
-          <Songs drive={drive} filter={{ q }} source={`search “${q}”`} />
+          <Songs drive={drive} filter={{ q, fuzzy }} source={`search “${q}”`} />
         </>
       )}
     </>
@@ -393,6 +401,7 @@ export default function MusicPage() {
   const [view, id] = rest.split("/").map(decodeURIComponent) as [string | undefined, string | undefined];
   const [setup, setSetup] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [fuzzy, setFuzzy] = useFuzzySearch();
   const searchInput = useRef<HTMLInputElement>(null);
   const q = params.get("q") ?? "";
   const [typed, setTyped] = useState(q);
@@ -435,7 +444,7 @@ export default function MusicPage() {
   else if (overview.error) body = <Empty>{overview.error.message}</Empty>;
   else if (!data) body = <Empty>Loading…</Empty>;
   else if (!data.settings) body = <Setup onSetUp={() => setSetup(true)} />;
-  else if (q) body = <SearchResults drive={drive} q={q} />;
+  else if (q) body = <SearchResults drive={drive} q={q} fuzzy={fuzzy} />;
   else if (detail && view === "albums") body = <AlbumView drive={drive} id={id} />;
   else if (detail && view === "artists") body = <ArtistView drive={drive} id={id} />;
   else if (detail && view === "genres") body = <GenreView drive={drive} name={id} />;
@@ -507,6 +516,8 @@ export default function MusicPage() {
               value={typed}
               onChange={setTyped}
               onClear={() => setTyped("")}
+              fuzzy={fuzzy}
+              onFuzzy={setFuzzy}
               expanded={searchOpen || typed !== ""}
               onExpand={setSearchOpen}
               inputRef={searchInput}

@@ -2,15 +2,15 @@
 # requires-python = ">=3.11"
 # dependencies = ["onnxruntime", "tokenizers", "numpy", "pillow", "pillow-heif", "huggingface_hub", "opencv-python-headless"]
 # ///
-"""Prototype: search photos by what is in them, with CLIP, and find duplicate
-photos and videos. Not part of the app.
+"""Prototype: search photos by what is in them, with CLIP, find duplicate
+photos and videos, and group the faces in photos by person. Not part of the app.
 
 It answers three questions before anything is built into tgdrive: are the
 results good on your photos, how fast is it on this machine, and how much
 memory does it take. It reads a folder of ordinary photos, and never touches
 tgdrive's database, keys or Telegram.
 
-Every photo is first made into the thumbnail the app would keep (320px WebP,
+For all but faces, every photo is first made into the thumbnail the app would keep (320px WebP,
 as backend/app/thumbs.py), and only that is shown to the model, so the results
 are the ones the app would get without downloading originals again.
 
@@ -18,6 +18,7 @@ are the ones the app would get without downloading originals again.
     uv run prototypes/photo_search.py search ~/Pictures/sample "dog on a beach" --html /tmp/results.html
     uv run prototypes/photo_search.py similar ~/Pictures/sample ~/Pictures/sample/IMG_1.jpg
     uv run prototypes/photo_search.py duplicates ~/Pictures/sample --html /tmp/duplicates.html
+    uv run prototypes/photo_search.py faces ~/Pictures/sample --html /tmp/faces.html
 
 `index` can be stopped and run again: it goes on with what is new or changed.
 If the first download of a model crawls, set HF_HUB_DISABLE_XET=1.
@@ -28,12 +29,19 @@ so two different photos of one scene should not match. Videos need ffmpeg, not
 the index: ones of about the same length are compared at five moments, so a
 video cut shorter is not found. Nothing is ever deleted.
 
+`faces` needs no index either. It reads the photos themselves, as faces in a
+group are too small in a thumbnail, and keeps what it finds, so running it
+again only reads new photos. A person needs three photos that are clearly
+alike to get a group. Raise --likeness if a group mixes people, lower it if
+one person is split into several.
+
 On Colab (Runtime > Change runtime type > GPU), with this file uploaded:
 
     !pip install -q onnxruntime-gpu tokenizers pillow-heif huggingface_hub opencv-python-headless
     !python photo_search.py index /content/photos
 
-The index holds the photos' paths and vectors UNENCRYPTED, in
+The index holds the photos' paths and vectors, those of faces too (biometric
+data, so only use photos you may), UNENCRYPTED, in
 ~/.cache/tgdrive-photo-search. Delete that folder when done.
 """
 from __future__ import annotations
@@ -48,6 +56,7 @@ import resource
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -63,12 +72,20 @@ from tokenizers import Tokenizer
 
 register_heif_opener()
 
+PRECISIONS = {"fp32": "", "int8": "_quantized"}
+_HALVES = {"vision": "onnx/vision_model{}.onnx", "text": "onnx/text_model{}.onnx", "tokenizer": "tokenizer.json"}
+#: Each one's repository, version and files ({} is the precision's suffix).
 #: Pinned, so the vectors of two runs can be compared.
 MODELS = {
-    "b32": ("Xenova/clip-vit-base-patch32", "6b7c523703ae26e39be4b03774966f8571c7f523"),
-    "b16": ("Xenova/clip-vit-base-patch16", "342fdf2f67aded64d138ff074745fb4a5d2bba5f"),   # slower, finer detail
+    "b32": ("Xenova/clip-vit-base-patch32", "6b7c523703ae26e39be4b03774966f8571c7f523", _HALVES),
+    "b16": ("Xenova/clip-vit-base-patch16", "342fdf2f67aded64d138ff074745fb4a5d2bba5f", _HALVES),   # slower, finer detail
+    # As big as b32 and better at finding things; fp32 only.
+    "laion": ("immich-app/ViT-B-32__laion2b-s34b-b79k", "19a057a0fb927cf239541300e74237cd56c7ffe2",
+              {"vision": "visual/model.onnx", "text": "textual/model.onnx", "tokenizer": "textual/tokenizer.json"}),
+    # About half the size of b32, twice as fast and as good. Both halves are in one file.
+    "tiny": ("onnx-community/TinyCLIP-ViT-40M-32-Text-19M-LAION400M-ONNX", "737108a175dc6c043d9e64cf738baa91a272f7cb",
+             {"vision": "onnx/model{}.onnx", "text": "onnx/model{}.onnx", "tokenizer": "tokenizer.json"}),
 }
-PRECISIONS = {"fp32": "", "int8": "_quantized"}
 EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".heic", ".heif", ".hif"}
 THUMB = 320                 # as thumbs.SIZE
 MAX_PIXELS = 64_000_000     # as thumbs.MAX_PIXELS
@@ -117,10 +134,10 @@ def prepare(path: Path) -> np.ndarray | str:
 # --- the model ---------------------------------------------------------------
 
 class Clip:
-    """The image and text halves are separate files; each is loaded when first used."""
+    """The image and text halves are mostly separate files; each is loaded when first used."""
 
     def __init__(self, model: str, precision: str, threads: int):
-        self.repo, self.revision = MODELS[model]
+        self.repo, self.revision, self.files = MODELS[model]
         self.suffix = PRECISIONS[precision]
         self.threads = threads
         self._sessions: dict[str, ort.InferenceSession] = {}
@@ -130,7 +147,8 @@ class Clip:
         return hf_hub_download(self.repo, name, revision=self.revision)
 
     def session(self, half: str) -> ort.InferenceSession:
-        if half not in self._sessions:
+        file = self.files[half].format(self.suffix)
+        if file not in self._sessions:
             options = ort.SessionOptions()
             options.intra_op_num_threads = self.threads
             providers = ["CPUExecutionProvider"]
@@ -138,22 +156,40 @@ class Clip:
                 if hasattr(ort, "preload_dlls"):
                     ort.preload_dlls()   # finds the CUDA libraries that come with PyTorch, as on Colab
                 providers.insert(0, "CUDAExecutionProvider")
-            self._sessions[half] = ort.InferenceSession(
-                self._file(f"onnx/{half}_model{self.suffix}.onnx"), options, providers=providers)
-        return self._sessions[half]
+            self._sessions[file] = ort.InferenceSession(self._file(file), options, providers=providers)
+        return self._sessions[file]
 
     def images(self, batch: np.ndarray) -> np.ndarray:
-        return _unit(self.session("vision").run(["image_embeds"], {"pixel_values": batch})[0])
+        session = self.session("vision")
+        if session.get_inputs()[0].shape[0] == 1 < len(batch):   # made to take one at a time
+            return np.concatenate([self.images(one[None]) for one in batch])
+        return self._run(session, "image", batch, np.array([[0]]))
 
     def text(self, query: str) -> np.ndarray:
         if self._tokenizer is None:
-            tokenizer = Tokenizer.from_file(self._file("tokenizer.json"))
+            tokenizer = Tokenizer.from_file(self._file(self.files["tokenizer"]))
             # From 1.0 on it must be compiled to be used; Colab may have an older one.
             self._tokenizer = tokenizer.compile() if hasattr(tokenizer, "compile") else tokenizer
         ids = self._tokenizer.encode(query).ids
         if len(ids) > 77:   # all CLIP takes; the last one marks the end
             ids = ids[:76] + ids[-1:]
-        return _unit(self.session("text").run(["text_embeds"], {"input_ids": np.array([ids], np.int64)})[0])[0]
+        session = self.session("text")
+        if session.get_inputs()[0].shape[-1] == 77:   # made for full length only
+            ids += [0] * (77 - len(ids))
+        return self._run(session, "text", np.zeros((1, 3, SIDE, SIDE), np.float32), np.array([ids]))[0]
+
+    @staticmethod
+    def _run(session: ort.InferenceSession, half: str, batch: np.ndarray, ids: np.ndarray) -> np.ndarray:
+        """The vectors of one half. A model with both in one file wants input for the other too."""
+        feed = {}
+        for i in session.get_inputs():
+            if "float" in i.type:
+                feed[i.name] = batch
+            else:
+                feed[i.name] = (np.ones_like(ids) if "mask" in i.name else ids).astype(
+                    np.int32 if "int32" in i.type else np.int64)
+        names = [o.name for o in session.get_outputs()]
+        return _unit(session.run([f"{half}_embeds" if f"{half}_embeds" in names else names[0]], feed)[0])
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -317,6 +353,114 @@ def groups(pairs: list[tuple[str, str]]) -> list[list[str]]:
     return [sorted(g) for g in {id(g): g for g in group.values()}.values()]
 
 
+# --- faces --------------------------------------------------------------------
+
+DETECTOR = ("opencv/face_detection_yunet", "3cc26e7f1014a5ee5d74a42acee58bafc9d0a310",
+            "face_detection_yunet_2023mar.onnx")
+RECOGNIZER = ("opencv/face_recognition_sface", "3d7082438a6e4551e840c9b2bb60b71e8da4b524",
+              "face_recognition_sface_2021dec.onnx")
+FACE_SIDE = 1600            # a photo's longest side when looked through for faces
+FACE_MIN = 40               # pixels across at that size; smaller ones are too vague to tell apart
+FACE_SURE = 0.8             # how sure the detector must be that it is a face
+CLOSE = 3                   # faces alike, itself included, for one to grow a group
+LIKENESS = 0.5
+SHOWN = 24                  # faces of a person on the page
+
+
+def upright(path: Path) -> np.ndarray:
+    """The photo as OpenCV takes it, at most FACE_SIDE on its longest side."""
+    with Image.open(path) as im:
+        if im.width * im.height > MAX_PIXELS:
+            raise ValueError("image is too large")
+        im.draft("RGB", (FACE_SIDE, FACE_SIDE))
+        out = ImageOps.exif_transpose(im)
+        out.thumbnail((FACE_SIDE, FACE_SIDE))
+        return np.asarray(out.convert("RGB"))[:, :, ::-1].copy()
+
+
+class FaceReader:
+    """The two models, loaded once a thread: they can't be shared."""
+
+    def __init__(self):
+        self.files = [hf_hub_download(repo, name, revision=revision) for repo, revision, name in (DETECTOR, RECOGNIZER)]
+        self.local = threading.local()
+
+    def read(self, path: Path) -> list[tuple[list[int], np.ndarray]] | str:
+        """Each face's box and vector, or why the photo can't be read."""
+        if not hasattr(self.local, "models"):
+            self.local.models = (cv2.FaceDetectorYN.create(self.files[0], "", (320, 320), FACE_SURE),
+                                 cv2.FaceRecognizerSF.create(self.files[1], ""))
+        detector, recognizer = self.local.models
+        try:
+            image = upright(path)
+            detector.setInputSize((image.shape[1], image.shape[0]))
+            found = detector.detect(image)[1]
+            return [([round(float(v)) for v in face[:4]],
+                     _unit(recognizer.feature(recognizer.alignCrop(image, face))[0]))
+                    for face in (found if found is not None else []) if min(face[2:4]) >= FACE_MIN]
+        except Exception as e:   # any broken file: say so and go on with the rest
+            return f"{type(e).__name__}: {e}"
+
+
+class FaceIndex:
+    """The faces found in a folder: photo -> (size and mtime, [(box, vector)])."""
+
+    def __init__(self, folder: Path):
+        self.path = CACHE / f"{hashlib.sha256(str(folder).encode()).hexdigest()[:16]}-faces.npz"
+        self.rows: dict[str, tuple[str, list]] = {}
+        if self.path.exists():
+            with np.load(self.path) as f:
+                vectors = iter(f["vectors"])
+                self.rows = {n: (s, [(box, next(vectors)) for box in boxes]) for n, s, boxes in json.loads(str(f["files"]))}
+
+    def save(self) -> None:
+        CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        files = json.dumps([[n, s, [box for box, _ in found]] for n, (s, found) in self.rows.items()])
+        vectors = np.array([v for _, found in self.rows.values() for _, v in found], np.float32).reshape(-1, 128)
+        tmp = self.path.with_suffix(".tmp")
+        with open(tmp, "wb") as f:
+            np.savez(f, files=np.array(files), vectors=vectors)
+        os.replace(tmp, self.path)
+
+
+def people(vectors: np.ndarray, likeness: float) -> list[list[int]]:
+    """Faces grouped by person, the most seen first; one like too few others is in no group.
+
+    This is DBSCAN: only a face with CLOSE alike grows a group. Another joins
+    that of the face it is most like, and never links two groups."""
+    near = [np.flatnonzero(row >= likeness) for start in range(0, len(vectors), 1000)
+            for row in vectors[start:start + 1000] @ vectors.T]
+    core = np.array([len(n) >= CLOSE for n in near], bool)
+    group = np.full(len(vectors), -1)
+    count = 0
+    for first in np.flatnonzero(core):
+        if group[first] >= 0:
+            continue
+        group[first], todo = count, [first]
+        while todo:
+            for i in near[todo.pop()]:
+                if core[i] and group[i] < 0:
+                    group[i] = count
+                    todo.append(i)
+        count += 1
+    for i in np.flatnonzero(~core):
+        beside = near[i][core[near[i]]]
+        if len(beside):
+            group[i] = group[beside[np.argmax(vectors[beside] @ vectors[i])]]
+    return sorted((np.flatnonzero(group == g).tolist() for g in range(count)), key=len, reverse=True)
+
+
+def face_picture(path: Path, box: list[int]) -> bytes:
+    image, (x, y, w, h) = upright(path), box
+    edge = round(max(w, h) * 0.3)
+    cut = image[max(0, y - edge):y + h + edge, max(0, x - edge):x + w + edge, ::-1]
+    im = Image.fromarray(cut)
+    im.thumbnail((200, 200))
+    buf = BytesIO()
+    im.save(buf, "WEBP", quality=75)
+    return buf.getvalue()
+
+
 # --- commands ----------------------------------------------------------------
 
 def index(args) -> None:
@@ -391,14 +535,15 @@ def show(args, title: str, results: list[tuple[float, str]]) -> None:
         write_page(args, title, [("", [(name, f"{score:.3f} {name}") for score, name in results])])
 
 
-def write_page(args, title: str, sections: list[tuple[str, list[tuple[str, str]]]]) -> None:
-    """Sections of a heading and (file, caption)s."""
+def write_page(args, title: str, sections: list[tuple[str, list[tuple]]], picture=None) -> None:
+    """Sections of a heading and (file, caption)s; `picture` makes a file's picture, its thumbnail unless given."""
+    picture = picture or (lambda name: thumbnail(args.folder / name))
     out = []
     for heading, files in sections:
         out.append(f"<h2>{html.escape(heading)}</h2><main>")
         for name, caption in files:
             try:
-                src = "data:image/webp;base64," + base64.b64encode(thumbnail(args.folder / name)).decode()
+                src = "data:image/webp;base64," + base64.b64encode(picture(name)).decode()
             except Exception:   # a video, or gone or changed since it was indexed
                 src = ""
             out.append(f'<figure><img src="{src}" alt=""><figcaption>{html.escape(caption)}</figcaption></figure>')
@@ -483,6 +628,57 @@ def duplicates(args) -> None:
         write_page(args, "Duplicates", sections)
 
 
+def faces(args) -> None:
+    idx, started = FaceIndex(args.folder), time.perf_counter()
+    found = {str(p.relative_to(args.folder)): p for p in sorted(args.folder.rglob("*"))
+             if p.suffix.lower() in EXTENSIONS and p.is_file()}
+    stamps = {name: stamp(p) for name, p in found.items()}
+    idx.rows = {n: row for n, row in idx.rows.items() if stamps.get(n) == row[0]}
+    todo, bad = [n for n in found if n not in idx.rows], []
+    if todo:
+        reader = FaceReader()
+        cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)   # it warns at every model loaded
+        cv2.setNumThreads(1)   # each photo has a thread of its own already
+        started = time.perf_counter()
+        try:
+            with ThreadPoolExecutor(args.threads) as pool:
+                for start in range(0, len(todo), 100):
+                    names = todo[start:start + 100]
+                    for name, got in zip(names, pool.map(lambda n: reader.read(found[n]), names)):
+                        if isinstance(got, str):
+                            bad.append(f"{name}: {got}")
+                        else:
+                            idx.rows[name] = (stamps[name], got)
+                    print(f"\r{start + len(names)}/{len(todo)} photos read", end="", flush=True)
+                    if start % SAVE_EVERY == 0:
+                        idx.save()
+        finally:
+            idx.save()
+        print(f", {len(todo) / (time.perf_counter() - started):.1f} a second", flush=True)
+    for line in bad:
+        print(f"  could not read {line}", file=sys.stderr)
+
+    every = [(name, box) for name, (_, boxes) in idx.rows.items() for box, _ in boxes]
+    if not every:
+        sys.exit(f"no faces in the {len(idx.rows)} photos in {args.folder}")
+    grouped = people(np.array([v for _, boxes in idx.rows.values() for _, v in boxes], np.float32), args.likeness)
+    rest = sorted(set(range(len(every))) - {i for g in grouped for i in g})
+    print(f"{len(every)} faces in {len(idx.rows)} photos: {len(grouped)} people, {len(rest)} faces not grouped")
+    sections = []
+    for title, group in [*((f"Person {n}", g) for n, g in enumerate(grouped, 1)), ("Not grouped", rest)]:
+        if not group:
+            continue
+        print(f"\n{title}: {len(group)} faces")
+        for i in group[:5]:
+            print(f"  {args.folder / every[i][0]}")
+        if len(group) > 5:
+            print(f"  and {len(group) - 5} more")
+        sections.append((f"{title}: {len(group)} faces" + (f", {SHOWN} shown" if len(group) > SHOWN else ""),
+                         [(every[i], every[i][0]) for i in group[:SHOWN]]))
+    if args.html:
+        write_page(args, "People", sections, lambda face: face_picture(args.folder / face[0], face[1]))
+
+
 def main() -> None:
     def folder(text: str) -> Path:
         path = Path(text).expanduser().resolve()
@@ -497,12 +693,14 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description="Search photos by what is in them (prototype).")
     commands = parser.add_subparsers(required=True)
-    for name, run in (("index", index), ("search", search), ("similar", similar), ("duplicates", duplicates)):
+    for name, run in (("index", index), ("search", search), ("similar", similar), ("duplicates", duplicates),
+                      ("faces", faces)):
         p = commands.add_parser(name)
         p.set_defaults(run=run)
         p.add_argument("folder", type=folder)
-        p.add_argument("--model", choices=MODELS, default="b32")
-        p.add_argument("--precision", choices=PRECISIONS, default="fp32")
+        if run is not faces:
+            p.add_argument("--model", choices=MODELS, default="b32")
+            p.add_argument("--precision", choices=PRECISIONS, default="fp32")
         p.add_argument("--threads", type=positive, default=max(1, (os.cpu_count() or 2) // 2))
         if run is index:
             p.add_argument("--batch", type=positive, default=16)
@@ -512,10 +710,14 @@ def main() -> None:
             p.add_argument("query")
         elif run is similar:
             p.add_argument("photo", type=lambda t: Path(t).expanduser().resolve())
-        if run is not duplicates:
+        elif run is faces:
+            p.add_argument("--likeness", type=float, default=LIKENESS, help=f"how alike two faces of a person are, 0 to 1 (default {LIKENESS})")
+        if run in (search, similar):
             p.add_argument("--count", type=positive, default=12)
         p.add_argument("--html", type=Path, help="also write the results as a page with pictures")
     args = parser.parse_args()
+    if getattr(args, "model", None) == "laion" and args.precision != "fp32":
+        parser.error("the laion model comes in fp32 only")
     args.run(args)
 
 

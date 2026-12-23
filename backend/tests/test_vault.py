@@ -452,6 +452,14 @@ class SearchTest(Base):
         self.assertEqual(s.search(d, "   "), ([], 0))
         self.assertEqual(len(s.search(d, "a", limit=2)[0]), 2)
 
+        # Loosely only when asked, what matches as typed first.
+        await s.upload(d, None, "A beahc.png", gen(b"x"))
+        self.assertEqual([e.name for e, _ in s.search(d, "beahc")[0]], ["A beahc.png"])
+        results, total = s.search(d, "beahc", fuzzy=True)
+        self.assertEqual((total, [e.name for e, _ in results]),
+                         (4, ["A beahc.png", "Beach", "beach.png", "Rome Beach.jpg"]))
+        self.assertEqual(s.search(d, "  ", fuzzy=True), ([], 0))
+
         other, _ = await s.create_drive(self.vault, "other", None)
         self.assertEqual(s.search(other, "beach"), ([], 0))
 
