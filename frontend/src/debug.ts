@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 
-import { api, sentToServer, type Traffic, type TrafficCounts } from "./api";
+import { api, sentToServer, type DebugVision, type Traffic, type TrafficCounts } from "./api";
 import { formatSize } from "./format";
 
 /** Whether the server runs with TGDRIVE_DEBUG, which shows storage internals
@@ -12,6 +12,15 @@ export function useDebug(): boolean {
 
 /** The technical details page of a file or folder. */
 export const debugPath = (drive: string, id: string) => `/d/${encodeURIComponent(drive)}/debug/${id}`;
+
+/** Whether a photo or video can be found by content, in words. */
+export const VISION_STATES: Record<DebugVision["state"], string> = {
+  done: "Indexed",
+  missing: "Not indexed",
+  outdated: "Indexed with another model",
+  partial: "Indexed from its thumbnail only",
+  blank: "No readable picture",
+};
 
 // --- what a job costs ------------------------------------------------------------
 

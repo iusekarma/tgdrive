@@ -8,7 +8,7 @@ import {
   type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject,
 } from "react";
 
-import { api, type Entry, type FileInfo, type SongInfo } from "../api";
+import { api, type Crumb, type Entry, type FileInfo, type SongInfo } from "../api";
 import { infoKey, seconds, useFileInfo, useLearn } from "../fileinfo";
 import { formatDate, formatSize, isConvertedImage, isTransportStream, previewKind } from "../format";
 import { highlightCode } from "../highlight";
@@ -1959,7 +1959,7 @@ export function Viewer({
   entries,
   nearby,
   start,
-  locationOf,
+  pathOf,
   onClose,
   onStar,
   onTrash,
@@ -1971,7 +1971,8 @@ export function Viewer({
   /** Everything listed, whatever tab is open: where a video's subtitle files are looked for. */
   nearby: Entry[];
   start: Entry;
-  locationOf: (entry: Entry) => string;
+  /** The folders a file is in, from the top of the drive. */
+  pathOf: (entry: Entry) => Crumb[];
   onClose: () => void;
   /** Given, a Star button (and `s`) stars or unstars the file on screen. */
   onStar?: (entry: Entry, starred: boolean) => Promise<boolean>;
@@ -2018,9 +2019,10 @@ export function Viewer({
   );
 
   // "Film.en.srt" in the same folder as "Film.mkv".
-  const place = locationOf(entry);
+  const folderOf = (e: Entry) => pathOf(e).at(-1)?.id ?? null;
+  const place = folderOf(entry);
   const subtitles = nearby
-    .filter((e) => e.kind === "file" && sidecarTag(entry.name, e.name) !== null && locationOf(e) === place)
+    .filter((e) => e.kind === "file" && sidecarTag(entry.name, e.name) !== null && folderOf(e) === place)
     .map((e) => ({ id: e.id, name: e.name, url: api.fileUrl(drive, e.id) }));
 
   // A star shows at once, before the list comes back with it.
@@ -2243,7 +2245,7 @@ export function Viewer({
             aria-label="Details"
             className="absolute inset-y-0 right-0 z-10 w-80 max-w-full overflow-y-auto border-l border-line bg-paper px-5 py-5 text-ink lg:static"
           >
-            <EntryDetails drive={drive} entry={entry} location={locationOf(entry)} />
+            <EntryDetails drive={drive} entry={entry} path={pathOf(entry)} onLeave={onClose} />
           </aside>
         )}
       </div>

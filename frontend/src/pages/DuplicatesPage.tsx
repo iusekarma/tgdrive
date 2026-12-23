@@ -357,10 +357,7 @@ function FileDuplicates({
           entries={viewing.group.entries}
           nearby={viewing.group.entries}
           start={viewing.entry}
-          locationOf={(e) => {
-            const at = viewing.group.entries.find((x) => x.id === e.id);
-            return at ? locationOf(drive, at) : drive;
-          }}
+          pathOf={(e) => viewing.group.entries.find((x) => x.id === e.id)?.path ?? []}
           onClose={() => setViewing(null)}
         />
       )}

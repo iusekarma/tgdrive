@@ -73,6 +73,13 @@ def _unpack(blob: bytes) -> tuple[list[float | None], "np.ndarray"]:
     return times, np.frombuffer(blob, "<f2", offset=4 + n).reshape(len(times), -1)
 
 
+def _outline(blob: bytes) -> tuple[list[float | None], int]:
+    """The times in what _pack made, and how many numbers each vector has; needs no numpy."""
+    n = struct.unpack(">I", blob[:4])[0]
+    times = json.loads(blob[4:4 + n])
+    return times, (len(blob) - 4 - n) // 2 // len(times) if times else 0
+
+
 def cut_frames(sheet: bytes, plan: dict) -> list[tuple[float, bytes]]:
     """The frames of a video's first preview sheet, each with its time in seconds."""
     out, w, h = [], plan["w"], plan["h"]
@@ -279,6 +286,37 @@ class VisionSearch:
         missing, blank, total = self._survey(drive)
         return {"enabled": True, "job": self.scanner.status(drive), "task": f"vision:{drive.id}", "total": total, "missing": len(missing),
                 "blank": len(blank)}
+
+    def debug_details(self, drive: Drive, node_id: str) -> dict | None:
+        """What is stored of a photo or video for searching by content, for
+        TGDRIVE_DEBUG; None for anything else. `state` is "done", "missing"
+        (not looked at yet), "outdated" (done with another model), "partial"
+        (a video done before it had preview frames) or "blank" (no picture of
+        it could be read)."""
+        entry = self.store.stat(drive, node_id)
+        kind = media_kind(entry.name, entry.size) if entry.kind == "file" else None
+        if kind is None:
+            return None
+        row = self.store.conn.execute(
+            "SELECT v.model, v.frames, v.vectors_enc, n.wrapped_key FROM vectors v JOIN nodes n ON n.id = v.node_id "
+            "WHERE v.node_id = ?", (node_id,)).fetchone()
+        out = {"enabled": self.enabled(drive), "model_in_use": self.model, "state": "missing", "model": None,
+               "frames": None, "vectors": 0, "dimensions": None, "moments": [], "sealed_bytes": None, "error": None}
+        if row is None:
+            return out
+        blob = row["vectors_enc"]
+        out.update(model=row["model"], frames=row["frames"], sealed_bytes=len(blob) if blob is not None else None)
+        try:
+            if blob is not None:
+                key = drive.keys.unwrap_file_key(node_id, row["wrapped_key"])
+                times, out["dimensions"] = _outline(crypto.decrypt_vectors(key, node_id, blob))
+                out["vectors"], out["moments"] = len(times), [t for t in times if t is not None]
+            has_frames = kind == "video" and (self.store.info(drive, node_id).get("sheets") or {}).get("levels", 0) > 0
+        except crypto.BadKey as e:   # the rest should still show
+            out["error"], has_frames = repr(e), False
+        out["state"] = ("outdated" if row["model"] != self.model else "partial" if has_frames and not row["frames"]
+                        else "blank" if blob is None else "done")
+        return out
 
     def new_picture(self, drive: Drive, node_id: str) -> None:
         """A browser sent the file's thumbnail: it may be one nothing could be made of before."""

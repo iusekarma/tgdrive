@@ -1569,6 +1569,7 @@ async def debug_details(node_id: str, request: Request, drive: Drive = Depends(u
     details = store.debug_details(drive, node_id)
     details["drive"] = {"id": drive.id, "name": drive.name, "protected": drive.protected}
     details["reformat"] = request.app.state.reformat.status(drive)
+    details["vision"] = request.app.state.vision.debug_details(drive, node_id)
     return details
 
 

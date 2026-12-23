@@ -265,6 +265,7 @@ export type ListingProps = {
   /** Where a search result lives; null in a folder. */
   locationOf: (entry: Entry) => string | null;
   menu: (entry: Entry) => ReactNode;
+  onStar: (entry: Entry, starred: boolean) => void;
 };
 
 function SelectBox({ entry, checked, onToggle }: { entry: Entry; checked: boolean; onToggle: (range: boolean) => void }) {
@@ -282,6 +283,23 @@ function SelectBox({ entry, checked, onToggle }: { entry: Entry; checked: boolea
 /** Shown on hover or keyboard focus; always where there is no hover. */
 const ON_HOVER =
   "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100";
+
+/** Stars an item, or takes its star off. A filled one always shows; an empty one as ON_HOVER does. */
+function ItemStar({ entry, onStar, className = "" }: { entry: Entry; onStar: ListingProps["onStar"]; className?: string }) {
+  const on = !!entry.starred;
+  return (
+    <button
+      type="button"
+      aria-pressed={on}
+      aria-label={`Star ${entry.name}`}
+      title={on ? "Remove from starred" : "Add to starred"}
+      onClick={() => onStar(entry, !on)}
+      className={`${ICON_BUTTON} ${on ? "" : ON_HOVER} ${className}`}
+    >
+      <Star size={16} className={on ? "fill-current text-accent" : ""} aria-hidden="true" />
+    </button>
+  );
+}
 
 /** Below these widths a column's contents move under the name, or go. */
 const TYPE_COLUMN = "hidden w-40 shrink-0 truncate @4xl:block";
@@ -303,6 +321,7 @@ export function ListView({
   onPreview,
   locationOf,
   menu,
+  onStar,
   sort,
   onSort,
   onSelectAll,
@@ -361,7 +380,7 @@ export function ListView({
         <span className={TYPE_COLUMN}>{column("type", "Type")}</span>
         <span className={SIZE_COLUMN}>{column("size", "Size")}</span>
         <span className={ADDED_COLUMN}>{column("created", "Added")}</span>
-        <span className="w-8 shrink-0 @2xl:w-[68px]" aria-hidden="true" />
+        <span className="w-8 shrink-0 @2xl:w-[104px]" aria-hidden="true" />
       </div>
       <ul
         ref={list}
@@ -394,7 +413,7 @@ export function ListView({
               >
                 <Thumb drive={drive} entry={entry} />
                 <span className="min-w-0">
-                  <Name entry={entry} className="text-sm" />
+                  <Name entry={entry} className="text-sm" starClass="@2xl:hidden" />
                   {place ? (
                     <span className="block truncate text-xs text-muted">{place}</span>
                   ) : (
@@ -412,6 +431,7 @@ export function ListView({
               <span className={`${ADDED_COLUMN} text-[13px] tabular-nums text-muted`}>{formatDate(entry.created_at)}</span>
 
               <span className="relative z-[1] flex shrink-0 items-center gap-1">
+                <ItemStar entry={entry} onStar={onStar} className="@max-2xl:hidden" />
                 {entry.kind === "file" ? (
                   <a
                     href={api.fileUrl(drive, entry.id)}
@@ -570,13 +590,13 @@ export function GridView({ size = "large", ...props }: ListingProps & { size?: T
   );
 }
 
-/** The item's name, with a star after it if it is starred. */
-function Name({ entry, className }: { entry: Entry; className: string }) {
+/** The item's name, with a star after it if it is starred. `starClass` hides that where an ItemStar shows it. */
+function Name({ entry, className, starClass = "" }: { entry: Entry; className: string; starClass?: string }) {
   if (!entry.starred) return <span className={`block truncate ${className}`}>{entry.name}</span>;
   return (
     <span className={`flex min-w-0 items-center gap-1 ${className}`}>
       <span className="truncate">{entry.name}</span>
-      <Star size={12} className="shrink-0 fill-current text-accent" aria-label="Starred" />
+      <Star size={12} className={`shrink-0 fill-current text-accent ${starClass}`} aria-label="Starred" />
     </span>
   );
 }
@@ -625,7 +645,7 @@ function FolderTile({ drive, entries, entry, index, selecting, selected, cursor,
   );
 }
 
-function Tile({ drive, entries, entry, index, selecting, selected, cursor, claimClick, onToggle, onPreview, locationOf, menu, size }: TileProps & { size: TileSize }) {
+function Tile({ drive, entries, entry, index, selecting, selected, cursor, claimClick, onToggle, onPreview, locationOf, menu, onStar, size }: TileProps & { size: TileSize }) {
   const isSelected = selected.has(entry.id);
   // Too narrow for the menu beside the name: it sits on the picture, and the name goes alone.
   const small = size === "small";
@@ -646,7 +666,7 @@ function Tile({ drive, entries, entry, index, selecting, selected, cursor, claim
       >
         <Thumb drive={drive} entry={entry} large size={size} />
         <span className={`block ${small ? "px-2 py-1.5" : size === "medium" ? "py-1.5 pl-2.5 pr-9" : "py-2 pl-3 pr-10"}`}>
-          <Name entry={entry} className={small ? "text-xs" : "text-[13px]"} />
+          <Name entry={entry} className={small ? "text-xs" : "text-[13px]"} starClass={small ? "" : "hidden"} />
           {!small && (
             <span className="block truncate text-xs text-muted">
               {locationOf(entry) ?? (entry.kind === "file" ? formatSize(entry.size) : "Folder")}
@@ -657,6 +677,11 @@ function Tile({ drive, entries, entry, index, selecting, selected, cursor, claim
       <span className={`absolute flex rounded-md bg-surface/90 shadow-sm ${small ? "left-1.5 top-1.5 p-0.5" : "left-2 top-2 p-1"} ${selecting ? "" : ON_HOVER}`}>
         <SelectBox entry={entry} checked={isSelected} onToggle={(range) => onToggle(index, range)} />
       </span>
+      {!small && (
+        <span className={`absolute right-2 top-2 flex rounded-md bg-surface/90 shadow-sm ${entry.starred ? "" : ON_HOVER}`}>
+          <ItemStar entry={entry} onStar={onStar} className="!h-6 !w-6" />
+        </span>
+      )}
       {small ? (
         <span className={`absolute right-1 top-1 flex rounded-md bg-surface/90 shadow-sm ${ON_HOVER} has-[[aria-expanded=true]]:opacity-100`}>
           {menu(entry)}

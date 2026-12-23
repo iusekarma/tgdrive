@@ -305,13 +305,21 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   const summary = useMemo(() => summarize(everything), [everything]);
   const crumbs = listing.data?.path ?? [];
   const chosen = entries.filter((e) => selected.has(e.id));
-  const locationOf = (entry: Entry) => where(drive, locations.get(entry.id) ?? crumbs);
+  const pathOf = (entry: Entry) => locations.get(entry.id) ?? crumbs;
   const selecting = chosen.length > 0;
 
   const cursorIndex = cursor === null ? -1 : entries.findIndex((e) => e.id === cursor);
   const cursorEntry = cursorIndex >= 0 ? entries[cursorIndex] : null;
   /** What an action applies to: the selection, or else the highlighted item. */
   const targets = selecting ? chosen : cursorEntry ? [cursorEntry] : [];
+
+  // Come by a link to where an item is (its path in Details): highlight the item.
+  const show = (location.state as { show?: string } | null)?.show;
+  useEffect(() => {
+    if (!show) return;
+    setFilter(null);
+    returnTo.current = show;
+  }, [show, location.key]);
 
   // Back in a folder's parent: highlight the folder just left, as file managers do.
   useEffect(() => {
@@ -320,7 +328,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     returnTo.current = null;
     reveal.current = true;
     setCursor(id);
-  }, [entries, gathered]);
+  }, [entries, gathered, location.key]);
 
   useEffect(() => {
     if (!reveal.current || cursor === null) return;
@@ -1105,6 +1113,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     onPreview: (entry) => setOpen({ type: "preview", entry }),
     locationOf: (entry) => (locations.has(entry.id) ? where(drive, locations.get(entry.id) ?? []) : null),
     menu: itemMenu,
+    onStar: (entry, on) => void setStar([entry], on),
   };
 
   function clearSearch() {
@@ -1255,9 +1264,23 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
         <main className="shrink-0 px-4 pb-32 pt-6 @3xl:px-8">
           {!trouble && (
             <>
-              <h1 className="truncate text-2xl font-semibold tracking-tight" title={gathered ? undefined : here}>
-                {searching ? `Results for “${query}”` : starred ? "Starred" : here}
-              </h1>
+              <div className="flex items-center gap-1.5">
+                <h1 className="truncate text-2xl font-semibold tracking-tight" title={gathered ? undefined : here}>
+                  {searching ? `Results for “${query}”` : starred ? "Starred" : here}
+                </h1>
+                {!gathered && parent !== null && listing.data && (
+                  <button
+                    type="button"
+                    aria-pressed={hereStarred}
+                    aria-label="Star this folder"
+                    title={hereStarred ? "Remove from starred" : "Add to starred"}
+                    onClick={() => void setStar([{ id: parent }], !hereStarred)}
+                    className={`${ICON_BUTTON} !h-8 !w-8`}
+                  >
+                    <Star size={17} className={hereStarred ? "fill-current text-accent" : ""} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
               {/* One line of a fixed height: the thumbnails button comes and goes without moving anything. */}
               <div className="mt-1 flex h-7 items-center gap-3 text-sm text-muted">
                 <p className="truncate" aria-live="polite">
@@ -1324,10 +1347,6 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                       <>
                         {parent !== null && (
                           <>
-                            <MenuItem onSelect={() => (close(), void setStar([{ id: parent }], !hereStarred))}>
-                              {hereStarred ? <StarOff size={16} /> : <Star size={16} />}
-                              {hereStarred ? "Remove from starred" : "Add to starred"}
-                            </MenuItem>
                             <MenuItem onSelect={() => (close(), navigate(duplicatesUrl(drive, parent)))}>
                               <Copy size={16} />
                               Find duplicates here
@@ -1574,7 +1593,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
           chosen={chosen}
           here={searching ? `Matches for “${query}”` : starred ? "Starred" : here}
           entries={entries}
-          locationOf={locationOf}
+          pathOf={pathOf}
           onClose={() => setShowDetails(false)}
         />
       )}
@@ -1674,7 +1693,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
           entries={entries}
           nearby={everything}
           start={open.entry}
-          locationOf={locationOf}
+          pathOf={pathOf}
           onClose={close}
           onStar={(e, on) => setStar([e], on)}
           onTrash={(e) => moveToTrash([e])}
@@ -1693,7 +1712,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
         />
       )}
       {open?.type === "details" && (
-        <DetailsDialog drive={drive} entry={open.entry} location={locationOf(open.entry)} onClose={close} />
+        <DetailsDialog drive={drive} entry={open.entry} path={pathOf(open.entry)} onClose={close} />
       )}
       {open?.type === "password" && (
         <DrivePasswordDialog

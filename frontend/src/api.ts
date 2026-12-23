@@ -168,6 +168,23 @@ export type DebugChunk = {
   head_bytes: number;
   reformat_queued: boolean;
 };
+/** What is stored of a photo or video for searching by content. `state`:
+ * "missing" not looked at yet, "outdated" done with another model, "partial" a
+ * video done before it had preview frames, "blank" no picture could be read. */
+export type DebugVision = {
+  enabled: boolean;
+  model_in_use: string | null;
+  state: "done" | "missing" | "outdated" | "partial" | "blank";
+  model: string | null;
+  /** Preview frames of a video looked at. */
+  frames: number | null;
+  vectors: number;
+  dimensions: number | null;
+  /** Where in a video its frames' vectors are, in seconds. */
+  moments: number[];
+  sealed_bytes: number | null;
+  error: string | null;
+};
 /** Everything the server stores about a node; only with TGDRIVE_DEBUG. */
 export type DebugDetails = {
   drive: { id: string; name: string; protected: boolean };
@@ -196,6 +213,8 @@ export type DebugDetails = {
   thumbnail?: DebugSlot & { failed: boolean };
   sheets?: (DebugSlot & { level: number; part: number })[];
   reformat: unknown;
+  /** null for anything but a photo or video. */
+  vision: DebugVision | null;
 };
 /** ChunkFormats summed over many files, folders' contents included, with the
  * distinct Telegram `messages` they're in (a pack counts once), how many files

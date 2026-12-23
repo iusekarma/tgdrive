@@ -321,8 +321,7 @@ frame (`preload="metadata"`), a comic or PDF only its index and first page (whic
 `api.fileUrlAhead`), audio only its tags, whose song details (title, artist, album...) are
 saved at the same time. **Read details of N songs** does the same for a folder's songs that
 have none saved (`readSongDetails()`), found with one `POST /files/info`. The folder's **⋯** menu does either for everything
-under it, subfolders included, from `GET /tree`; inside a folder it also stars it
-(`starred` from `GET /nodes`) and hides it from Photos or shows it again, or says which folder it is in hides it. Audio found to have no cover art is
+under it, subfolders included, from `GET /tree`; inside a folder it also hides it from Photos or shows it again, or says which folder it is in hides it. Audio found to have no cover art is
 remembered for as long as the tab is open (`hasNoCover()`) and not looked at again. An `AbortController` stops it when the folder,
 drive or search changes; closing the tab stops it anyway. Files whose
 thumbnail is cached on the server count as having one, and the server sends
@@ -521,9 +520,10 @@ The file browser for one drive and folder.
 - **Starred** (`/d/:drive/starred`, `<BrowserPage starred />`): what is
   starred anywhere in the drive stands in for the folder, as search results
   do (`gathered`), each with its folder path, in the order starred unless a
-  sort is picked. Items are starred and unstarred from their menu or the
-  selection's More menu; a starred item has a star after its name
-  everywhere. A search from there covers the whole drive. Nothing in the
+  sort is picked. Items are starred and unstarred with the star on their row,
+  tile or photo (shown on hover, and always once starred), from their menu
+  or the selection's More menu. Where there is no room for that button (small tiles,
+  folder tiles, narrow lists) a starred item has a star after its name. A search from there covers the whole drive. Nothing in the
   trash is listed.
 - **Selection**: click with Ctrl/Cmd to toggle, Shift for a range; once
   anything is selected, plain clicks select too. Ctrl/Cmd+A selects all,
@@ -554,8 +554,12 @@ The file browser for one drive and folder.
   `uploads.enqueue` for the current folder.
 - **Opening**: folders navigate; previewable files open the `Viewer`;
   others download.
+- **Starring the folder**: the star beside the open folder's name, filled
+  when it is starred (`starred` from `GET /nodes`).
 - **Details**: each item's menu has **Details**, which opens
-  `DetailsDialog`. On wide screens the panel button in the top bar
+  `DetailsDialog`. Each folder in its **Location** is a link, in the viewer
+  and in Photos too; the item is highlighted there (`show` in the
+  navigation's state). On wide screens the panel button in the top bar
   shows `DetailsPanel` (remembered in `localStorage`): the one selected item,
   totals for several, or the folder when nothing is selected. When any
   of them are in the older format, a **Telegram** row says how many

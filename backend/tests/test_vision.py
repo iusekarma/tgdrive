@@ -205,6 +205,34 @@ class VisionApi(unittest.TestCase):
         self.assertEqual(self.find(content="red")["entries"][0]["moment"], 12.0)
         self.assertEqual(self.status()["blank"], 0)
 
+    def test_debug_details(self):
+        self.c.app.state.cfg.debug = True
+
+        def details(node_id):
+            r = self.c.get(f"{DRIVE}/nodes/{node_id}/debug")
+            self.assertEqual(r.status_code, 200, r.text)
+            return r.json()["vision"]
+        red, notes = self.upload("a.png", picture("red")), self.upload("notes.txt")
+        broken, video = self.upload("broken.jpg", b"not a picture"), self.upload("clip.mp4", b"not really a video")
+        self.assertIsNone(details(notes))
+        self.assertEqual((details(red)["enabled"], details(red)["state"]), (False, "missing"))
+        self.turn_on()
+        d = details(red)
+        self.assertGreater(d.pop("sealed_bytes"), 0)
+        self.assertEqual(d, {"enabled": True, "model_in_use": "one", "state": "done", "model": "one", "frames": 0,
+                             "vectors": 1, "dimensions": 3, "moments": [], "error": None})
+        self.assertEqual((details(broken)["state"], details(broken)["vectors"]), ("blank", 0))
+        self.assertEqual(details(video)["state"], "missing")
+        self.c.put(f"{DRIVE}/files/{video}/sheets/0/0", content=sheet(["blue"] * 6 + ["red", "red"]))
+        self.c.put(f"{DRIVE}/files/{video}/info",
+                   json={"sheets": {"base": 8, "levels": 1, "span": 16.0, "w": 64, "h": 36}})
+        self.wait(lambda: details(video)["state"] == "done")
+        d = details(video)
+        self.assertEqual((d["frames"], d["vectors"], d["moments"][-1]), (8, 2, 12.0))
+        with self.vision.store.conn:
+            self.vision.store.conn.execute("UPDATE vectors SET model = 'two' WHERE node_id = ?", (red,))
+        self.assertEqual((details(red)["state"], details(red)["model"]), ("outdated", "two"))
+
     def test_an_unreadable_photo_is_tried_once(self):
         self.upload("broken.jpg", b"not a picture")
         self.turn_on()

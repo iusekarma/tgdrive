@@ -12,13 +12,13 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 
-import { api, type ChunkFormats, type ChunkTotals, type Entry, type FileChunks, type ReformatJob } from "../api";
-import { debugPath, useDebug } from "../debug";
+import { api, type ChunkFormats, type ChunkTotals, type Crumb, type Entry, type FileChunks, type ReformatJob } from "../api";
+import { debugPath, useDebug, VISION_STATES } from "../debug";
 import { useFileInfo } from "../fileinfo";
-import { formatDateTime, formatLength, formatSize, previewKind, typeName, type PreviewKind } from "../format";
+import { driveUrl, formatDateTime, formatLength, formatSize, previewKind, typeName, type PreviewKind } from "../format";
 import { sheetsAfterRewrite } from "../sheets";
 import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
 import { Button, Dialog, ICON_BUTTON, useSubmit } from "./ui";
@@ -218,7 +218,29 @@ function StorageRows({ drive, entry }: { drive: string; entry: Entry }) {
   );
 }
 
-/** The same for several items, folders' contents included at any depth. */
+/** Whether a photo or video is indexed for searching by content, and with which model. */
+function VisionRow({ drive, entry }: { drive: string; entry: Entry }) {
+  const query = useQuery({
+    queryKey: ["debug", drive, entry.id],
+    queryFn: () => api.debugDetails(drive, entry.id),
+    staleTime: 0,
+  });
+  const v = query.data?.vision;
+  if (!v || (!v.enabled && v.state === "missing")) return null;
+  return (
+    <Row label="Vision">
+      {VISION_STATES[v.state]}
+      {v.model && (
+        <span className="block text-xs text-muted">
+          {v.model}
+          {v.vectors > 0 && `, ${count(v.vectors, "vector")}`}
+        </span>
+      )}
+    </Row>
+  );
+}
+
+/** StorageRows for several items, folders' contents included at any depth. */
 function ItemsStorageRows({ drive, entries }: { drive: string; entries: Entry[] }) {
   const ids = entries.map((e) => e.id);
   const rewrite = useRewrite(drive, entries);
@@ -285,9 +307,44 @@ function FolderRows({ drive, entry }: { drive: string; entry: Entry }) {
 /** "2024-05-01 12:30:00", camera-local, shown as is in the viewer's format. */
 const takenAt = (taken: string) => formatDateTime(new Date(taken.replace(" ", "T")));
 
+/** The folders an item is in, each a link; the browser highlights the item when it gets there.
+ * `onLeave` is called as a link is followed here, not in a new tab. */
+function PathLinks({ drive, path, entry, onLeave }: { drive: string; path: Crumb[]; entry: Entry; onLeave?: () => void }) {
+  const all: { id: string | null; name: string }[] = [{ id: null, name: drive }, ...path];
+  const leave = (e: MouseEvent) => {
+    if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) onLeave?.();
+  };
+  return (
+    <>
+      {all.map((c, i) => (
+        <Fragment key={c.id ?? ""}>
+          {i > 0 && <span className="text-muted"> › </span>}
+          <Link
+            to={driveUrl(drive, c.id)}
+            // Further up, what to highlight is the next folder on the way to it.
+            state={{ show: all[i + 1]?.id ?? entry.id }}
+            onClick={leave}
+            title={`Go to ${c.name}`}
+            className="underline decoration-ink/25 underline-offset-2 hover:decoration-current"
+          >
+            {c.name}
+          </Link>
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
 /** Everything known about one file or folder. Details are read from the server's
  * database; the file itself is never fetched to fill them in. */
-export function EntryDetails({ drive, entry, location }: { drive: string; entry: Entry; location: string }) {
+export function EntryDetails({ drive, entry, path, onLeave }: {
+  drive: string;
+  entry: Entry;
+  /** The folders it is in, from the top of the drive. */
+  path: Crumb[];
+  /** Called when a link to one of them is followed. */
+  onLeave?: () => void;
+}) {
   const info = useFileInfo(drive, entry).data;
   const debug = useDebug();
   const kind = entry.kind === "file" ? previewKind(entry.name, entry.size) : null;
@@ -327,7 +384,10 @@ export function EntryDetails({ drive, entry, location }: { drive: string; entry:
         {info?.modified !== undefined && <Row label="Modified">{formatDateTime(new Date(info.modified * 1000))}</Row>}
         <Row label="Added">{formatDateTime(new Date(entry.created_at * 1000))}</Row>
         {debug && entry.kind === "file" && <StorageRows drive={drive} entry={entry} />}
-        <Row label="Location">{location}</Row>
+        {debug && (kind === "image" || kind === "video") && <VisionRow drive={drive} entry={entry} />}
+        <Row label="Location">
+          <PathLinks drive={drive} path={path} entry={entry} onLeave={onLeave} />
+        </Row>
       </dl>
       {media && info && !shape && (
         <p className="mt-3 text-xs text-muted">
@@ -396,7 +456,7 @@ export function DetailsPanel({
   chosen,
   here,
   entries,
-  locationOf,
+  pathOf,
   onClose,
 }: {
   drive: string;
@@ -404,7 +464,7 @@ export function DetailsPanel({
   /** The folder, or search, being shown. */
   here: string;
   entries: Entry[];
-  locationOf: (entry: Entry) => string;
+  pathOf: (entry: Entry) => Crumb[];
   onClose: () => void;
 }) {
   return (
@@ -419,7 +479,7 @@ export function DetailsPanel({
         </button>
       </div>
       {chosen.length === 1 ? (
-        <EntryDetails drive={drive} entry={chosen[0]} location={locationOf(chosen[0])} />
+        <EntryDetails drive={drive} entry={chosen[0]} path={pathOf(chosen[0])} />
       ) : chosen.length > 1 ? (
         <Summary drive={drive} title={`${chosen.length.toLocaleString()} selected`} entries={chosen} />
       ) : (
@@ -432,17 +492,17 @@ export function DetailsPanel({
 export function DetailsDialog({
   drive,
   entry,
-  location,
+  path,
   onClose,
 }: {
   drive: string;
   entry: Entry;
-  location: string;
+  path: Crumb[];
   onClose: () => void;
 }) {
   return (
     <Dialog title="Details" onClose={onClose}>
-      <EntryDetails drive={drive} entry={entry} location={location} />
+      <EntryDetails drive={drive} entry={entry} path={path} onLeave={onClose} />
     </Dialog>
   );
 }

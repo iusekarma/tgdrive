@@ -54,8 +54,6 @@ function monthName(month: string): string {
 /** The gallery's months are in UTC, as the server counts them. */
 const monthOf = (at: number) => new Date(at * 1000).toISOString().slice(0, 7);
 
-const where = (drive: string, e: GalleryEntry) => [drive, ...e.path.map((c) => c.name)].join(" › ");
-
 /**
  * Every photo and video in a drive, newest first and by month (`photos`),
  * the folders they are in (`folders`) and one of them (`folder`), the
@@ -626,6 +624,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
                     selecting={selecting}
                     onClick={(e) => click(index, e)}
                     onToggle={(range) => toggle(index, range)}
+                    onStar={() => void star([entry])}
                   />
                 ))}
               </ul>
@@ -696,7 +695,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
                         onSelect={() => {
                           close();
                           const path = chosen[0].path;
-                          navigate(driveUrl(drive, path.length ? path[path.length - 1].id : null));
+                          navigate(driveUrl(drive, path.length ? path[path.length - 1].id : null), { state: { show: chosen[0].id } });
                         }}
                       >
                         <FolderInput size={16} />
@@ -734,7 +733,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
           entries={entries}
           nearby={entries}
           start={viewing}
-          locationOf={(e) => where(drive, e as GalleryEntry)}
+          pathOf={(e) => (e as GalleryEntry).path}
           onClose={() => setViewing(null)}
           onStar={(e, on) => act(() => api.starMany(drive, [e.id], on), "Couldn't change the star.")}
           onTrash={(e) => trash([e])}
@@ -792,6 +791,7 @@ function Tile({
   selecting,
   onClick,
   onToggle,
+  onStar,
 }: {
   drive: string;
   entry: GalleryEntry;
@@ -799,6 +799,7 @@ function Tile({
   selecting: boolean;
   onClick: (e: MouseEvent) => void;
   onToggle: (range: boolean) => void;
+  onStar: () => void;
 }) {
   return (
     <li className="group relative aspect-square select-none">
@@ -818,9 +819,19 @@ function Tile({
             {entry.moment != null && <span className="pr-0.5 text-[11px] leading-none tabular-nums">{formatLength(entry.moment)}</span>}
           </span>
         )}
-        {entry.starred && (
-          <Star size={14} className="absolute bottom-1.5 right-1.5 fill-current text-white drop-shadow" aria-label="Starred" />
-        )}
+      </button>
+      {/* Without hover only a filled one shows; the viewer has the button too. */}
+      <button
+        type="button"
+        onClick={onStar}
+        aria-pressed={!!entry.starred}
+        aria-label={`Star ${entry.name}`}
+        title={entry.starred ? "Remove from starred" : "Add to starred"}
+        className={`absolute bottom-0.5 right-0.5 flex h-7 w-7 items-center justify-center rounded-md text-white outline-none transition-opacity focus-visible:ring-2 focus-visible:ring-accent ${
+          entry.starred ? "" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:hidden"
+        }`}
+      >
+        <Star size={16} className={`drop-shadow-[0_0_2px_rgb(0_0_0/0.8)] ${entry.starred ? "fill-current" : ""}`} aria-hidden="true" />
       </button>
       <button
         type="button"

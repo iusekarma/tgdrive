@@ -722,6 +722,10 @@ needed for the tens of thousands of files a drive has. Matches below the
 model's floor, or far below the best one, are left out. What the gallery's
 other filters leave out is left out here too.
 
+**Debugging.** With `TGDRIVE_DEBUG`, a photo's or video's Details say whether
+it is indexed and with which model, and its technical details show all that is
+stored of it (`debug_details()`).
+
 ## passing.py
 
 Reads new files as their chunks pass through on the way to Telegram, so

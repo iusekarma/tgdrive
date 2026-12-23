@@ -363,7 +363,7 @@ function MergeDialog({
           entries={viewing.entries}
           nearby={viewing.entries}
           start={viewing.entry}
-          locationOf={() => placeOf(drive, source)}
+          pathOf={() => source.path}
           onClose={() => setViewing(null)}
         />
       )}

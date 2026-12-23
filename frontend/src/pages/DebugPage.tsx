@@ -6,7 +6,7 @@ import { Link, useParams } from "react-router-dom";
 import { api, type DebugDetails, type DebugSlot } from "../api";
 import { Page, Topbar } from "../components/shell";
 import { Button, ErrorNote, ICON_BUTTON } from "../components/ui";
-import { useDebug } from "../debug";
+import { useDebug, VISION_STATES } from "../debug";
 import { driveUrl, formatDateTime, formatSize, typeName } from "../format";
 
 /** For testing: everything the server stores about one file or folder, read
@@ -288,6 +288,25 @@ function Details({ drive, d }: { drive: string; d: DebugDetails }) {
           </div>
         </Section>
       ) : null}
+
+      {d.vision && (
+        <Section title="Vision index">
+          <Pairs
+            rows={[
+              ["state", VISION_STATES[d.vision.state]],
+              ["on in this drive", d.vision.enabled],
+              ["indexed with", d.vision.model],
+              ["model in use", d.vision.model_in_use],
+              ["vectors", d.vision.vectors],
+              ["dimensions", d.vision.dimensions],
+              ["vectors_enc", bytes(d.vision.sealed_bytes)],
+              ["video frames seen", d.vision.frames],
+              ["moments kept", d.vision.moments.map((s) => `${s} s`).join(", ") || null],
+              ...(d.vision.error ? ([["error", d.vision.error]] as [string, Value][]) : []),
+            ]}
+          />
+        </Section>
+      )}
 
       {file && (
         <Section title="Details (info)">
