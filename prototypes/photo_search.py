@@ -19,6 +19,7 @@ are the ones the app would get without downloading originals again.
     uv run prototypes/photo_search.py similar ~/Pictures/sample ~/Pictures/sample/IMG_1.jpg
     uv run prototypes/photo_search.py duplicates ~/Pictures/sample --html /tmp/duplicates.html
     uv run prototypes/photo_search.py faces ~/Pictures/sample --html /tmp/faces.html
+    uv run prototypes/photo_search.py facesizes ~/Pictures/sample --html /tmp/facesizes.html
 
 `index` can be stopped and run again: it goes on with what is new or changed.
 If the first download of a model crawls, set HF_HUB_DISABLE_XET=1.
@@ -34,6 +35,11 @@ group are too small in a thumbnail, and keeps what it finds, so running it
 again only reads new photos. A person needs three photos that are clearly
 alike to get a group. Raise --likeness if a group mixes people, lower it if
 one person is split into several.
+
+`facesizes` compares the faces found in the photos with those found in their
+thumbnails, by size: how much a quick look at only the thumbnails would miss,
+and how well a face from one is still recognised. Use original photos, not
+small copies. It keeps nothing.
 
 On Colab (Runtime > Change runtime type > GPU), with this file uploaded:
 
@@ -64,6 +70,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+os.environ["ORT_DISABLE_TELEMETRY"] = "1"   # or it tells Microsoft of its use; before it is loaded
 import onnxruntime as ort
 from huggingface_hub import hf_hub_download
 from PIL import Image, ImageOps
@@ -387,19 +394,21 @@ class FaceReader:
 
     def read(self, path: Path) -> list[tuple[list[int], np.ndarray]] | str:
         """Each face's box and vector, or why the photo can't be read."""
+        try:
+            return self.look(upright(path))
+        except Exception as e:   # any broken file: say so and go on with the rest
+            return f"{type(e).__name__}: {e}"
+
+    def look(self, image: np.ndarray, smallest: int = FACE_MIN) -> list[tuple[list[int], np.ndarray]]:
         if not hasattr(self.local, "models"):
             self.local.models = (cv2.FaceDetectorYN.create(self.files[0], "", (320, 320), FACE_SURE),
                                  cv2.FaceRecognizerSF.create(self.files[1], ""))
         detector, recognizer = self.local.models
-        try:
-            image = upright(path)
-            detector.setInputSize((image.shape[1], image.shape[0]))
-            found = detector.detect(image)[1]
-            return [([round(float(v)) for v in face[:4]],
-                     _unit(recognizer.feature(recognizer.alignCrop(image, face))[0]))
-                    for face in (found if found is not None else []) if min(face[2:4]) >= FACE_MIN]
-        except Exception as e:   # any broken file: say so and go on with the rest
-            return f"{type(e).__name__}: {e}"
+        detector.setInputSize((image.shape[1], image.shape[0]))
+        found = detector.detect(image)[1]
+        return [([round(float(v)) for v in face[:4]],
+                 _unit(recognizer.feature(recognizer.alignCrop(image, face))[0]))
+                for face in (found if found is not None else []) if min(face[2:4]) >= smallest]
 
 
 class FaceIndex:
@@ -459,6 +468,18 @@ def face_picture(path: Path, box: list[int]) -> bytes:
     buf = BytesIO()
     im.save(buf, "WEBP", quality=75)
     return buf.getvalue()
+
+
+ENLARGE = 2                 # a thumbnail is looked at this much larger: smaller faces are found, and known better
+FACE_STEPS = (0, 12, 16, 20, 24, 32, 48, 64)   # widths in a thumbnail, in pixels, reported on apart
+
+
+def same_face(a: list[int], b: list[int]) -> bool:
+    """Whether two boxes on one picture are mostly the same place."""
+    w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    both = max(0, w) * max(0, h)
+    return both >= 0.4 * (a[2] * a[3] + b[2] * b[3] - both)
 
 
 # --- commands ----------------------------------------------------------------
@@ -679,6 +700,97 @@ def faces(args) -> None:
         write_page(args, "People", sections, lambda face: face_picture(args.folder / face[0], face[1]))
 
 
+def facesizes(args) -> None:
+    paths = [p for p in sorted(args.folder.rglob("*")) if p.suffix.lower() in EXTENSIONS and p.is_file()]
+    if args.limit and len(paths) > args.limit:
+        paths = [paths[i * len(paths) // args.limit] for i in range(args.limit)]   # from all over the folder
+    reader = FaceReader()
+    cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+    cv2.setNumThreads(1)
+
+    def both(path: Path):
+        try:
+            t0 = time.perf_counter()
+            image = upright(path)
+            full = reader.look(image)
+            t1 = time.perf_counter()
+            with Image.open(BytesIO(thumbnail(path))) as im:
+                im = im.convert("RGB").resize((im.width * ENLARGE, im.height * ENLARGE), Image.Resampling.BICUBIC)
+                small = np.asarray(im)[:, :, ::-1].copy()
+            t2 = time.perf_counter()
+            rough = reader.look(small, 1)
+            scale = image.shape[1] / small.shape[1]
+            return path, scale, full, [([round(v * scale) for v in box], vector) for box, vector in rough], \
+                (t1 - t0, time.perf_counter() - t2), max(image.shape)
+        except Exception as e:   # any broken file
+            return f"{path}: {type(e).__name__}: {e}"
+
+    seen, bad = [], []
+    with ThreadPoolExecutor(args.threads) as pool:
+        for i, got in enumerate(pool.map(both, paths), 1):
+            (bad if isinstance(got, str) else seen).append(got)
+            if i % 20 == 0 or i == len(paths):
+                print(f"\r{i}/{len(paths)} photos", end="", flush=True)
+    print()
+    for line in bad:
+        print(f"  could not read {line}", file=sys.stderr)
+    small = sum(side < FACE_SIDE for *_, side in seen)
+    if small:
+        print(f"{small} of {len(seen)} photos are under {FACE_SIDE}px: with those there is less to compare")
+
+    # Each precise face, with the rough one in its place, if there is one.
+    faces, extra = [], 0
+    for path, scale, full, rough, _, _ in seen:
+        left = list(rough)
+        for box, vector in full:
+            at = next((i for i, (b, _) in enumerate(left) if same_face(box, b)), None)
+            faces.append((path, box, min(box[2:]) / scale / ENLARGE, vector, None if at is None else left.pop(at)[1]))
+        extra += len(left)
+    if not faces:
+        sys.exit(f"no faces in {args.folder}")
+    group = np.full(len(faces), -1)
+    for g, members in enumerate(people(np.stack([f[3] for f in faces]), args.likeness)):
+        group[members] = g
+    vectors = np.stack([f[3] for f in faces])
+
+    def person(i: int) -> int:
+        """Whom a rough face would be taken for: the person of the precise face it is most
+        like, in another photo; -1 if none is like enough."""
+        scores = vectors @ faces[i][4]
+        scores[[f[0] == faces[i][0] for f in faces]] = -1
+        scores[group < 0] = -1
+        best = int(np.argmax(scores))
+        return group[best] if scores[best] >= args.likeness else -1
+
+    print(f"{len(faces)} faces in {len(seen)} photos, {group.max() + 1} people; "
+          f"{extra} faces only in thumbnails (too small in the photo, or not faces)")
+    print("People are as grouped from the full photos, so their mistakes count as right here.\n")
+    print("width in thumbnail   faces   found   of those in a group: right person  wrong  no one")
+    sections = []
+    for low, high in zip(FACE_STEPS, (*FACE_STEPS[1:], 10_000)):
+        here = [i for i, f in enumerate(faces) if low <= f[2] < high]
+        if not here:
+            continue
+        got = [i for i in here if faces[i][4] is not None]
+        known = [(i, person(i)) for i in got if group[i] >= 0]
+        n = len(known) or 1
+        right, wrong = sum(p == group[i] for i, p in known), [i for i, p in known if p not in (-1, group[i])]
+        name = f"{low}-{high - 1} px" if high < 10_000 else f"{low} px and up"
+        print(f"{name:<18} {len(here):>7} {len(got) / len(here):>7.0%} {len(known):>10} {right / n:>17.0%} "
+              f"{len(wrong) / n:>6.0%} {1 - (right + len(wrong)) / n:>7.0%}")
+        for title, which in (("not found", [i for i in here if faces[i][4] is None]), ("taken for someone else", wrong)):
+            if which:
+                sections.append((f"{name} in the thumbnail, {title}: {len(which)}",
+                                 [(faces[i][:2], faces[i][0].name) for i in which[:SHOWN]]))
+    without = sum(not f and not r for _, _, f, r, _, _ in seen)
+    print(f"\n{without} of {len(seen)} photos show no face either way; "
+          f"{sum(bool(f) and not r for _, _, f, r, _, _ in seen)} have faces, but none in the thumbnail")
+    print(f"time a photo, on one thread: {np.mean([t[0] for *_, t, _ in seen]) * 1000:.0f} ms in full, "
+          f"{np.mean([t[1] for *_, t, _ in seen]) * 1000:.0f} ms for the thumbnail")
+    if args.html:
+        write_page(args, "Faces in thumbnails", sections, lambda face: face_picture(*face))
+
+
 def main() -> None:
     def folder(text: str) -> Path:
         path = Path(text).expanduser().resolve()
@@ -694,11 +806,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Search photos by what is in them (prototype).")
     commands = parser.add_subparsers(required=True)
     for name, run in (("index", index), ("search", search), ("similar", similar), ("duplicates", duplicates),
-                      ("faces", faces)):
+                      ("faces", faces), ("facesizes", facesizes)):
         p = commands.add_parser(name)
         p.set_defaults(run=run)
         p.add_argument("folder", type=folder)
-        if run is not faces:
+        if run not in (faces, facesizes):
             p.add_argument("--model", choices=MODELS, default="b32")
             p.add_argument("--precision", choices=PRECISIONS, default="fp32")
         p.add_argument("--threads", type=positive, default=max(1, (os.cpu_count() or 2) // 2))
@@ -710,8 +822,10 @@ def main() -> None:
             p.add_argument("query")
         elif run is similar:
             p.add_argument("photo", type=lambda t: Path(t).expanduser().resolve())
-        elif run is faces:
+        elif run in (faces, facesizes):
             p.add_argument("--likeness", type=float, default=LIKENESS, help=f"how alike two faces of a person are, 0 to 1 (default {LIKENESS})")
+        if run is facesizes:
+            p.add_argument("--limit", type=positive, help="look at this many of the photos only")
         if run in (search, similar):
             p.add_argument("--count", type=positive, default=12)
         p.add_argument("--html", type=Path, help="also write the results as a page with pictures")

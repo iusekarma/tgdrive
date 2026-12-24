@@ -1,0 +1,420 @@
+"""Looking through a drive for faces: what is there, what is new, what is read for something else, each once."""
+from __future__ import annotations
+
+import io
+import os
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from PIL import Image
+
+try:
+    import numpy as np
+    from fastapi.testclient import TestClient
+except ImportError:
+    raise unittest.SkipTest("numpy not installed (requirements-search.txt)") from None
+
+from app.config import Config
+from app.server import create_app
+from app.transport.local import LocalTransport
+from app.vision import faces as faces_module
+from app.vision import finding
+from app.vision.client import WorkerError
+from app.vision.faces import CUT, Face, FaceReader
+from app.vision.models import Models
+
+DRIVE = "/api/drives/main"
+COLOURS = {"red": (250, 0, 0), "green": (0, 250, 0), "blue": (0, 0, 250), "black": (0, 0, 0)}
+
+
+def picture(colour, size=(400, 300), form="PNG", noise=False) -> bytes:
+    im = Image.new("RGB", size, COLOURS[colour])
+    if noise:   # so it takes some room
+        im.paste(Image.effect_noise((size[0], size[1] // 2), 90).convert("RGB"), (0, size[1] // 2))
+    buf = io.BytesIO()
+    im.save(buf, form)
+    return buf.getvalue()
+
+
+def sheet(colours, w=64, h=36) -> bytes:
+    im = Image.new("RGB", (4 * w, -(-len(colours) // 4) * h))
+    for i, c in enumerate(colours):
+        im.paste(COLOURS[c], ((i % 4) * w, (i // 4) * h, (i % 4 + 1) * w, (i // 4 + 1) * h))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
+
+
+class FindingTest(unittest.TestCase):
+    """The model is played by one that sees a face, whose vector is its
+    colour, in every picture that isn't black at the top."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.looks: list[tuple[str, bool]] = []   # each picture looked at: its colour, and whether as a small one
+        self.fetched: list[str] = []              # what was fetched from the channel
+        self.wrong: Exception | None = None
+        self.slow = 0.0
+        test, got = self, LocalTransport.get
+
+        async def read(reader, pictures, small=False):
+            import asyncio
+            await asyncio.sleep(test.slow)
+            if test.wrong is not None:
+                raise test.wrong
+            return [test.see(p, small) for p in pictures]
+
+        async def get(transport, ref, *args, **kw):
+            test.fetched.append(ref.file_id)
+            return await got(transport, ref, *args, **kw)
+        for patch in (mock.patch.object(faces_module, "missing_packages", list), mock.patch.object(FaceReader, "read", read),
+                      mock.patch.object(Models, "installed", lambda models, model_id: True),
+                      mock.patch.object(LocalTransport, "get", get),
+                      mock.patch.object(finding.FaceFinder.nudge, "__defaults__", (0.05,))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.start()
+        self.assertEqual(self.c.post("/api/vault/setup", json={"password": "master-pw"}).status_code, 201)
+        self.assertEqual(self.c.post("/api/drives", json={"name": "main"}).status_code, 201)
+
+    def see(self, data, small):
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                size, at = im.size, im.convert("RGB").getpixel((im.width // 2, im.height // 4))
+        except OSError:
+            return None
+        colour = min(COLOURS, key=lambda c: sum(abs(a - b) for a, b in zip(COLOURS[c], at)))
+        self.looks.append((colour, small))
+        if colour == "black":
+            return []
+        v = np.zeros(128, np.float32)
+        v[list(COLOURS).index(colour)] = 1
+        return [Face((.4, .2, .2, .2), min(size) * .2 * (2 if small else 1), .9, v, bytes(COLOURS[colour]) * CUT ** 2)]
+
+    def start(self, vision="on"):
+        cfg = Config(
+            db_path=os.path.join(self.tmp.name, "db", "t.db"), transport="local", bot_token=None, chat_id=None,
+            local_dir=os.path.join(self.tmp.name, "blobs"), backup_passphrase=None, chunk_size=1024 * 1024,
+            backup_debounce=30, thumb_dir=os.path.join(self.tmp.name, "thumbs"), vision=vision, chunk_cache_mb=0,
+            model_dir=os.path.join(self.tmp.name, "models"))
+        self.running = TestClient(create_app(cfg))
+        self.c = self.running.__enter__()
+        self.addCleanup(self.stop, self.running)
+        self.finder = self.c.app.state.faces
+
+    def stop(self, client=None):
+        if self.running is not None and client in (None, self.running):
+            self.running, going = None, self.running
+            going.__exit__(None, None, None)
+
+    def upload(self, name, data=b"x"):
+        r = self.c.put(f"{DRIVE}/files", params={"filename": name}, content=data)
+        self.assertEqual(r.status_code, 201, r.text)
+        return r.json()["id"]
+
+    def wait(self, what, seconds=8):
+        end = time.monotonic() + seconds
+        while not (got := what()):
+            self.assertLess(time.monotonic(), end, f"it never happened: {self.status()}")
+            time.sleep(0.02)
+        return got
+
+    def status(self):
+        return self.c.get(f"{DRIVE}/faces").json()
+
+    def turn_on(self, full=False):
+        r = self.c.put(f"{DRIVE}/faces", json={"enabled": True, "full": full})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.settled()
+
+    def settled(self):
+        def still():
+            s = self.status()
+            return (s["missing"] == 0 and (not s["full"] or s["photos"]["files"] == 0) and not self.finder._passed
+                    and not self.finder._nudged and all((s[j] or {"state": "done"})["state"] == "done" for j in ("job", "full_job")))
+        self.wait(still)
+
+    def rows(self, node_id):
+        conn = self.c.app.state.store.conn
+        scan = conn.execute("SELECT full, frames, readable FROM face_scans WHERE node_id = ?", (node_id,)).fetchone()
+        return tuple(scan) if scan else None, conn.execute("SELECT COUNT(*) FROM faces WHERE node_id = ?", (node_id,)).fetchone()[0]
+
+    def hashes_gone(self):
+        with self.c.app.state.store.conn as conn:
+            conn.execute("UPDATE nodes SET content_hash = NULL")
+
+    def test_what_is_there_already(self):
+        red, black = self.upload("a.png", picture("red")), self.upload("b.png", picture("black"))
+        self.upload("notes.txt")
+        s = self.status()
+        self.assertEqual((s["enabled"], s["total"], s["missing"]), (False, 2, 0))
+        self.fetched.clear()
+        self.turn_on()
+        s = self.status()
+        self.assertEqual((s["enabled"], s["full"], s["with_faces"], s["blank"], s["photos"]["files"]), (True, False, 1, 0, 2))
+        self.assertEqual(sorted(self.looks), [("black", True), ("red", True)])
+        self.assertEqual(self.fetched, [])                       # only thumbnails, here already
+        self.assertEqual((self.rows(red), self.rows(black)), (((0, 0, 1), 1), ((0, 0, 1), 0)))
+        self.assertEqual(s["photos"]["size"], len(picture("red")) + len(picture("black")))
+        s = self.c.put(f"{DRIVE}/faces", json={"enabled": False}).json()
+        self.assertEqual((s["enabled"], self.rows(red)), (False, (None, 0)))
+
+    def test_put_together(self):
+        for i in range(3):
+            self.upload(f"red{i}.png", picture("red", (400 + i, 300)))
+        self.upload("green.png", picture("green"))
+        self.turn_on()
+        self.wait(lambda: self.status()["people"] == 1 and not self.status()["grouping"])
+        self.c.put(f"{DRIVE}/faces", json={"enabled": False})
+        self.assertEqual((self.status()["people"], self.status()["grouping"]), (0, False))
+
+    def test_more_frames_of_a_video(self):
+        self.turn_on()
+        video = self.upload("clip.mp4", b"not really a video")
+        self.assertEqual(self.status()["unframed"], 1)
+        put = lambda level, part, colours: self.c.put(f"{DRIVE}/files/{video}/sheets/{level}/{part}", content=sheet(colours))
+        plan = lambda levels: self.c.put(f"{DRIVE}/files/{video}/info", json={
+            "sheets": {"base": 16, "levels": levels, "span": 640.0, "w": 64, "h": 36}})
+        put(0, 0, ["black"] * 16)
+        plan(1)
+        self.wait(lambda: self.rows(video) == ((0, 16, 1), 0))
+        put(1, 0, ["black"] * 15 + ["red"])
+        put(2, 0, ["black"] * 16)
+        put(2, 1, ["black", "blue"] + ["black"] * 14)
+        put(3, 0, ["green"] * 16)   # more than are looked at
+        plan(4)
+        self.wait(lambda: self.rows(video) == ((0, 64, 1), 2))
+        drive = self.finder.rough.jobs[next(iter(self.finder.rough.jobs))].drive
+        self.assertEqual(sorted(f.moment for f in self.finder.people.of_file(drive, video)), [350.0, 620.0])
+        self.assertEqual((self.status()["unframed"], self.status()["missing"]), (0, 0))
+
+    def test_a_video_nothing_can_be_read_of(self):
+        self.turn_on()
+        video = self.upload("clip.mp4", b"not really a video")
+        with mock.patch.object(self, "see", lambda data, small: None):
+            self.c.put(f"{DRIVE}/files/{video}/sheets/0/0", content=sheet(["red"] * 8))
+            self.c.put(f"{DRIVE}/files/{video}/info", json={"sheets": {"base": 8, "levels": 1, "span": 16.0, "w": 64, "h": 36}})
+            self.wait(lambda: self.rows(video) == ((0, 8, 0), 0))
+        self.assertEqual((self.status()["missing"], self.status()["blank"]), (0, 1))   # and isn't tried again and again
+
+    def test_people(self):
+        red = [self.upload(f"red{i}.png", picture("red", (400 + i, 300))) for i in range(4)]
+        green = [self.upload(f"green{i}.png", picture("green", (400 + i, 300))) for i in range(3)]
+        self.turn_on()
+        settled = lambda: not self.status()["grouping"]
+        self.wait(lambda: self.status()["people"] == 2 and settled())
+        people = lambda: self.c.get(f"{DRIVE}/people").json()["people"]
+        shown = lambda **q: {e["id"] for e in self.c.get(f"{DRIVE}/gallery", params=q).json()["entries"]}
+        did = lambda r, code=204: self.assertEqual(r.status_code, code, r.text)
+        ann, ben = people()
+        self.assertEqual([(p["name"], p["hidden"], p["files"]) for p in (ann, ben)], [(None, False, 4), (None, False, 3)])
+        did(self.c.get(f"{DRIVE}/faces/{ann['cover']}/picture"), 200)
+        did(self.c.get(f"{DRIVE}/faces/nope/picture"), 404)
+        self.assertEqual((shown(person=ann["id"]), shown(person=ben["id"])), (set(red), set(green)))
+        did(self.c.get(f"{DRIVE}/gallery", params={"person": "nope"}), 404)
+
+        did(self.c.patch(f"{DRIVE}/people/{ann['id']}", json={"name": " Annabel  Lee "}))
+        self.assertEqual(people()[0]["name"], "Annabel Lee")
+        self.assertEqual((shown(q="ann"), shown(q="lee red1"), shown(q="ann green")), (set(red), {red[1]}, set()))
+        self.assertEqual(shown(q="anabel", fuzzy=True), set(red))
+        did(self.c.patch(f"{DRIVE}/people/{ann['id']}", json={"hidden": True}))
+        self.assertEqual((people()[0]["hidden"], shown(q="ann")), (True, set()))
+        did(self.c.patch(f"{DRIVE}/people/{ann['id']}", json={"hidden": False}))
+
+        with mock.patch.object(finding, "GROUP_CORRECTED", 0.05):
+            r = self.c.post(f"{DRIVE}/people/{ann['id']}/remove", json={"ids": [red[0], green[0]]})
+            self.assertEqual(r.json(), {"removed": 1})
+            self.wait(settled)
+            self.assertEqual(shown(person=ann["id"]), set(red[1:]))   # and it isn't put back
+            [face] = self.c.get(f"{DRIVE}/files/{red[0]}/faces").json()["faces"]
+            self.assertEqual((face["person"], face["nobody"], face["known"]), (None, False, True))
+            did(self.c.post(f"{DRIVE}/faces/assign", json={"faces": ["nope"], "name": "Cat"}), 404)
+            cat = self.c.post(f"{DRIVE}/faces/assign", json={"faces": [face["id"]], "name": "Cat"}).json()["person"]
+            self.wait(settled)
+            self.assertEqual({p["name"]: p["files"] for p in people()}, {"Annabel Lee": 3, None: 3, "Cat": 1})
+            did(self.c.post(f"{DRIVE}/people/{cat}/merge", json={"ids": [ben["id"]]}))
+            self.wait(settled)
+            self.assertEqual({p["name"]: p["files"] for p in people()}, {"Annabel Lee": 3, "Cat": 4})
+            did(self.c.post(f"{DRIVE}/faces/reject", json={"faces": [face["id"]]}))
+            did(self.c.delete(f"{DRIVE}/people/{cat}"))
+            self.wait(lambda: settled() and {p["name"]: p["files"] for p in people()} == {None: 3, "Annabel Lee": 3})
+        did(self.c.get(f"{DRIVE}/people/nope"), 405)
+        self.assertCountEqual(self.c.get(f"{DRIVE}/people?order=alike").json()["people"], people())
+        did(self.c.get(f"{DRIVE}/people?order=nope"), 422)
+        r = self.c.get(f"{DRIVE}/people/likeness", params={"of": people()[0]["id"]}).json()["likeness"]
+        self.assertEqual(set(r), {p["id"] for p in people()})
+        self.assertAlmostEqual(r[people()[0]["id"]], 1, places=3)
+        did(self.c.get(f"{DRIVE}/people/likeness", params={"of": "nope"}), 404)
+
+    def test_the_full_look(self):
+        """Photos with a face go first, each is fetched once, and that teaches the rest too."""
+        ids = {c: self.upload(f"{i}.png", picture(c, noise=True)) for i, c in enumerate(("red", "green"))}
+        ids["black"] = self.upload("last.png", picture("black", noise=True))   # the newest
+        self.hashes_gone()
+        self.turn_on()
+        self.looks.clear(), self.fetched.clear()
+        with mock.patch.object(self.finder.full, "parallel", 1):
+            self.turn_on(full=True)
+        self.assertEqual(self.looks[-1], ("black", False))
+        self.assertEqual(len(self.looks), 3)
+        self.assertEqual(len(self.fetched), len(set(self.fetched)))
+        self.assertEqual({self.rows(i)[0] for i in ids.values()}, {(1, 0, 1)})
+        self.assertEqual(self.c.get(f"{DRIVE}/hashes").json()["unhashed"]["files"], 0)
+        # Without it from now on: nothing found is lost.
+        self.turn_on(full=False)
+        self.assertEqual((self.status()["with_faces"], self.rows(ids["red"])), (2, ((1, 0, 1), 1)))
+
+    def test_new_photos_are_looked_at_as_they_come(self):
+        self.turn_on()
+        self.fetched.clear()
+        small, large = self.upload("a.png", picture("red")), self.upload("b.bmp", picture("green", (1000, 700), "BMP"))
+        self.settled()
+        self.assertEqual(self.rows(small), ((1, 0, 1), 1))       # in full, though only thumbnails were asked for
+        self.assertEqual(self.rows(large), ((1, 0, 1), 1))       # and this one came in pieces
+        self.assertEqual(sorted(self.looks), [("green", False), ("red", False)])
+        self.assertEqual(self.fetched, [])                       # neither was read back
+
+    def test_a_photo_read_for_something_else(self):
+        """Hashed, or fetched for its thumbnail: never read again for its faces."""
+        ids = [self.upload(f"{i}.png", picture("red", noise=True)) for i in range(3)]
+        self.turn_on()
+        self.hashes_gone()
+        self.looks.clear(), self.fetched.clear()
+        self.c.post(f"{DRIVE}/hashes", json={"all": True})
+        self.wait(lambda: self.c.get(f"{DRIVE}/hashes").json()["unhashed"]["files"] == 0)
+        self.settled()
+        self.assertEqual(self.looks, [("red", False)] * 3)
+        self.assertEqual([self.rows(i) for i in ids], [((1, 0, 1), 1)] * 3)
+        once = len(self.fetched)
+        self.turn_on(full=True)
+        self.assertEqual((len(self.fetched), len(set(self.fetched))), (once, once))
+
+    def test_a_photo_with_no_thumbnail(self):
+        node = self.upload("a.png", picture("red", noise=True))
+        self.c.delete(f"{DRIVE}/files/{node}/thumbnail")
+        self.fetched.clear(), self.looks.clear()
+        self.turn_on(full=True)
+        self.assertEqual((self.looks, self.rows(node)), ([("red", False)], ((1, 0, 1), 1)))
+        self.assertEqual(len(self.fetched), len(set(self.fetched)))
+
+    def test_opening_a_photo(self):
+        node = self.upload("a.png", picture("red", noise=True))
+        self.turn_on()
+        self.assertEqual(self.c.get(f"{DRIVE}/files/{node}").status_code, 200)
+        self.wait(lambda: self.rows(node)[0] == (1, 0, 1))
+        self.settled()
+        self.assertEqual(self.rows(node), ((1, 0, 1), 1))
+
+    def test_a_video(self):
+        video = self.upload("clip.mp4", b"not really a video")
+        self.turn_on()
+        self.assertEqual((self.status()["blank"], self.rows(video)), (1, (None, 0)))
+        self.c.put(f"{DRIVE}/files/{video}/thumbnail", content=picture("green"))
+        self.wait(lambda: self.rows(video) == ((0, 0, 1), 1))
+        self.c.put(f"{DRIVE}/files/{video}/sheets/0/0", content=sheet(["black", "blue", "blue"] + ["black"] * 3 + ["green", "red"]))
+        self.c.put(f"{DRIVE}/files/{video}/info",
+                   json={"sheets": {"base": 8, "levels": 1, "span": 16.0, "w": 64, "h": 36}})
+        self.wait(lambda: self.rows(video)[0] == (0, 8, 1))
+        # Everyone in it once, where they are largest: green in the thumbnail.
+        people = self.finder.people
+        self.assertEqual(self.rows(video)[1], 3)
+        drive = next(iter(self.finder.rough.jobs.values())).drive
+        moments = sorted((f.moment for f in people.of_file(drive, video)), key=lambda m: -1 if m is None else m)
+        self.assertEqual((moments[0], len(set(moments))), (None, 3))
+        self.assertTrue(all(0 < m < 16 for m in moments[1:]))
+        self.assertEqual((self.status()["blank"], self.status()["photos"]["files"]), (0, 0))
+
+    def test_a_model_that_stops_pauses_the_job(self):
+        node = self.upload("a.png", picture("red"))
+        self.wrong = WorkerError("the model stopped, probably for want of memory")
+        self.c.put(f"{DRIVE}/faces", json={"enabled": True, "full": True})
+        self.wait(lambda: (self.status()["job"] or {}).get("state") == "paused")
+        self.assertIn("want of memory", self.status()["job"]["error"])
+        self.wrong = None
+        [task] = [t for t in self.c.get("/api/tasks").json()["tasks"] if t["kind"] == "faces"]
+        self.assertEqual((task["id"], task["name"]), (self.status()["task"], "Looking for faces"))
+        self.c.post("/api/tasks/action", json={"id": task["id"], "action": "resume"})
+        self.settled()                                           # and then in full
+        self.assertEqual(self.rows(node), ((1, 0, 1), 1))
+
+    def test_a_photo_that_cannot_be_read(self):
+        broken = self.upload("a.jpg", b"not a picture" * 10)
+        self.turn_on(full=True)
+        self.assertEqual((self.rows(broken), self.status()["photos"]["files"]), (((1, 0, 0), 0), 0))
+        self.fetched.clear()
+        self.upload("b.png", picture("red"))
+        self.settled()
+        self.assertEqual(self.fetched, [])                       # not tried again
+
+    def test_a_full_look_that_fails_keeps_the_faces(self):
+        node = self.upload("a.png", picture("red"))
+        self.turn_on()
+        see, self.see = self.see, lambda data, small: None
+        self.turn_on(full=True)
+        self.see = see
+        self.assertEqual(self.rows(node), ((1, 0, 0), 1))
+
+    def test_pausing_and_a_restart(self):
+        for i in range(4):
+            self.upload(f"{i}.png", picture("red", noise=True))
+        self.turn_on()
+        self.slow = 0.15
+        self.c.put(f"{DRIVE}/faces", json={"enabled": True, "full": True})
+        task = self.wait(lambda: next((t for t in self.c.get("/api/tasks").json()["tasks"] if t["kind"] == "fullfaces"), None))
+        self.assertEqual(self.c.post("/api/tasks/action", json={"id": task["id"], "action": "pause"}).status_code, 204)
+        self.wait(lambda: self.status()["full_job"]["state"] == "paused")
+        left = self.status()["photos"]["files"]
+        self.assertGreater(left, 0)
+        self.slow = 0
+        self.stop()
+        self.start()
+        self.looks.clear()
+        self.c.post("/api/vault/unlock", json={"password": "master-pw"})
+        self.settled()
+        self.assertEqual(self.looks, [("red", False)] * left)
+
+    def test_turned_off_while_looking(self):
+        for i in range(3):
+            self.upload(f"{i}.png", picture("red"))
+        self.slow = 0.2
+        self.c.put(f"{DRIVE}/faces", json={"enabled": True})
+        self.upload("new.png", picture("green"))
+        self.c.put(f"{DRIVE}/faces", json={"enabled": False})
+        time.sleep(0.6)
+        conn = self.c.app.state.store.conn
+        self.assertEqual([conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("faces", "face_scans", "sheets")], [0, 0, 0])
+        self.assertEqual((self.finder._passed, self.finder._bytes), (set(), 0))
+        self.assertEqual([n for n in os.listdir(os.path.join(self.tmp.name, "thumbs")) if ".s99." in n], [])
+
+    def test_little_room(self):
+        """Uploads don't wait for room, and the job looks at what was left out;
+        a read of a stored file waits, so it isn't fetched twice."""
+        self.turn_on()
+        with mock.patch.object(finding, "WAITING_MAX", 1):
+            self.slow = 0.05
+            ids = [self.upload(f"{i}.png", picture("red", noise=True)) for i in range(4)]
+            self.settled()
+            self.assertEqual({self.rows(i)[1] for i in ids}, {1})
+            with self.c.app.state.store.conn as conn:
+                conn.execute("UPDATE face_scans SET full = 0")
+            self.hashes_gone()
+            self.looks.clear(), self.fetched.clear()
+            self.c.post(f"{DRIVE}/hashes", json={"all": True})
+            self.wait(lambda: self.c.get(f"{DRIVE}/hashes").json()["unhashed"]["files"] == 0)
+            self.wait(lambda: not self.finder._passed)
+        self.assertEqual({self.rows(i)[0][0] for i in ids}, {1})
+
+    def test_turned_off_on_the_server(self):
+        self.stop()
+        self.start(vision="off")
+        self.c.post("/api/vault/unlock", json={"password": "master-pw"})
+        self.assertEqual(self.c.put(f"{DRIVE}/faces", json={"enabled": True}).status_code, 409)
+        self.upload("a.png", picture("red"))
+        self.assertEqual((self.status()["enabled"], self.looks), (False, []))
+
+
+if __name__ == "__main__":
+    unittest.main()

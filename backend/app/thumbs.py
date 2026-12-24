@@ -20,6 +20,8 @@ SIZE = 320                          # longest side, in pixels
 MAX_PIXELS = 64_000_000             # refuse decompression bombs before decoding
 UPLOAD_MAX = 4 * 1024 * 1024        # largest thumbnail a browser may send
 SOURCE_MAX = 50 * 1024 * 1024       # largest image the server fetches to make one itself
+PHOTO_SIDE = 1600                   # longest side of a photo kept to look for faces in (as worker.FACE_SIDE)
+SHRINK_OVER = 256 * 1024            # images under this aren't worth shrinking
 PREVIEW_SIDE = 4096                 # longest side of an image converted for viewing
 
 FORMATS = {"JPEG", "MPO", "PNG", "GIF", "WEBP", "BMP", "AVIF"} | ({"HEIF"} if HEIF else set())
@@ -71,6 +73,25 @@ def to_jpeg(data: bytes) -> bytes:
         raise BadImage("not a readable image") from None
 
 
+def shrink(data: bytes, side: int) -> bytes:
+    """The image upright, at most `side` on its longest side, as a JPEG good enough
+    to look at closely; as it is if it takes little room anyway."""
+    if len(data) <= SHRINK_OVER:
+        return data
+    try:
+        with _open(data) as im:
+            im.draft("RGB", (side, side))   # at no less than this
+            out = ImageOps.exif_transpose(im)
+            out.thumbnail((side, side))
+            buf = BytesIO()
+            out.convert("RGB").save(buf, "JPEG", quality=92)
+            return buf.getvalue()
+    except BadImage:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError):
+        raise BadImage("not a readable image") from None
+
+
 def make(data: bytes) -> bytes:
     try:
         with _open(data) as im:
@@ -90,6 +111,7 @@ def make(data: bytes) -> bytes:
 
 SHEET_SIDE = 1024                   # a preview sheet's longest side, in pixels
 SHEET_LEVELS = 8                    # levels 0 to 7
+FACES_LEVEL = 99                    # no level of a preview, but the faces cut from the file (vision/people.py)
 SHEET_PARTS = 64                    # parts 0 to 63 of a level
 
 

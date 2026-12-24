@@ -1,0 +1,516 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { UserRound } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Link } from "react-router-dom";
+
+import { api, type DriveFaces, type Faces, type FileFace, type Person } from "../api";
+import { formatSize, personUrl } from "../format";
+import { compareNames } from "../sorting";
+import { countText } from "./albums";
+import { Progress } from "./ContentSearch";
+import { Menu, MENU_ROW, MenuDivider, MenuItem } from "./menu";
+import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
+
+// People: who is in the photos. Setting it up, a face, saying who someone is,
+// and the people in one file. Shared by the gallery and the details.
+
+export const facesKey = ["faces"];
+const driveFacesKey = (drive: string) => ["faces", drive];
+export const peopleKey = (drive: string) => ["people", drive];
+
+const running = (job: DriveFaces["job"] | undefined) => !!job && ["running", "waiting"].includes(job.state);
+const working = (d: DriveFaces | undefined) => !!d && (running(d.job) || running(d.full_job) || d.grouping);
+
+/** Refreshes all that shows who is in what, after a correction or once faces were grouped. */
+export function useRefreshPeople(drive: string) {
+  const queryClient = useQueryClient();
+  return useCallback(
+    () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: peopleKey(drive) }),
+        queryClient.invalidateQueries({ queryKey: driveFacesKey(drive) }),
+        queryClient.invalidateQueries({ queryKey: ["nodes", drive, "gallery"] }),
+      ]),
+    [queryClient, drive],
+  );
+}
+
+/** Finding faces: on this server, and in the drive. Kept up to date while the
+ * model downloads, or photos are looked at. */
+export function useFaces(drive: string) {
+  const refresh = useRefreshPeople(drive);
+  const server = useQuery({
+    queryKey: facesKey,
+    queryFn: api.faces,
+    refetchInterval: (q) => (q.state.data?.model.download?.running ? 1000 : false),
+  });
+  const here = useQuery({
+    queryKey: driveFacesKey(drive),
+    queryFn: () => api.driveFaces(drive),
+    enabled: server.data?.available === true,
+    refetchInterval: (q) => (working(q.state.data) ? 2000 : q.state.data?.enabled && q.state.data.missing > 0 ? 5000 : false),
+  });
+  // Who is who changes when faces were grouped, and nothing else tells.
+  const state = here.data && `${here.data.people}:${here.data.grouping}:${server.data?.ready}`;
+  const last = useRef(state);
+  useEffect(() => {
+    if (last.current !== undefined && state !== undefined && last.current !== state) void refresh();
+    last.current = state;
+  }, [state, refresh]);
+  return { server: server.data, here: here.data, error: server.error ?? here.error };
+}
+
+export const usePeople = (drive: string, enabled = true, alike = false) =>
+  useQuery({
+    queryKey: alike ? [...peopleKey(drive), "alike"] : peopleKey(drive),
+    queryFn: () => api.people(drive, alike),
+    enabled,
+    // The same people in the order before, while another is fetched.
+    placeholderData: (before, query) => (query?.queryKey[1] === drive ? before : undefined),
+  });
+
+/** A face, round. `id` null, or no picture of it: an outline. */
+export function FacePicture({ drive, id, className = "" }: { drive: string; id: string | null; className?: string }) {
+  const [failed, setFailed] = useState<string | null>(null);
+  return (
+    <span className={`flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-ink/6 ${className}`}>
+      {id && failed !== id ? (
+        <img src={api.facePictureUrl(drive, id)} alt="" loading="lazy" draggable={false} onError={() => setFailed(id)} className="h-full w-full object-cover" />
+      ) : (
+        <UserRound className="h-1/2 w-1/2 text-muted" aria-hidden="true" />
+      )}
+    </span>
+  );
+}
+
+// --- setting it up ---------------------------------------------------------------
+
+function Depth({ full, chosen, title, about, onChoose }: { full: boolean; chosen: boolean; title: string; about: string; onChoose: (full: boolean) => void }) {
+  return (
+    <label className={`block cursor-pointer rounded-xl border p-3 transition-colors has-focus-visible:border-accent ${chosen ? "border-accent bg-accent/8" : "border-line hover:border-ink/25"}`}>
+      <span className="flex items-center gap-2">
+        <input type="radio" name="faces-depth" checked={chosen} onChange={() => onChoose(full)} className="accent-[var(--accent)]" />
+        <span className="text-sm font-medium">{title}</span>
+      </span>
+      <span className="mt-1 block pl-6 text-[13px] text-muted">{about}</span>
+    </label>
+  );
+}
+
+function Look({ label, job, done, total, busy, onResume }: {
+  label: string;
+  job: DriveFaces["job"];
+  done: number;
+  total: number;
+  busy: boolean;
+  onResume: () => void;
+}) {
+  return (
+    <div>
+      <p className="mb-2">
+        {label}, {done.toLocaleString()} of {total.toLocaleString()}
+      </p>
+      <Progress done={done} total={total} label={label} />
+      {(job?.state === "paused" || job?.wait) && (
+        <p className="mt-2 flex items-center gap-2 text-[13px] text-muted">
+          {job.state === "paused" ? "Paused." : "Waiting for Telegram."}
+          {job.state === "paused" && (
+            <Button size="sm" disabled={busy} onClick={onResume}>
+              Resume
+            </Button>
+          )}
+        </p>
+      )}
+      <ErrorNote>{job?.error}</ErrorNote>
+    </div>
+  );
+}
+
+/** Sets up finding people in photos: the model, once for the server, and
+ * turning it on in this drive. Later, how far it is, and changing it. */
+export function FacesDialog({ drive, onClose }: { drive: string; onClose: () => void }) {
+  const queryClient = useQueryClient();
+  const refresh = useRefreshPeople(drive);
+  const { server, here, error: failed } = useFaces(drive);
+  const { busy, error, run } = useSubmit();
+  const [picked, setPicked] = useState<boolean | null>(null);
+  const [turningOff, setTurningOff] = useState(false);
+  const [asked, setAsked] = useState<number | null>(null);
+  const features = useQuery({ queryKey: ["features"], queryFn: api.features, staleTime: Infinity });
+  const setServer = (v: Faces) => queryClient.setQueryData(facesKey, v);
+  const setHere = (v: DriveFaces) => queryClient.setQueryData(driveFacesKey(drive), v);
+  const full = picked ?? here?.full ?? false;
+  const model = server?.model;
+  const toRead = here ? `${here.photos.files.toLocaleString()} ${here.photos.files === 1 ? "photo" : "photos"}, ${formatSize(here.photos.size)}` : "";
+  const resume = (task: string | null) => () =>
+    void run(async () => {
+      if (task) await api.taskAction(task, "resume");
+      setHere(await api.driveFaces(drive));
+    });
+
+  const choice = here && (
+    <fieldset className="space-y-2">
+      <legend className="mb-2 text-sm font-medium">What to look at</legend>
+      <Depth full={false} chosen={!full} onChoose={setPicked} title="Thumbnails" about="Quick, with almost nothing to download. Misses people who are small in the picture." />
+      <Depth
+        full
+        chosen={full}
+        onChoose={setPicked}
+        title="Thumbnails, then the photos themselves"
+        about={`Finds more people, in the background. ${here.photos.files > 0 ? `Downloads what is left to read from Telegram: ${toRead}.` : "There is nothing left to read."}`}
+      />
+    </fieldset>
+  );
+
+  return (
+    <Dialog title="Find people in photos" onClose={onClose}>
+      <ErrorNote>{failed?.message}</ErrorNote>
+      {!failed && (!server || (server.available && !here)) && <p className="text-sm text-muted">Loading…</p>}
+      {server && !server.available && (
+        <div className="space-y-3 text-sm">
+          {server.lacking.length > 0 ? (
+            <>
+              <p>This server doesn’t have the software for it yet: {server.lacking.join(", ")}.</p>
+              <p className="text-muted">
+                With Docker, set <code>TGDRIVE_VISION=true</code> in the .env next to compose.yaml and rebuild. Without it,
+                install <code>backend/requirements-search.txt</code>. Then restart, and turn it on here.
+              </p>
+            </>
+          ) : (
+            <p>
+              It is turned off on this server, by <code>TGDRIVE_VISION</code>.
+            </p>
+          )}
+          <DialogActions>
+            <Button onClick={onClose}>Close</Button>
+          </DialogActions>
+        </div>
+      )}
+
+      {server?.available && here && model && !here.enabled && (
+        <div className="space-y-4">
+          <p className="text-sm text-muted">
+            Finds the faces in {drive}’s photos and videos, and puts those of the same person together for you to name.
+            It runs on your server: no face or name leaves it unencrypted.
+          </p>
+          {choice}
+          {!model.installed && (
+            <p className="text-[13px] text-muted">
+              Needs a model, {formatSize(model.size)}, once for the server: {model.name},{" "}
+              <a href={model.source} target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-ink">
+                {model.license}
+              </a>
+              .
+            </p>
+          )}
+          <ErrorNote>{error}</ErrorNote>
+          <DialogActions>
+            <Button onClick={onClose}>Cancel</Button>
+            <Button
+              variant="primary"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  if (!model.installed) setServer(await api.downloadFacesModel());
+                  setHere(await api.setDriveFaces(drive, true, full));
+                  setPicked(null);
+                })
+              }
+            >
+              {model.installed ? `Turn on in ${drive}` : "Download and turn on"}
+            </Button>
+          </DialogActions>
+        </div>
+      )}
+
+      {server?.available && here && model && here.enabled && (
+        <div className="space-y-4 text-sm">
+          {model.download?.running ? (
+            <div>
+              <p className="mb-2">Downloading the model. You can close this.</p>
+              <Progress done={model.download.done} total={model.download.total} label="Downloaded" />
+              <p className="mt-2 text-[13px] tabular-nums text-muted">
+                {formatSize(model.download.done)} of {formatSize(model.download.total)}
+              </p>
+            </div>
+          ) : !model.installed ? (
+            <div className="space-y-3">
+              <ErrorNote>{model.download?.error && `The model couldn’t be downloaded: ${model.download.error}.`}</ErrorNote>
+              <p>The model isn’t on this server.</p>
+              <Button disabled={busy} onClick={() => void run(async () => void setServer(await api.downloadFacesModel()))}>
+                Download it ({formatSize(model.size)})
+              </Button>
+            </div>
+          ) : (
+            <>
+              {here.missing > 0 && (
+                <Look label="Looking at thumbnails" job={here.job} busy={busy} onResume={resume(here.task)}
+                  done={here.total - here.blank - here.missing} total={here.total - here.blank} />
+              )}
+              {here.full && here.missing === 0 && here.photos.files > 0 && here.full_job && (
+                <Look label="Reading photos" job={here.full_job} busy={busy} onResume={resume(here.full_task)}
+                  done={Math.max(0, here.full_job.total - here.photos.files)} total={Math.max(here.full_job.total, here.photos.files)} />
+              )}
+              <p className="text-muted">
+                Faces are in {countText(here.with_faces)} so far.
+                {here.grouping && " Those of the same person are being put together."}
+                {here.missing > 0 && " You can close this."}
+              </p>
+              {here.unframed > 0 && (
+                <div className="text-[13px] text-muted">
+                  <p>
+                    {here.unframed === 1 ? "1 video has" : `${here.unframed.toLocaleString()} videos have`} no preview yet, which
+                    is what is looked at. A video gets one when it is played here{features.data?.ffmpeg ? ", or the server can make them." : "."}
+                  </p>
+                  {features.data?.ffmpeg &&
+                    (asked === null ? (
+                      <Button size="sm" className="mt-2" disabled={busy} onClick={() => void run(async () => setAsked((await api.makeFacePreviews(drive)).queued))}>
+                        Make previews of the videos
+                      </Button>
+                    ) : (
+                      <p className="mt-1 text-ink">Making previews of {asked === 1 ? "1 video" : `${asked.toLocaleString()} videos`}. See Tasks.</p>
+                    ))}
+                </div>
+              )}
+            </>
+          )}
+          <div className="border-t border-line pt-4">{choice}</div>
+          <ErrorNote>{error}</ErrorNote>
+          {turningOff && (
+            <p className="text-[13px]">Every person found in {drive} is deleted, with the names you gave. Photos stay. Turning it on again starts over.</p>
+          )}
+          <DialogActions>
+            {/* First, so it has the focus: not the one that turns it off. */}
+            <Button onClick={onClose}>Close</Button>
+            {full !== here.full && (
+              <Button variant="primary" disabled={busy} onClick={() => void run(async () => (setHere(await api.setDriveFaces(drive, true, full)), setPicked(null)))}>
+                Save
+              </Button>
+            )}
+            <Button
+              variant={turningOff ? "danger" : undefined}
+              className="order-first mr-auto"
+              disabled={busy}
+              onClick={() =>
+                turningOff
+                  ? void run(async () => {
+                      setHere(await api.setDriveFaces(drive, false));
+                      await refresh();
+                      onClose();
+                    })
+                  : setTurningOff(true)
+              }
+            >
+              {turningOff ? "Delete and turn off" : `Turn off in ${drive}`}
+            </Button>
+          </DialogActions>
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+// --- saying who someone is -------------------------------------------------------
+
+/** Says who a face, or everyone in a group, is: someone new by name, or one
+ * of the people there are, those who look most like them first. */
+export function WhoDialog({
+  drive,
+  title,
+  face,
+  of,
+  not,
+  initial = "",
+  confirm = false,
+  keeps,
+  onName,
+  onPerson,
+  onClose,
+}: {
+  drive: string;
+  title: string;
+  /** Whom it is about. */
+  face: string | null;
+  /** The id of that face or person, for whoever is most like them to come first. */
+  of: string;
+  /** A person who can't be chosen: the one it is about. */
+  not?: string;
+  initial?: string;
+  /** Ask once more when someone is chosen, as it can't be undone. */
+  confirm?: boolean;
+  /** The name that stays then, if not that of the one chosen. */
+  keeps?: string | null;
+  /** Left out where only someone there is can be chosen. */
+  onName?: (name: string) => Promise<void>;
+  onPerson: (person: Person) => Promise<void>;
+  onClose: () => void;
+}) {
+  const people = usePeople(drive);
+  const near = useQuery({ queryKey: [...peopleKey(drive), "likeness", of], queryFn: () => api.peopleLikeness(drive, of) });
+  const [name, setName] = useState(initial);
+  const [same, setSame] = useState<Person | null>(null);
+  const { busy, error, setError, run } = useSubmit();
+  const typed = name.trim();
+  const wanted = typed === initial ? "" : typed.toLocaleLowerCase();
+  const others = (people.data?.people ?? []).filter((p) => p.id !== not);
+  const likeness = (p: Person) => near.data?.likeness[p.id] ?? -2; // less than any
+  // Not before their order is known, for no one to move away from under the pointer.
+  const shown = (near.isPending ? [] : others)
+    .filter((p) => (wanted ? p.name?.toLocaleLowerCase().includes(wanted) : p.name || !onName))
+    .sort((a, b) => likeness(b) - likeness(a) || (a.name && b.name ? compareNames(a.name, b.name) : a.name ? -1 : b.name ? 1 : b.files - a.files));
+
+  const choose = (person: Person) => (confirm ? setSame(person) : void run(() => onPerson(person)));
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    if (!typed) return setError("Enter a name.");
+    const known = typed === initial ? undefined : others.find((p) => p.name?.toLocaleLowerCase() === typed.toLocaleLowerCase());
+    if (known) choose(known);
+    else if (onName) void run(() => onName(typed));
+    else if (shown.length === 1) choose(shown[0]);
+    else setError("Choose someone from the list.");
+  }
+
+  if (same) {
+    return (
+      <Dialog title="The same person?" onClose={onClose}>
+        <div className="flex items-center justify-center gap-4 py-2">
+          <FacePicture drive={drive} id={face} className="h-24 w-24" />
+          <FacePicture drive={drive} id={same.cover} className="h-24 w-24" />
+        </div>
+        <p className="mt-3 text-pretty text-center text-sm text-muted">
+          Their photos are put together{(keeps ?? same.name) ? `, as ${keeps ?? same.name}` : ""}. To undo it later, their faces have to be
+          grouped from the start.
+        </p>
+        <div className="mt-4">
+          <ErrorNote>{error}</ErrorNote>
+        </div>
+        <DialogActions>
+          <Button onClick={() => setSame(null)}>Back</Button>
+          <Button variant="primary" disabled={busy} onClick={() => void run(() => onPerson(same))}>
+            Same person
+          </Button>
+        </DialogActions>
+      </Dialog>
+    );
+  }
+  return (
+    <Dialog title={title} onClose={onClose}>
+      <div onKeyDown={(e) => arrowKeys(e, "list", "li button:enabled")}>
+        <form onSubmit={submit} className="flex items-center gap-3">
+          <FacePicture drive={drive} id={face} className="h-14 w-14" />
+          <input
+            data-autofocus
+            value={name}
+            onChange={(e) => (setName(e.target.value), setError(null))}
+            placeholder={onName ? "Name" : "Find someone"}
+            aria-label={onName ? "Name" : "Find someone"}
+            autoComplete="off"
+            maxLength={100}
+            className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-paper px-3 text-sm outline-none focus:border-accent"
+          />
+          {onName && (
+            <Button type="submit" variant="primary" disabled={busy}>
+              Save
+            </Button>
+          )}
+        </form>
+        {shown.length > 0 && (
+          <>
+            {onName && <p className="mb-2 mt-5 text-xs font-medium uppercase tracking-wide text-muted">Or someone you named</p>}
+            <ul className={`-mx-2 max-h-80 overflow-y-auto ${onName ? "" : "mt-4"}`}>
+              {shown.map((p) => (
+                <li key={p.id}>
+                  <button type="button" disabled={busy} onClick={() => choose(p)} className="flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left hover:bg-ink/6 disabled:opacity-50">
+                    <FacePicture drive={drive} id={p.cover} className="h-10 w-10" />
+                    <span className="min-w-0">
+                      <span className={`block truncate text-sm ${p.name ? "" : "text-muted"}`}>{p.name ?? "No name"}</span>
+                      <span className="block text-xs text-muted">{countText(p.files)}</span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+        {!onName && people.isSuccess && !near.isPending && shown.length === 0 && <p className="mt-4 text-sm text-muted">No one else{wanted ? " by that name" : ""}.</p>}
+      </div>
+      <div className="mt-4">
+        <ErrorNote>{error ?? people.error?.message}</ErrorNote>
+      </div>
+    </Dialog>
+  );
+}
+
+// --- the people in one file --------------------------------------------------------
+
+/** The faces found in a file, each to say who it is. Null where there are none. */
+export function FilePeople({ drive, id, onLeave }: { drive: string; id: string; onLeave?: () => void }) {
+  const refresh = useRefreshPeople(drive);
+  const server = useQuery({ queryKey: facesKey, queryFn: api.faces, staleTime: 60_000 }).data;
+  const here = useQuery({
+    queryKey: driveFacesKey(drive),
+    queryFn: () => api.driveFaces(drive),
+    enabled: server?.available === true,
+    staleTime: 60_000,
+  }).data;
+  const faces = useQuery({ queryKey: [...peopleKey(drive), "file", id], queryFn: () => api.fileFaces(drive, id), enabled: here?.enabled === true });
+  const [naming, setNaming] = useState<FileFace | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const list = faces.data?.faces ?? [];
+  if (list.length === 0) return null;
+
+  const say = (what: () => Promise<unknown>) => {
+    setError(null);
+    void what()
+      .then(refresh)
+      .catch((e: Error) => setError(e.message));
+  };
+  const save = async (whose: { person: string } | { name: string }) => {
+    if (naming) await api.assignFaces(drive, [naming.id], whose);
+    setNaming(null);
+    await refresh();
+  };
+
+  return (
+    <section aria-label="People" className="mt-4">
+      <h4 className="mb-2 text-[13px] text-muted">People</h4>
+      <ul className="flex flex-wrap gap-2">
+        {list.map((f) => (
+          <li key={f.id} className="w-16">
+            <Menu
+              label={f.name ?? "Someone without a name"}
+              align="start"
+              buttonClass="block w-full rounded-lg p-1 outline-none hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-accent"
+              trigger={
+                <>
+                  <FacePicture drive={drive} id={f.id} className={`mx-auto h-12 w-12 ${f.nobody ? "opacity-40" : ""}`} />
+                  <span className={`mt-1 block truncate text-center text-xs ${f.name ? "" : "text-muted"}`}>{f.name ?? (f.nobody ? "No one" : "Who?")}</span>
+                </>
+              }
+            >
+              {(close) => (
+                <>
+                  {f.person && (
+                    <Link to={personUrl(drive, f.person)} role="menuitem" onClick={() => (close(), onLeave?.())} className={MENU_ROW}>
+                      See their photos
+                    </Link>
+                  )}
+                  <MenuItem onSelect={() => (close(), setNaming(f))}>{f.name ? "This is someone else…" : "Who is this?…"}</MenuItem>
+                  {(f.person || !f.nobody) && <MenuDivider />}
+                  {f.person && <MenuItem onSelect={() => (close(), say(() => api.rejectFaces(drive, [f.id])))}>Not {f.name ?? "this person"}</MenuItem>}
+                  {!f.nobody && <MenuItem onSelect={() => (close(), say(() => api.assignFaces(drive, [f.id], null)))}>No one to know</MenuItem>}
+                </>
+              )}
+            </Menu>
+          </li>
+        ))}
+      </ul>
+      <ErrorNote>{error}</ErrorNote>
+      {naming && (
+        <WhoDialog drive={drive} title="Who is this?" face={naming.id} of={naming.id} not={naming.person ?? undefined} onClose={() => setNaming(null)}
+          onName={(name) => save({ name })} onPerson={(p) => save({ person: p.id })} />
+      )}
+    </section>
+  );
+}

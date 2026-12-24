@@ -404,7 +404,7 @@ STUB = textwrap.dedent('''
             import time; time.sleep(60)
         if parts[0] == b"fail": reply, data = {"ok": False, "error": "no"}, b""
         else: reply, data = {"ok": True, "bad": []}, json.dumps(
-            {"pid": os.getpid(), "secret": os.environ.get("TG_BOT_TOKEN"), "files": json.loads(sys.argv[1])["files"]}).encode()
+            {"pid": os.getpid(), "secret": os.environ.get("TG_BOT_TOKEN"), "silent": os.environ.get("ORT_DISABLE_TELEMETRY"), "files": json.loads(sys.argv[1])["files"]}).encode()
         out = json.dumps({**reply, "sizes": [len(data)]}).encode()
         w.write(struct.pack(">I", len(out)) + out + data); w.flush()
 ''')
@@ -433,6 +433,7 @@ class WorkerTest(unittest.IsolatedAsyncioTestCase):
             a, b = await asyncio.gather(self.ask(w), self.ask(w))
         self.assertEqual(a["pid"], b["pid"])
         self.assertIsNone(a["secret"])
+        self.assertEqual(a["silent"], "1")   # ONNX Runtime tells no one of its use
         c = await self.ask(w, files={"image": "b"})   # another model: another process
         self.assertNotEqual(a["pid"], c["pid"])
         self.assertEqual(c["files"], {"image": "b"})

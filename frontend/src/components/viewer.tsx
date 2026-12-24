@@ -2072,6 +2072,9 @@ export function Viewer({
       return;
     }
     if (!e.target || typing(e.target)) return;
+    // Not from a dialog opened over it.
+    const dialog = e.target instanceof Element ? e.target.closest("dialog") : null;
+    if (dialog && dialog !== ref.current) return;
     if (e.key === "ArrowLeft") step(-1);
     else if (e.key === "ArrowRight") step(1);
     else if (e.key === "i") setShowInfo(!showInfo);

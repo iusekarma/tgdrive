@@ -52,10 +52,12 @@ invalidation refreshes everything affected:
 | `["drives"]` | `GET /drives` | Drives created, renamed, deleted, locked, password changed |
 | `["nodes", drive, parent]` | One folder listing | Any change in that drive (`["nodes", drive]` prefix) |
 | `["nodes", drive, "search", q, scope, fuzzy]` | Search results | Same prefix, so results refresh with the folder |
-| `["nodes", drive, "gallery", kind, album, folder, starred, oldestFirst, q, fuzzy, byContent, like]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
+| `["nodes", drive, "gallery", kind, album, folder, person, starred, oldestFirst, q, fuzzy, byContent, like]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
 | `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
 | `["dates", drive]` | `GET /gallery/dates`: the date-reading job, and how many files are undated | Polled every 1.5 s while it runs, every 10 s while the timeline has undated files |
 | `["vision"]`, `["vision", drive]` | `GET /vision` and `/drives/{name}/vision` (`useContentSearch`) | Polled every 1 s while a model downloads, every 2 s while files are looked at |
+| `["faces"]`, `["faces", drive]` | `GET /faces` and `/drives/{name}/faces` (`useFaces`) | Polled every 1 s while the model downloads, every 2 s while photos are looked at or faces grouped; when that changes who is who, everything below and the gallery is refreshed |
+| `["people", drive]`, `["people", drive, "file", id]` | `GET /people`, and the faces in one file | After any correction (`useRefreshPeople`) |
 | `["nodes", drive, "albums", ...]` | `GET /albums`, and one album | Same prefix; and after adding to or taking out of an album |
 | `["nodes", drive, "starred"]` | `GET /drives/{name}/starred` | Same prefix, so starring, renaming or moving anything refreshes it |
 | `["info", drive, id]` | A file's details | Never refetched (`staleTime: Infinity`); updated in place by whatever learns more |
@@ -589,6 +591,23 @@ The file browser for one drive and folder.
   **Pause** / **Resume** and **Stop**. It reads `["reformat", drive]` when
   the drive opens and on focus, every two seconds while the rewrite runs,
   and refreshes the `["chunks", drive]` counts when it ends.
+
+One person's photos (`/photos/people/:personId`) are this page too, with the
+person's actions, and **Not _name_** for the selection.
+
+## pages/PeoplePage.tsx
+
+Everyone found in a drive's photos, sorted by most photos, name, or similar
+faces (`GET /people?order=alike`: groups that may be one person end up side by
+side); the choice is remembered in the browser. Anyone without a name can be
+given one there. What it shares is in `components/people.tsx`:
+`useFaces` (how far finding them is), `FacesDialog` (setting it up, and
+later the progress), `WhoDialog` (a name, or someone there is, the closest match first by
+`GET /people/likeness`; choosing
+someone for a whole person merges the two, after asking) and `FilePeople`, the
+faces in one file, which the details show for photos and videos. The tabs and
+title bar are in `components/galleryBars.tsx`. The **People** tab is left out
+where `TGDRIVE_VISION` is off.
 
 ## music/ and pages/MusicPage.tsx
 

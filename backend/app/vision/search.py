@@ -38,7 +38,7 @@ from .. import crypto
 from ..gallery import Gallery, Item, media_kind
 from ..music.scan import TagScanner
 from ..storage import Conflict, Drive, NotFound, Storage, StorageError, TransportUnavailable
-from ..videosheets import COLUMNS, PER_PART, frame_time
+from ..videosheets import COLUMNS, PER_PART, frame_time, level_frames
 from .client import Worker, WorkerError, missing_packages
 from .models import CATALOG, Models
 
@@ -80,18 +80,18 @@ def _outline(blob: bytes) -> tuple[list[float | None], int]:
     return times, (len(blob) - 4 - n) // 2 // len(times) if times else 0
 
 
-def cut_frames(sheet: bytes, plan: dict) -> list[tuple[float, bytes]]:
-    """The frames of a video's first preview sheet, each with its time in seconds."""
+def cut_frames(sheet: bytes, plan: dict, level: int = 0, part: int = 0) -> list[tuple[float, bytes]]:
+    """The frames of one part of a video's preview, its first unless said, each with its time in seconds."""
     out, w, h = [], plan["w"], plan["h"]
     with Image.open(BytesIO(sheet)) as im:
         im = im.convert("RGB")
-    for m in range(min(plan["base"], PER_PART)):
+    for m in range(min(level_frames(plan["base"], level) - part * PER_PART, PER_PART)):
         left, top = (m % COLUMNS) * w, (m // COLUMNS) * h
         if left + w > im.width or top + h > im.height:
             break
         buf = BytesIO()
         im.crop((left, top, left + w, top + h)).save(buf, "BMP")
-        out.append((round(frame_time(plan, 0, m), 2), buf.getvalue()))
+        out.append((round(frame_time(plan, level, part * PER_PART + m), 2), buf.getvalue()))
     return out
 
 

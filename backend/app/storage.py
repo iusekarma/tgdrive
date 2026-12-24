@@ -192,11 +192,13 @@ class Learned:
     info: dict                     # for set_info
     thumb: bytes | None = None     # its thumbnail, from make_thumbnail
     unreadable: bool = False       # an image no thumbnail can be made of
+    photo: bytes | None = None     # all of a photo, shrunk, if it was wanted (see Storage.wants_photo)
 
 
 class Watcher(Protocol):
     """Reads a file while it is being stored (see Storage.watch and passing.py).
     Neither method raises: the upload matters more."""
+    wants_photo: bool   # set before the first piece; see Storage.wants_photo
     def feed(self, start: int, data: bytes, final: bool) -> None: ...
     async def result(self) -> Learned | None: ...
 
@@ -299,6 +301,8 @@ class _Study:
                 learned.info = {k: v for k, v in learned.info.items() if k not in known}
                 if learned.thumb is not None and store.has_thumbnail(node_id):
                     learned.thumb = None
+                if learned.photo is not None and store.photo_room is not None:
+                    await store.photo_room()
                 store._keep_learned(self.drive, node_id, learned)
             if content_hash is not None or learned is not None:
                 store.on_change()
@@ -694,9 +698,17 @@ class Storage:
         #: their way to the transport, or None for nothing.
         self.watch: Callable[[str], Watcher | None] = lambda name: None
         #: Gives a stored file being read whole a reader for what isn't known of
-        #: it yet: (name, size, details, whether it wants a thumbnail) -> one, or
-        #: None. While this is unset, reads teach nothing, hashes included (see study).
-        self.watch_stored: Callable[[str, int, dict, bool], Watcher | None] | None = None
+        #: it yet: (name, size, details, whether it wants a thumbnail, and the
+        #: photo itself) -> one, or None. While this is unset, reads teach
+        #: nothing, hashes included (see study).
+        self.watch_stored: Callable[[str, int, dict, bool, bool], Watcher | None] | None = None
+        #: Whether a photo about to be read whole, or stored, is wanted for more
+        #: than its details; it is then given to `on_photo` once it is here.
+        #: `photo_room` waits until it has room for another: what is
+        #: downloaded isn't wasted, though an upload doesn't wait.
+        self.wants_photo: Callable[[Drive, str], bool] = lambda drive, node_id: False
+        self.on_photo: Callable[[Drive, str, bytes], None] = lambda drive, node_id, photo: None
+        self.photo_room: Callable[[], Awaitable[None]] | None = None
         #: Goes up whenever a file or folder is added, renamed, moved, deleted,
         #: or has its details or thumbnail changed, in any drive; what is
         #: built from the tree (the music library) is rebuilt when it moves.
@@ -1263,7 +1275,7 @@ class Storage:
         total = 0
         idx = 0
         sends = _Sends(self.upload_parallel)
-        watcher = self.watch(real_name or name)
+        watcher = self._watch(drive, node_id, real_name or name)
         hasher = _ContentHash(drive.keys)
         try:
             async for data, final in _rechunk(source, self.chunk_size):
@@ -1289,6 +1301,12 @@ class Storage:
         self._keep_learned(drive, node_id, learned)
         return node_id
 
+    def _watch(self, drive: Drive, node_id: str, name: str) -> Watcher | None:
+        watcher = self.watch(name)
+        if watcher is not None:
+            watcher.wants_photo = self.wants_photo(drive, node_id)
+        return watcher
+
     def _keep_learned(self, drive: Drive, node_id: str, learned: Learned | None) -> None:
         """Saves what was read from a file just stored. The file is safe by
         now, so a failure here (a full disk) is only logged."""
@@ -1301,6 +1319,8 @@ class Storage:
                 self._put_thumbnail(self._file_key(drive, node_id), node_id, learned.thumb)
             elif learned.unreadable:
                 self._thumb_failed.add(node_id)
+            if learned.photo is not None:
+                self.on_photo(drive, node_id, learned.photo)
         except Exception:
             log.warning("could not save what was read from %s", node_id, exc_info=True)
 
@@ -1588,7 +1608,7 @@ class Storage:
             file_key = drive.keys.unwrap_file_key(node_id, node["wrapped_key"])
             if not state.watched:
                 state.watched = True
-                state.watcher = self.watch(drive.keys.decrypt_name(node_id, node["name_enc"]))
+                state.watcher = self._watch(drive, node_id, drive.keys.decrypt_name(node_id, node["name_enc"]))
                 state.hasher = _ContentHash(drive.keys)
             skip = state.stored - offset
             buf = bytearray()
@@ -1712,7 +1732,8 @@ class Storage:
             name = drive.keys.decrypt_name(node_id, node["name_enc"])
             wants_thumb = (self.thumb_dir is not None and node_id not in self._thumb_failed
                            and not self.has_thumbnail(node_id))
-            watcher = self.watch_stored(name, node["size"], self.info(drive, node_id), wants_thumb)
+            watcher = self.watch_stored(name, node["size"], self.info(drive, node_id), wants_thumb,
+                                        self.wants_photo(drive, node_id))
         except Exception:   # the read itself matters more
             log.warning("could not look at what is known of %s", node_id, exc_info=True)
             return None
@@ -3458,6 +3479,11 @@ class Storage:
         async with self._thumb_gate:
             return await asyncio.to_thread(thumbs.make, image)
 
+    async def shrink_photo(self, image: bytes) -> bytes:
+        """A photo no larger than faces are looked for at. Raises thumbs.BadImage."""
+        async with self._thumb_gate:
+            return await asyncio.to_thread(thumbs.shrink, image, thumbs.PHOTO_SIDE)
+
     def _put_thumbnail(self, file_key: bytes, node_id: str, webp: bytes) -> BlobRef | None:
         """Stores a thumbnail already made. Returns the message to discard, if
         it replaced one that was the last in its message."""
@@ -3629,7 +3655,8 @@ class Storage:
         old = self._forget_slot_row(slot)
         self._queue_thumb(slot, len(blob))
         self._trim_thumbnails()
-        self.version += 1
+        if level != thumbs.FACES_LEVEL:   # nothing listed shows those, and they are made by the thousand
+            self.version += 1
         if old:
             await self.discard([old])
 
@@ -3652,16 +3679,38 @@ class Storage:
         """Forgets every part of the file's preview sheet, to make it afresh."""
         self._file_key(drive, node_id)
         slots = {r[0] for r in self.conn.execute(
-            "SELECT node_id || '.s' || level || '.' || part FROM sheets WHERE node_id = ?", (node_id,))}
-        slots.update(s for s in self._thumb_queue if s.startswith(f"{node_id}.s"))
+            "SELECT node_id || '.s' || level || '.' || part FROM sheets WHERE node_id = ? AND level != ?",
+            (node_id, thumbs.FACES_LEVEL))}
+        slots.update(s for s in self._thumb_queue
+                     if s.startswith(f"{node_id}.s") and not s.startswith(f"{node_id}.s{thumbs.FACES_LEVEL}."))
+        refs = self._forget_slots(slots)
+        self.version += 1
+        await self.discard(refs)
+
+    async def remove_face_sheets(self, drive: Drive, node_id: str | None = None, first: int = 0) -> None:
+        """Forgets the faces cut from a file, or from every file in the drive:
+        the parts from `first` on."""
+        slots = {r[0] for r in self.conn.execute(
+            "SELECT s.node_id || '.s' || s.level || '.' || s.part FROM sheets s JOIN nodes n ON n.id = s.node_id "
+            "WHERE n.drive_id = ? AND s.level = ? AND s.part >= ? AND (? IS NULL OR s.node_id = ?)",
+            (drive.id, thumbs.FACES_LEVEL, first, node_id, node_id))}
+        for slot in self._thumb_queue:
+            owner, _, sheet = slot.partition(".")
+            if sheet.startswith(f"s{thumbs.FACES_LEVEL}.") and int(sheet.rsplit(".", 1)[1]) >= first and (
+                    owner == node_id if node_id is not None else self.conn.execute(
+                        "SELECT 1 FROM nodes WHERE id = ? AND drive_id = ?", (owner, drive.id)).fetchone()):
+                slots.add(slot)
+        await self.discard(self._forget_slots(slots))
+
+    def _forget_slots(self, slots: set[str]) -> list[BlobRef]:
+        """Takes them out of the cache, the queue and the database. The messages nothing is left in."""
         refs = []
         for slot in slots:
             self._remove_slot(slot)
             ref = self._forget_slot_row(slot)
             if ref:
                 refs.append(ref)
-        self.version += 1
-        await self.discard(refs)
+        return refs
 
     # --- thumbnail packs ----------------------------------------------------
 

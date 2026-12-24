@@ -1,0 +1,526 @@
+"""Looking through a drive's photos and videos for faces, in the background.
+
+There are two looks, each a job (a TagScanner, as the others that read files):
+
+- RoughScanner looks at what is at hand: a photo's thumbnail, a video's
+  thumbnail and up to 64 of the preview frames it has, again once it has more. It takes little time
+  and next to no downloading, but misses faces that are small there.
+- FullScanner reads the photos themselves. It is only done where it was asked
+  for (People.full), after the rough look, and photos a face was seen in go
+  first, as most of the others have none.
+
+A photo that is read whole for any other reason (uploaded, hashed, opened, its
+thumbnail made) is looked through then, whether or not the full look is on,
+so that nothing is downloaded twice: Storage asks `wants_photo` and hands it to
+`on_photo`. They wait in memory, shrunk, for their turn. A read of a stored file
+waits while there is no room for it (`photo_room`); an upload doesn't, and leaves it
+to the jobs.
+
+The faces found are then put together into people (grouping.py): once a job is
+done, and every so often while there are new ones.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+from collections import deque
+
+from .. import crypto, thumbs
+from ..gallery import Gallery, media_kind
+from ..music.scan import ScanJob, TagScanner
+from ..storage import Conflict, Drive, NotFound, Storage, StorageError, TransportUnavailable
+from . import grouping
+from ..videosheets import PER_PART, frames_made, level_frames
+from .client import WorkerError
+from .faces import Face, FaceReader
+from .people import Found, People, model_version
+from .search import NUDGE, cut_frames
+
+log = logging.getLogger("tgdrive.vision")
+
+#: How many bytes of photos passing by may wait.
+WAITING_MAX = 64 * 1024 * 1024
+#: Two faces of a video this alike are one person, kept once.
+SAME_PERSON = 0.5
+#: The most frames of a video that are looked at: whole levels of its preview.
+FRAMES_MAX = 64
+#: Seconds from the first new face to grouping them, or longer: at least this
+#: many times what it took the last time.
+GROUP_WAIT, GROUP_REST = 60.0, 20
+#: And from the last correction.
+GROUP_CORRECTED = 3.0
+#: How many faces are stored at a time, for the server not to be held up.
+GROUP_BATCH = 200
+
+
+class FaceScanner(TagScanner):
+    noun = "file"
+    parallel = 2   # one's picture is fetched while the other's is looked at
+
+    def __init__(self, finder: "FaceFinder"):
+        super().__init__(finder.store)
+        self.finder = finder
+
+    def failure(self, error: Exception) -> str:
+        return str(error) if isinstance(error, WorkerError) else super().failure(error)
+
+    def stopped(self, drive: Drive) -> bool:
+        job = self.jobs.get(drive.id)
+        return self.held or job is None or job.paused
+
+
+class RoughScanner(FaceScanner):
+    async def read(self, drive: Drive, node_id: str, again: bool = False) -> str:
+        return await self.finder.look_roughly(drive, node_id)
+
+    async def _run(self, job: ScanJob) -> None:
+        await super()._run(job)
+        if not job.todo and not job.paused and self.jobs.get(job.drive.id) is job:
+            self.finder.start_full(job.drive)
+            self.finder.group_now(job.drive)
+
+
+class FullScanner(FaceScanner):
+    async def _run(self, job: ScanJob) -> None:
+        await super()._run(job)
+        if not job.todo and not job.paused and self.jobs.get(job.drive.id) is job:
+            self.finder.group_now(job.drive)
+
+    async def read(self, drive: Drive, node_id: str, again: bool = False) -> str:
+        return await self.finder.look_in_full(drive, node_id)
+
+
+class FaceFinder:
+    def __init__(self, store: Storage, gallery: Gallery, reader: FaceReader, people: People):
+        self.store, self.gallery, self.reader, self.people = store, gallery, reader, people
+        self.rough = RoughScanner(self)
+        self.full = FullScanner(self)
+        self._nudged: dict[str, asyncio.TimerHandle] = {}
+        self._waiting: dict[str, Drive] = {}          # drives to go on with once the model is here
+        self._reading: set[str] = set()               # photos being read for their faces
+        self._passing: deque[tuple[Drive, str, bytes]] = deque()
+        self._passed: set[str] = set()                # those in _passing, and the one being looked through
+        self._bytes = 0
+        self._room = asyncio.Event()
+        self._task: asyncio.Task | None = None
+        #: Held while a file's faces are stored, so two looks at it don't mix.
+        self._keeping = asyncio.Lock()
+        self._group_due: dict[str, asyncio.TimerHandle] = {}   # drives with faces to group
+        self._group_tasks: dict[str, asyncio.Task] = {}
+        self._group_took: dict[str, float] = {}
+        self._grouping = asyncio.Lock()   # one drive at a time, as it takes much memory
+        reader.models.on_ready = self._model_ready
+        store.wants_photo, store.on_photo, store.photo_room = self.wants_photo, self.on_photo, self.photo_room
+        store.on_drive_opened.append(self._opened)
+
+    async def stop(self) -> None:
+        self.store.on_drive_opened.remove(self._opened)
+        self.store.wants_photo = lambda drive, node_id: False
+        self.store.photo_room = None
+        for timer in self._nudged.values():
+            timer.cancel()
+        self._nudged.clear()
+        await self.rough.stop()
+        await self.full.stop()
+        for timer in self._group_due.values():
+            timer.cancel()
+        self._group_due.clear()
+        self._drop()
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        tasks = list(self._group_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self.reader.stop()
+
+    def _opened(self, drive: Drive) -> None:
+        self.nudge(drive)
+        self.group_soon(drive)   # there may have been no time for it when the server stopped
+
+    # --- on or off --------------------------------------------------------------
+
+    def _model_ready(self, model_id: str) -> None:
+        waiting, self._waiting = self._waiting, {}
+        for drive in waiting.values():
+            self.nudge(drive, 0)
+
+    async def remove_model(self) -> None:
+        for scanner in (self.rough, self.full):
+            for drive_id, job in list(scanner.jobs.items()):
+                self._waiting[drive_id] = job.drive
+                scanner.cancel(drive_id)
+        self._drop()
+        await self.reader.remove()
+
+    def enable(self, drive: Drive, full: bool = False) -> None:
+        """Turns it on in the drive, looking through the photos themselves too
+        if `full`, and starts. Turning only that off keeps what was found."""
+        if not self.reader.available:
+            raise Conflict("finding faces isn't set up on this server")
+        self.people.enable(drive, full)
+        if not full:
+            self.full.cancel(drive)
+        self.nudge(drive, 0)
+
+    async def disable(self, drive: Drive) -> None:
+        self.cancel(drive)
+        await self.people.disable(drive)
+
+    def cancel(self, drive: Drive) -> None:
+        """Stops all work on the drive, for when it is turned off there or deleted."""
+        timer = self._nudged.pop(drive.id, None)
+        if timer is not None:
+            timer.cancel()
+        self._waiting.pop(drive.id, None)
+        self.rough.cancel(drive)
+        self.full.cancel(drive)
+        self._drop(drive.id)
+        timer = self._group_due.pop(drive.id, None)
+        if timer is not None:
+            timer.cancel()
+        task = self._group_tasks.get(drive.id)
+        if task is not None:
+            task.cancel()
+
+    def _drop(self, drive_id: str | None = None) -> None:
+        """Forgets the photos waiting, of one drive or all."""
+        waiting, self._passing = self._passing, deque()
+        for drive, node_id, photo in waiting:
+            if drive_id is not None and drive.id != drive_id:
+                self._passing.append((drive, node_id, photo))
+            else:
+                self._passed.discard(node_id)
+                self._bytes -= len(photo)
+        self._room.set()
+
+    # --- what is left to do -------------------------------------------------------
+
+    def _survey(self, drive: Drive) -> dict:
+        """`rough` and `full`: files to look at each way, the newest first, in
+        `full` those with a face in them before the others; `size`: the bytes
+        of the latter; `blank`: files with no picture to look at; `total`."""
+        scans, model = self.people.scans(drive), model_version()
+        items = self.gallery.items(drive)
+        sizes = {r["id"]: r["size"] for r in self.store.conn.execute(
+            "SELECT id, size FROM nodes WHERE drive_id = ? AND kind = 'file'", (drive.id,))}
+        rough, full, blank = [], [], 0
+        for item in items:
+            scan = scans.get(item.id)
+            if scan is not None and scan.model != model:
+                scan = None
+            if (scan is not None and scan.full) or item.id in self._passed:
+                continue
+            if item.kind == "image" and sizes.get(item.id, 0) <= thumbs.SOURCE_MAX:
+                full.append(item.id)
+            if scan is not None and scan.frames >= _frames(item.frames):
+                blank += not scan.readable
+            elif item.kind == "image" or item.sheet or self.store.has_thumbnail(item.id):
+                rough.append(item.id)
+            else:
+                blank += 1
+        faces = self.people.with_faces(drive)
+        full.sort(key=lambda node_id: node_id not in faces)
+        return {"rough": rough, "full": full, "size": sum(sizes[i] for i in full), "blank": blank, "total": len(items)}
+
+    def status(self, drive: Drive) -> dict:
+        """For people: whether it is on, and how far it is. `photos` is what a
+        full look has still to read, whether or not it is on."""
+        enabled = self.people.enabled(drive)
+        s = self._survey(drive)
+        out = {"enabled": enabled, "full": self.people.full(drive), "total": len(self.gallery.items(drive)),
+               "missing": 0, "blank": 0, "with_faces": 0,
+               "unframed": len(self.without_frames(drive)), "photos": {"files": len(s["full"]), "size": s["size"]},
+               "people": 0, "grouping": False, "job": None, "task": None, "full_job": None, "full_task": None}
+        if enabled:
+            out.update(missing=len(s["rough"]), blank=s["blank"], with_faces=len(self.people.with_faces(drive)),
+                       people=self.people.count(drive),
+                       grouping=drive.id in self._group_due or drive.id in self._group_tasks,
+                       job=self.rough.status(drive), task=f"faces:{drive.id}",
+                       full_job=self.full.status(drive), full_task=f"fullfaces:{drive.id}")
+        return out
+
+    def without_frames(self, drive: Drive) -> list[str]:
+        """Videos with no preview, of which a thumbnail is all there is to look at, if that."""
+        return [i.id for i in self.gallery.items(drive) if i.kind == "video" and not i.sheet]
+
+    def new_picture(self, drive: Drive, node_id: str) -> None:
+        """A browser sent the file's thumbnail: it may be one nothing could be made of before."""
+        self.people.forget_unreadable(node_id)
+        self.nudge(drive)
+
+    def nudge(self, drive: Drive, delay: float = NUDGE) -> None:
+        """Something may be new in the drive: it is looked at `delay` seconds from now."""
+        if not self.reader.available or not self.people.enabled(drive):
+            return
+        if not self.reader.ready:
+            self._waiting[drive.id] = drive
+            return
+        old = self._nudged.get(drive.id)
+        if old is not None:
+            if delay:
+                return   # soon enough, and the wait isn't drawn out by each new file
+            old.cancel()
+        self._nudged[drive.id] = asyncio.get_running_loop().call_later(delay, self._due, drive)
+
+    def _due(self, drive: Drive) -> None:
+        self._nudged.pop(drive.id, None)
+        try:
+            if self.reader.ready and self.people.enabled(drive):
+                rough = self._survey(drive)["rough"]
+                if rough:
+                    self.rough.add(drive, rough)   # and then start_full
+                else:
+                    self.start_full(drive)
+        except (StorageError, crypto.BadKey):
+            log.warning("could not see what is new in drive %s", drive.name, exc_info=True)
+
+    def start_full(self, drive: Drive) -> None:
+        """Queues the photos still to be read whole, if that is on."""
+        if self.reader.ready and self.people.full(drive):
+            photos = self._survey(drive)["full"]
+            if photos:
+                self.full.add(drive, photos)
+
+    # --- looking --------------------------------------------------------------------
+
+    def _done(self, node_id: str, full: bool, frames: int = 0) -> bool:
+        """Whether it was looked at this well or better, or is about to be.
+        `frames`: a rough look only counts if it was at this many of a video's."""
+        if node_id in self._passed:
+            return True
+        r = self.store.conn.execute("SELECT s.model, s.full, s.frames FROM face_scans s WHERE node_id = ?",
+                                    (node_id,)).fetchone()
+        return r is not None and r["model"] == model_version() and bool(
+            r["full"] or (not full and r["frames"] >= frames))
+
+    async def look_roughly(self, drive: Drive, node_id: str) -> str:
+        """At what is at hand of the file: "done", "skipped" or "failed", as TagScanner.read."""
+        store = self.store
+        frames = 0
+        try:
+            entry = store.stat(drive, node_id)
+            kind = media_kind(entry.name, entry.size) if entry.kind == "file" else None
+            plan = (store.info(drive, node_id).get("sheets") or {}) if kind == "video" else {}
+            frames = _frames(frames_made(plan))
+            if kind is None or self._done(node_id, full=False, frames=frames):
+                return "skipped"
+            pictures: list[tuple[float | None, bytes]] = []
+            thumb = await store.thumbnail(drive, node_id)
+            if self._done(node_id, full=True):   # it had none, so the photo was read for it
+                return "done"
+            if thumb is not None:
+                pictures.append((None, thumb))
+            level, left = 0, frames
+            while left > 0:
+                count = level_frames(plan["base"], level)
+                for part in range(-(-count // PER_PART)):
+                    sheet = await store.sheet(drive, node_id, level, part)
+                    if sheet is not None:
+                        pictures += await asyncio.to_thread(cut_frames, sheet, plan, level, part)
+                level, left = level + 1, left - count
+        except NotFound:
+            return "skipped"   # deleted meanwhile
+        except TransportUnavailable:
+            raise   # the job stops, to go on later
+        except (crypto.BadKey, StorageError):
+            log.error("no picture of %s could be read to look for faces", node_id, exc_info=True)
+            self.people.mark(drive, node_id, full=False, readable=False, frames=frames)
+            return "failed"
+        if not pictures:
+            if kind == "image":
+                self.people.mark(drive, node_id, full=False, readable=False)
+            return "skipped"
+        seen = []
+        for i in range(0, len(pictures), PER_PART):   # not all at once, for others to have their turn
+            seen += await self.reader.read([p for _, p in pictures[i:i + PER_PART]], small=True)
+        if all(faces is None for faces in seen):
+            self.people.mark(drive, node_id, full=False, readable=False, frames=frames)
+            return "failed"
+        found = [Found(face, at) for (at, _), faces in zip(pictures, seen) for face in faces or []]
+        if kind == "image":   # its thumbnail shows them as well as they can be
+            return await self._keep(drive, node_id, found, False)
+        return await self._keep(drive, node_id, _once_each(found), False, frames, pictured=True)
+
+    async def look_in_full(self, drive: Drive, node_id: str) -> str:
+        """At the photo itself, read for it."""
+        store = self.store
+        if node_id in self._reading or self._done(node_id, full=True):   # queued again while it is read
+            return "skipped"
+        try:
+            entry = store.stat(drive, node_id)
+            if entry.kind != "file":
+                return "skipped"
+            if not thumbs.can_generate(entry.name, entry.size):
+                self.people.mark(drive, node_id, full=True, readable=True)   # its thumbnail is all there will be
+                return "skipped"
+            data = bytearray()
+            self._reading.add(node_id)
+            try:
+                # This read also teaches whatever else isn't known of the photo (Storage.study).
+                async with contextlib.aclosing(store.download(drive, node_id)) as pieces:
+                    async for piece in pieces:
+                        data += piece
+                        if self.full.stopped(drive):
+                            return "stopped"
+            finally:
+                self._reading.discard(node_id)
+        except NotFound:
+            return "skipped"
+        except TransportUnavailable:
+            raise
+        except (crypto.BadKey, StorageError):
+            log.error("%s could not be read to look for faces", node_id, exc_info=True)
+            self.people.mark(drive, node_id, full=True, readable=False)
+            return "failed"
+        return await self._look(drive, node_id, bytes(data))
+
+    async def _look(self, drive: Drive, node_id: str, photo: bytes) -> str:
+        [faces] = await self.reader.read([photo])
+        if faces is None:
+            self.people.mark(drive, node_id, full=True, readable=False)
+            return "failed"
+        return await self._keep(drive, node_id, [Found(face) for face in faces], True, pictured=True)
+
+    async def _keep(self, drive: Drive, node_id: str, found: list[Found], full: bool, frames: int = 0,
+                    pictured: bool = False) -> str:
+        async with self._keeping:
+            if not self.people.enabled(drive) or (not full and self._done(node_id, full=True)):
+                return "skipped"
+            try:
+                await self.people.set_pictures(drive, node_id, [f.face.cut for f in found] if pictured else [])
+            except NotFound:
+                return "skipped"
+            except StorageError:   # thumbnails are turned off, and so these are
+                pictured = False
+            if not self.people.keep(drive, node_id, found, full, frames, pictured=pictured):
+                return "skipped"
+            if found:
+                self.group_soon(drive)
+            return "done"
+
+    # --- putting them together ----------------------------------------------------------
+
+    def corrected(self, drive: Drive) -> None:
+        """Someone said whose faces are, or aren't: what follows from it is
+        worked out once they have paused."""
+        timer = self._group_due.pop(drive.id, None)
+        if timer is not None:
+            timer.cancel()
+        self.group_soon(drive, GROUP_CORRECTED)
+
+    def group_soon(self, drive: Drive, wait: float | None = None) -> None:
+        """There are faces that may be someone's: they are grouped in a while,
+        with those found until then."""
+        if self.reader.available and self.people.enabled(drive) and drive.id not in self._group_due:
+            if wait is None:
+                wait = max(GROUP_WAIT, GROUP_REST * self._group_took.get(drive.id, 0))
+            self._group_due[drive.id] = asyncio.get_running_loop().call_later(wait, self._start_grouping, drive)
+
+    def group_now(self, drive: Drive) -> None:
+        """No more are coming for now: those waiting to be grouped are."""
+        timer = self._group_due.get(drive.id)
+        if timer is not None:
+            timer.cancel()
+            self._start_grouping(drive)
+
+    def _start_grouping(self, drive: Drive) -> None:
+        self._group_due.pop(drive.id, None)
+        if drive.id in self._group_tasks:   # it began without the newest
+            self.group_soon(drive)
+            return
+        task = self._group_tasks[drive.id] = asyncio.create_task(self._group(drive))
+
+        def over(_: asyncio.Task) -> None:
+            if self._group_tasks.get(drive.id) is task:
+                del self._group_tasks[drive.id]
+        task.add_done_callback(over)
+
+    async def _group(self, drive: Drive) -> None:
+        try:
+            async with self._grouping:
+                began = time.monotonic()
+                while self.people.enabled(drive) and not await self._group_once(drive):
+                    await asyncio.sleep(1)   # someone is saying who is who: again, by what they said
+                self._group_took[drive.id] = time.monotonic() - began
+        except Exception:
+            log.warning("could not group the faces in drive %s", drive.name, exc_info=True)
+
+    async def _group_once(self, drive: Drive) -> bool:
+        """False if someone said something of the people meanwhile. What was
+        stored by then is as good as any."""
+        people = self.people
+        said = people.said.get(drive.id)
+        apart, kept = people.apart(drive), people.kept(drive)
+        faces = await people.every(drive)
+        plan = await asyncio.to_thread(grouping.group, faces, apart, kept)
+        if people.said.get(drive.id) != said:
+            return False
+        people.absorb(drive, plan.same)
+        # Someone new with all their faces, or nearly: those of one person follow each other.
+        whose = sorted(plan.whose.items(), key=lambda pair: pair[1])
+        for i in range(0, len(whose), GROUP_BATCH):
+            some = dict(whose[i:i + GROUP_BATCH])
+            people.group(drive, some, plan.new & set(some.values()))
+            await asyncio.sleep(0)
+            if people.said.get(drive.id) != said:
+                return False
+        return True
+
+    # --- photos passing by ------------------------------------------------------------
+
+    def wants_photo(self, drive: Drive, node_id: str) -> bool:
+        return (self.reader.ready and self.people.enabled(drive) and node_id not in self._reading
+                and not self._done(node_id, full=True))
+
+    async def photo_room(self) -> None:
+        while self._bytes >= WAITING_MAX:
+            self._room.clear()
+            await self._room.wait()
+
+    def on_photo(self, drive: Drive, node_id: str, photo: bytes) -> None:
+        if self._bytes >= WAITING_MAX or not self.wants_photo(drive, node_id):
+            return
+        self._passing.append((drive, node_id, photo))
+        self._passed.add(node_id)
+        self._bytes += len(photo)
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._look_at_passing())
+
+    async def _look_at_passing(self) -> None:
+        while self._passing:
+            drive, node_id, photo = self._passing.popleft()
+            try:
+                await self._look(drive, node_id, photo)
+            except WorkerError as e:
+                log.warning("a photo wasn't looked through for faces: %s", e)
+            except Exception:
+                log.warning("could not look for faces in %s", node_id, exc_info=True)
+            finally:
+                self._passed.discard(node_id)
+                self._bytes -= len(photo)
+                self._room.set()
+
+
+def _frames(made: int) -> int:
+    """How many of a video's preview frames are looked at: the whole levels FRAMES_MAX has room for."""
+    while made > FRAMES_MAX:
+        made //= 2
+    return made
+
+
+def _once_each(found: list[Found]) -> list[Found]:
+    """Each person in a video once, where their face is largest. Faces too
+    small to know anyone by are left out: there are many, and better ones."""
+    kept: list[Found] = []
+    for f in sorted((f for f in found if f.face.vector is not None), key=lambda f: -f.face.side):
+        if not any(_alike(f.face, k.face) >= SAME_PERSON for k in kept):
+            kept.append(f)
+    return kept
+
+
+def _alike(a: Face, b: Face) -> float:
+    return float(a.vector @ b.vector)

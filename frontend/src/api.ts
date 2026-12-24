@@ -65,6 +65,8 @@ export type GalleryQuery = {
   content?: string;
   /** Finds what looks like this file. */
   like?: string | null;
+  /** Only what this person is in. */
+  person?: string | null;
   /** Newest first unless set. */
   oldestFirst?: boolean;
 };
@@ -380,6 +382,25 @@ export type ScanJob = ReformatJob;
 /** Searching a drive's photos by content: of `total` photos and videos, `missing` are still to be
  * looked at and `blank` have no picture to look at. `task` is the job's id among the tasks. */
 export type DriveVision = { enabled: boolean; job: ScanJob | null; task: string | null; total: number; missing: number; blank: number };
+/** Finding faces on this server. */
+export type Faces = { available: boolean; lacking: string[]; ready: boolean; model: VisionModel };
+/** Faces in a drive's photos: as DriveVision, for the look at thumbnails; `photos` are those a `full`
+ * look, at the photos themselves, has still to read, on or not. `grouping`: `people` is about to change. */
+export type DriveFaces = DriveVision & {
+  full: boolean;
+  with_faces: number;
+  /** Videos without preview frames to look at. */
+  unframed: number;
+  photos: { files: number; size: number };
+  people: number;
+  grouping: boolean;
+  full_job: ScanJob | null;
+  full_task: string | null;
+};
+/** Someone in a drive's photos. `cover` is a face's id. */
+export type Person = { id: string; name: string | null; hidden: boolean; files: number; cover: string | null };
+/** A face in a file. `known`: large enough to be told from others; `nobody`: someone said it is no one to know. */
+export type FileFace = { id: string; person: string | null; name: string | null; nobody: boolean; known: boolean; moment: number | null };
 export type MusicCounts = {
   songs: number;
   albums: number;
@@ -704,7 +725,7 @@ export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss"
 /** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line. */
 export type Task = {
   id: string;
-  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "vision" | "model" | "preview" | "pack" | "thumbs" | "backup";
+  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "vision" | "faces" | "fullfaces" | "model" | "preview" | "pack" | "thumbs" | "backup";
   /** The drive it is in; null for uploads from browsers and the server's own work. */
   drive: string | null;
   name: string;
@@ -950,7 +971,7 @@ export const api = {
   gallery: (drive: string, q: GalleryQuery, offset: number, limit: number) =>
     request<GalleryPage>(
       "GET",
-      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, starred: q.starred || null, q: q.q || null, fuzzy: (q.q && q.fuzzy) || null, content: q.content || null, like: q.like, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
+      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, person: q.person, starred: q.starred || null, q: q.q || null, fuzzy: (q.q && q.fuzzy) || null, content: q.content || null, like: q.like, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
     ),
   vision: () => request<Vision>("GET", "/vision"),
   /** Chooses the model for the server, and downloads it if it isn't there. */
@@ -960,6 +981,35 @@ export const api = {
   /** Turning it off deletes what was made of the drive's files. */
   setDriveVision: (drive: string, enabled: boolean) => request<DriveVision>("PUT", `${drivePath(drive)}/vision`, { enabled }),
   makeVisionPreviews: (drive: string) => request<{ queued: number }>("POST", `${drivePath(drive)}/vision/previews`),
+  faces: () => request<Faces>("GET", "/faces"),
+  downloadFacesModel: () => request<Faces>("PUT", "/faces"),
+  driveFaces: (drive: string) => request<DriveFaces>("GET", `${drivePath(drive)}/faces`),
+  /** Turning it off deletes every face and person found. */
+  setDriveFaces: (drive: string, enabled: boolean, full = false) =>
+    request<DriveFaces>("PUT", `${drivePath(drive)}/faces`, { enabled, full }),
+  makeFacePreviews: (drive: string) => request<{ queued: number }>("POST", `${drivePath(drive)}/faces/previews`),
+  /** Those in the most files first; `alike`: each followed by whoever left looks most like them. */
+  people: (drive: string, alike = false) =>
+    request<{ people: Person[] }>("GET", `${drivePath(drive)}/people${query({ order: alike ? "alike" : null })}`),
+  /** How much each person looks like a face or a person, `of`, by their ids. */
+  peopleLikeness: (drive: string, of: string) =>
+    request<{ likeness: Record<string, number> }>("GET", `${drivePath(drive)}/people/likeness${query({ of })}`),
+  updatePerson: (drive: string, id: string, change: { name?: string | null; hidden?: boolean; cover?: string | null }) =>
+    request<void>("PATCH", `${drivePath(drive)}/people/${id}`, change),
+  /** Forgets who they are and what was said of their faces, which are grouped afresh. */
+  forgetPerson: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/people/${id}`),
+  /** `ids` are the same person as `id`, whose name stays. */
+  mergePeople: (drive: string, id: string, ids: string[]) =>
+    request<void>("POST", `${drivePath(drive)}/people/${id}/merge`, { ids }),
+  /** They aren't in these files. */
+  removeFromPerson: (drive: string, id: string, ids: string[]) =>
+    request<{ removed: number }>("POST", `${drivePath(drive)}/people/${id}/remove`, { ids }),
+  fileFaces: (drive: string, id: string) => request<{ faces: FileFace[] }>("GET", `${drivePath(drive)}/files/${id}/faces`),
+  /** Whose the faces are: a person, someone new by name, or no one to know. */
+  assignFaces: (drive: string, faces: string[], whose: { person: string } | { name: string } | null) =>
+    request<{ person: string | null }>("POST", `${drivePath(drive)}/faces/assign`, { faces, ...whose }),
+  rejectFaces: (drive: string, faces: string[]) => request<void>("POST", `${drivePath(drive)}/faces/reject`, { faces }),
+  facePictureUrl: (drive: string, face: string) => `/api${drivePath(drive)}/faces/${face}/picture`,
   galleryFolders: (drive: string) => request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders`),
   galleryHidden: (drive: string) => request<{ folders: HiddenFolder[] }>("GET", `${drivePath(drive)}/gallery/hidden`),
   /** Replaces the folders hidden from the gallery. */

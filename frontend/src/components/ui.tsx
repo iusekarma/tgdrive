@@ -181,6 +181,7 @@ export function Dialog({
       }}
       onCancel={(e) => {
         e.preventDefault();
+        e.stopPropagation();   // React would tell a dialog this one was opened from too
         onClose();
       }}
       onMouseDown={(e) => {

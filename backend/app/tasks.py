@@ -48,7 +48,7 @@ class TaskError(StorageError):
 
 class Tasks:
     def __init__(self, store: Storage, uploads: UploadQueue, imports, torrents, reformat, scanner,
-                 sheets=None, backup=None, dates=None, hashes=None, vision=None):
+                 sheets=None, backup=None, dates=None, hashes=None, vision=None, faces=None):
         self.store = store
         self.uploads = uploads
         self.imports = imports
@@ -63,6 +63,8 @@ class Tasks:
         self.hashes = hashes
         #: Searching photos by what is in them (vision.search.VisionSearch).
         self.vision = vision
+        #: What finds faces (vision.finding.FaceFinder).
+        self.faces = faces
         self.held = False
 
     # --- the list
@@ -105,6 +107,8 @@ class Tasks:
             runners.append(("hashes", self.hashes, "files"))
         if self.vision is not None:
             runners.append(("vision", self.vision.scanner, "files"))
+        if self.faces is not None:
+            runners += [("faces", self.faces.rough, "files"), ("fullfaces", self.faces.full, "photos")]
         for kind, runner, unit in runners:
             for drive_id, job in list(runner.jobs.items()):
                 st = job.status()
@@ -119,13 +123,15 @@ class Tasks:
                 add(drive_id, {"id": f"{kind}:{drive_id}", "kind": kind,
                                "name": {"reformat": "Rewriting old chunks", "tags": "Reading music tags",
                                         "dates": "Reading photo dates", "hashes": "Hashing files",
-                                        "vision": "Looking at photos and videos"}[kind],
+                                        "vision": "Looking at photos and videos",
+                                        "faces": "Looking for faces",
+                                        "fullfaces": "Looking for faces in full photos"}[kind],
                                "state": state, "actions": actions, "error": st["error"],
                                "note": wait and wait["reason"],
                                "progress": {"done": st["done"] + st["skipped"] + st["failed"], "total": st["total"],
                                             "unit": unit}})
-        if self.vision is not None:
-            for model in self.vision.models.list():
+        for models in self._models():
+            for model in models.list():
                 d = model["download"]
                 if d is not None and (d["running"] or d["error"]):
                     add(None, {"id": f"model:{model['id']}", "kind": "model", "name": f"Downloading {model['name']}",
@@ -193,9 +199,9 @@ class Tasks:
             else:
                 raise TaskError(f"a download can't {action}")
             return
-        if kind == "model" and self.vision is not None:
-            models = self.vision.models
-            if ref not in models.downloads:
+        if kind == "model":
+            models = next((m for m in self._models() if ref in m.downloads), None)
+            if models is None:
                 raise NotFound("no such task")
             if action == "retry":
                 models.download(ref)
@@ -205,7 +211,8 @@ class Tasks:
                 raise TaskError(f"a model's download can't {action}")
             return
         runner = {"reformat": self.reformat, "tags": self.scanner, "dates": self.dates,
-                  "hashes": self.hashes, "vision": self.vision and self.vision.scanner}.get(kind)
+                  "hashes": self.hashes, "vision": self.vision and self.vision.scanner,
+                  "faces": self.faces and self.faces.rough, "fullfaces": self.faces and self.faces.full}.get(kind)
         if runner is not None:
             if ref not in runner.jobs or not visible(ref):
                 raise NotFound("no such task")
@@ -226,6 +233,11 @@ class Tasks:
             return
         raise NotFound("no such task")
 
+    def _models(self) -> list:
+        """What downloads models."""
+        return ([self.vision.models] if self.vision is not None else []) + (
+            [self.faces.reader.models] if self.faces is not None else [])
+
     def hold(self, held: bool) -> None:
         """Pauses background work, or lets it go on; see the module's docstring."""
         self.held = held
@@ -237,6 +249,9 @@ class Tasks:
             self.hashes.hold(held)
         if self.vision is not None:
             self.vision.scanner.hold(held)
+        if self.faces is not None:
+            self.faces.rough.hold(held)
+            self.faces.full.hold(held)
         if self.sheets is not None:
             self.sheets.hold(held)
         gate = getattr(self.store.transport, "sends", None)

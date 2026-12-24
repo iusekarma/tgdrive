@@ -41,7 +41,7 @@ export function useContentSearch(drive: string) {
   return { server: server.data, here: here.data, ready, error: server.error ?? here.error };
 }
 
-function Progress({ done, total, label }: { done: number; total: number; label: string }) {
+export function Progress({ done, total, label }: { done: number; total: number; label: string }) {
   const percent = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
   return (
     <div className="h-1.5 overflow-hidden rounded-full bg-ink/10" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-label={label}>

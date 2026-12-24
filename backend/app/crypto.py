@@ -277,6 +277,7 @@ class DriveKeys:
         self._music_ids = _hkdf(master_key, b"tgdrive/music-ids")
         self._jobs = _hkdf(master_key, b"tgdrive/jobs")
         self._albums = _hkdf(master_key, b"tgdrive/albums")
+        self._people = _hkdf(master_key, b"tgdrive/people")
         self._contents = _hkdf(master_key, b"tgdrive/content-hash")
 
     def new_file_key(self, node_id: str) -> tuple[bytes, bytes]:
@@ -318,6 +319,13 @@ class DriveKeys:
 
     def open_album(self, album_id: str, blob: bytes) -> bytes:
         return _open(self._albums, blob, f"tgdrive/album|{album_id}|name".encode())
+
+    def seal_person(self, person_id: str, name: str) -> bytes:
+        """The name of a person in photos, bound to the person's id."""
+        return _seal(self._people, name.encode("utf-8"), f"tgdrive/person|{person_id}|name".encode())
+
+    def open_person(self, person_id: str, blob: bytes) -> str:
+        return _open(self._people, blob, f"tgdrive/person|{person_id}|name".encode()).decode("utf-8")
 
     def seal_gallery(self, drive_id: str, data: bytes) -> bytes:
         """The gallery's settings (folders hidden from it), with the album key."""
@@ -367,6 +375,15 @@ def encrypt_vectors(file_key: bytes, node_id: str, data: bytes) -> bytes:
 
 def decrypt_vectors(file_key: bytes, node_id: str, blob: bytes) -> bytes:
     return _open(file_key, blob, b"tgdrive/vectors|" + node_id.encode())
+
+
+def encrypt_face(file_key: bytes, node_id: str, face_id: str, data: bytes) -> bytes:
+    """Where a face in the file is, and its vector (see vision/people.py)."""
+    return _seal(file_key, data, f"tgdrive/face|{node_id}|{face_id}".encode())
+
+
+def decrypt_face(file_key: bytes, node_id: str, face_id: str, blob: bytes) -> bytes:
+    return _open(file_key, blob, f"tgdrive/face|{node_id}|{face_id}".encode())
 
 
 # --- file details -----------------------------------------------------------

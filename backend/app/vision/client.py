@@ -80,6 +80,8 @@ class Worker:
     async def _start(self, files: dict[str, str]) -> None:
         # Nothing of the server's settings: the bot's token is among them.
         env = {k: v for k, v in os.environ.items() if not k.startswith(("TG_", "TGDRIVE_"))}
+        # ONNX Runtime tells Microsoft of its use, unless this is set before it is loaded.
+        env["ORT_DISABLE_TELEMETRY"] = "1"
         config = json.dumps({"files": files, "threads": self.threads})
         # -P: its own folder isn't searched for modules, so app/vision/models.py can't pass for another's.
         self._process = await asyncio.create_subprocess_exec(

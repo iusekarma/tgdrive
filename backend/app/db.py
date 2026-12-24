@@ -113,7 +113,8 @@ CREATE INDEX IF NOT EXISTS thumbs_by_message ON thumbs(chat_id, message_id);
 -- like thumbnails (in thumbnail packs, sealed with the file's key). Level 0
 -- is frames spread evenly through it; each further level the frames halfway
 -- between all those before. A level of more than 16 frames is in parts of
--- 16. A file with a cached sheet but no row here has one waiting to be sent.
+-- 16. Level 99 (thumbs.FACES_LEVEL) is no level but the faces cut from a photo
+-- or video, in grids of 64. A file with a cached sheet but no row here has one waiting to be sent.
 CREATE TABLE IF NOT EXISTS sheets (
     node_id     TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     level       INTEGER NOT NULL,
@@ -241,6 +242,59 @@ CREATE TABLE IF NOT EXISTS vectors (
     frames      INTEGER NOT NULL DEFAULT 0,
     vectors_enc BLOB
 );
+
+-- Drives whose photos are looked through for faces. full: the photos
+-- themselves too, not only their thumbnails.
+CREATE TABLE IF NOT EXISTS face_drives (
+    drive_id   TEXT PRIMARY KEY REFERENCES drives(id) ON DELETE CASCADE,
+    full       INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+-- Files looked through, those with no face in them too. full is 0 for one of
+-- which only the thumbnail (and, of a video, `frames` preview frames) was.
+-- readable is 0 when no picture of it could be read.
+CREATE TABLE IF NOT EXISTS face_scans (
+    node_id  TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+    model    TEXT NOT NULL,
+    full     INTEGER NOT NULL,
+    frames   INTEGER NOT NULL DEFAULT 0,
+    readable INTEGER NOT NULL DEFAULT 1
+);
+
+-- People, named (sealed with the drive's key for them) or only grouped.
+CREATE TABLE IF NOT EXISTS people (
+    id            TEXT PRIMARY KEY,
+    drive_id      TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+    name_enc      BLOB,
+    cover_face_id TEXT REFERENCES faces(id) ON DELETE SET NULL,
+    hidden        INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS people_by_drive ON people(drive_id);
+CREATE INDEX IF NOT EXISTS people_by_cover ON people(cover_face_id);
+
+-- Faces. Where each is and its vector are sealed with the file's key; whose
+-- it is isn't, as with the photos in an album. by_hand: someone said so (with
+-- no person: that it is nobody to know), and grouping leaves it alone.
+CREATE TABLE IF NOT EXISTS faces (
+    id        TEXT PRIMARY KEY,
+    node_id   TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    person_id TEXT REFERENCES people(id) ON DELETE SET NULL,
+    by_hand   INTEGER NOT NULL DEFAULT 0,
+    full      INTEGER NOT NULL,
+    face_enc  BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS faces_by_node ON faces(node_id);
+CREATE INDEX IF NOT EXISTS faces_by_person ON faces(person_id);
+
+-- Whom a face was said not to be, for grouping not to say it again.
+CREATE TABLE IF NOT EXISTS faces_apart (
+    face_id   TEXT NOT NULL REFERENCES faces(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    PRIMARY KEY (face_id, person_id)
+);
+CREATE INDEX IF NOT EXISTS faces_apart_by_person ON faces_apart(person_id);
 
 -- Ratings, 1 to 5, of songs, albums and artists (their ids don't overlap).
 CREATE TABLE IF NOT EXISTS ratings (

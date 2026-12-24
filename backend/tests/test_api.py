@@ -513,8 +513,10 @@ class ApiTest(unittest.TestCase):
         buf = BytesIO()
         Image.new("RGB", (900, 600), (10, 120, 90)).save(buf, "JPEG")
         photo = c.put("/api/drives/main/files", params={"filename": "p.jpg"}, content=buf.getvalue()).json()
-        self.assertFalse(photo["thumb"])
-        r = c.get(f"/api/drives/main/files/{photo['id']}/thumbnail")
+        self.assertTrue(photo["thumb"])   # made as it was uploaded, though in several chunks
+        self.assertEqual(c.delete(f"/api/drives/main/files/{photo['id']}/thumbnail").status_code, 204)
+        self.assertFalse(c.get("/api/drives/main/nodes").json()["entries"][0]["thumb"])
+        r = c.get(f"/api/drives/main/files/{photo['id']}/thumbnail")   # made again when asked for
         self.assertEqual((r.status_code, r.headers["content-type"]), (200, "image/webp"))
         self.assertTrue(c.get("/api/drives/main/nodes").json()["entries"][0]["thumb"])
 

@@ -703,10 +703,52 @@ server (`vision`), as vectors of different models can't be compared.
   request and ended after two idle minutes, so its memory (about 0.5 to 1 GB) is
   only used while needed and running out of it doesn't take the server along.
   It imports nothing of the app and gets none of its settings or secrets:
-  `client.py` starts it without the `TG_*` and `TGDRIVE_*` variables and sends
+  `client.py` starts it without the `TG_*` and `TGDRIVE_*` variables, with ONNX
+  Runtime's telemetry (on by default, to Microsoft) turned off, and sends
   it pictures over a pipe.
 - **`search.py`**: `VisionSearch`, and `VectorScanner`, the background job
   (a `TagScanner`, so it pauses, resumes and is held as the others are).
+
+- **`faces.py`**: `FaceReader`, which finds the faces in pictures and gives
+  each a vector to know the person by. Only the reading is there;
+  the rest is in the two below. It has a worker process and a model of its own (`models.FACES`: YuNet, which finds
+  faces, and SFace, 39 MB together), so it works with or without searching.
+  What OpenCV does around the two models (`Faces` in `worker.py`) is written
+  out there, with the same results, so OpenCV isn't needed. Thumbnails are
+  looked at enlarged twice. A face under 40 pixels as looked at (20 in a
+  thumbnail) is found but gets no vector. On faces of LFW, vectors at least 0.5
+  alike were of different people in about 4 of a million pairs; of the same person,
+  91% of pairs were that alike in full photos, and 52% with one of the two
+  faces only 20 pixels wide in a thumbnail.
+- **`finding.py`**: `FaceFinder`, which looks through a drive's files once it is
+  turned on there (`PUT /drives/{name}/faces`), in two looks. The rough one
+  (`RoughScanner`, listed in Tasks as `faces`) takes the thumbnails and videos'
+  preview frames (up to 64, and again once a video has more), so it fetches next to nothing. The full one (`FullScanner`,
+  `fullfaces`), only if asked for, then reads the photos themselves, those with a face
+  seen in them first. A photo read whole for any other reason is looked through
+  too, full look or not: `Storage` asks `wants_photo`, and passes it, shrunk, to
+  `on_photo` with what else was learned from the read. Up to 64 MiB of them wait
+  their turn. Beyond that reads of stored files wait (`photo_room`), while uploads
+  go on and leave the photo to the jobs. In a video, each person is kept once.
+- **`grouping.py`**: `group`, which puts faces together into people, with no
+  database. It takes the most alike pairs first, and joins what they belong to
+  if that is alike on average too. Linking all that is alike (DBSCAN) mixed up
+  3.8% of 7,912 faces of the LFW set; this does 0.06%, and still finds 97.5% of
+  a person's. Someone new takes three faces. People with a name (or
+  hidden, or with faces put there by hand) are never made one, and nothing is taken
+  from anyone. `FaceFinder` runs it when a job ends, a minute after new faces, and
+  after unlocking and 3 s after a correction, and begins again if someone corrects
+  something meanwhile. `in_line` orders people for `GET /people?order=alike`:
+  the one in the most photos, then whoever is most like them, then whoever left
+  is most like that one, and so on, by the average of each one's faces.
+- **`people.py`**: `People`, which keeps the faces found and the people they are
+  of (see [data-model.md](data-model.md)). `keep()` stores what was found in a
+  file in place of what was there. A face in the same place keeps its id, so a
+  look at the photo in full after one at its thumbnail doesn't lose whose it is.
+  One someone knew stays even if it isn't found again. `assign()` and `reject()`
+  are what someone says of a face, `group()` what grouping makes of it, which
+  never changes the former. Faces are cut out into grids kept as preview sheets
+  are, at level 99, so they don't add to the database.
 
 **What is looked at.** A photo's thumbnail; one without gets it first, as when
 it is shown. For a video, its thumbnail and each frame of its first preview
@@ -738,13 +780,17 @@ go the same way.
 | File | Read from | Learned |
 |---|---|---|
 | MP4, MOV | Box by box (`photodates.mp4_steps`), keeping at most 64 KB between chunks | When it was taken |
-| Photo | Its first chunk | When taken, size, camera; its thumbnail if the chunk is all of it |
+| Photo | All of it up to 50 MB, if there is room; else its first chunk | When taken, size, camera; its thumbnail if all of it was read |
 | Song | Its first 8 MB and last 4 MB (all of it if one chunk) | Tags, length, cover as thumbnail |
+
+Photos over one chunk are kept in memory until their last chunk is here, at
+most `UPLOADS_KEPT` (64 MB) of all uploading photos together. One there is no
+room for is read by its first chunk only, and its thumbnail made later.
 
 A reader never fails an upload. What it can't tell is left to what reads
 stored files: `DateScanner`, the music `TagScanner` (started from the UI)
 and `Storage.thumbnail` (on first view, for images). That is an upload
-resumed after a restart, a photo over one chunk, and a song whose tags are
+resumed after a restart, a photo over one chunk that wasn't kept, and a song whose tags are
 in neither part kept. A browser leaves out a thumbnail the server has made.
 
 ### Reading a whole file once
@@ -783,7 +829,7 @@ A new file's date is read as it is stored, with nothing fetched back (see
 [passing.py](#passingpy)).
 
 What that can't settle is queued by `after_upload`: uploads resumed after a
-restart, and photos over one chunk with no date in the first. Those from
+restart, and photos not kept whole with no date in their first chunk. Those from
 the web UI and WebDAV wait `AFTER_UPLOAD` (30) seconds, as a browser sends
 a JPEG's date itself by then; link downloads and torrents don't.
 A job that Telegram stopped goes on again with the next file queued this
@@ -1536,6 +1582,10 @@ runs against `LocalTransport` in a temporary folder.
 | `test_parallel.py` | Send slots handed out by priority, a shared flood wait, uploads read while chunks are sent (several at once, out of order, resumed past those stored), packs sent in the background, and reading on into the next chunk |
 | `test_hashing.py` | One whole read of a stored file learning its hash, date, details and thumbnail (a plain read, a thumbnail, a rewrite of its old chunks), nothing from part of a file, what is known kept; the hashing job: twins, trash, damaged and deleted files, stopping part-way; duplicates grouped, the last copy never trashed; folders with files in common paired, merged and put back; the API |
 | `test_vision.py` | Searching by content: from choosing a model to a search, new files, filters, similar photos, a video's moment, sealed vectors, another model, restarts, a model that stops; model downloads (cut off, resumed, changed files refused, cancelled); the worker process |
+| `test_faces.py` | Faces: straightening, one box a face, pictures as looked at, the worker's answers read, the model downloaded, retried and deleted through the API |
+| `test_finding.py` | Looking for faces: files there already, new ones, the full look, photos hashed, opened or read for a thumbnail (each fetched once), videos, little room, a model that stops, unreadable photos, pausing, a restart, turning it off meanwhile |
+| `test_grouping.py` | Putting faces together: strangers alike by chance, passers-by, new faces, two that are one, names and corrections kept to, changes meanwhile |
+| `test_people.py` | Faces and people kept: a better look, what is said by hand, merging, only the drive's own, sealing, pictures of faces, turning it off, deleted files, snapshots and older databases |
 | `test_duplicates.py` | Copies posted by sends that seemed to fail (a lost answer, a gateway error, every try failing) found and deleted, others' messages left alone, nothing looked into when the connection never opened; a check during a backup not taking its new snapshot for another server's, and only a newer pin counting |
 | `test_tasks.py` | The one list of tasks: browser uploads (cancel, to the front), a failed download (retry, dismiss), tasks in a locked drive hidden; holding background work (held sends wait, others pass; tag reading waits) |
 | `test_restart.py` | Restarts: a resumable upload carries on (chunks out of order, every chunk stored, a changed chunk size), a job's upload is its own; link downloads carry on from what is stored and from the `.part` file, with their cookies, failed ones stay failed, cancelled ones go; torrents carry on storing and downloading; snapshots leave jobs out |

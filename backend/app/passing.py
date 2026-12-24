@@ -5,8 +5,8 @@ goes through Storage in chunks, in order and not yet encrypted. What can be
 learned there costs nothing; learned later, it has to be fetched back:
 
 - an MP4 or MOV: when it was taken, box by box (see photodates.py);
-- a photo: when and with what it was taken, its size, and its thumbnail when
-  it is whole in one chunk;
+- a photo: when and with what it was taken, its size, and its thumbnail, if
+  there is room to keep all of it meanwhile (UPLOADS_KEPT);
 - a song: its tags, length and cover (see music/tags.py).
 
 Storage asks `watcher` for a reader by the file's name (Storage.watch), feeds
@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import weakref
 from typing import Coroutine
 
 from . import thumbs
@@ -40,6 +41,9 @@ log = logging.getLogger("tgdrive.passing")
 #: at its start, cover included, or in some formats at its end.
 SONG_HEAD = 8 * 1024 * 1024
 SONG_TAIL = 4 * 1024 * 1024
+#: How much is kept of photos over one chunk while they upload, all of them
+#: together. Room for one of any size a thumbnail is made of (thumbs.SOURCE_MAX).
+UPLOADS_KEPT = 64 * 1024 * 1024
 
 
 def watcher(store: Storage, name: str) -> Passing | None:
@@ -48,25 +52,31 @@ def watcher(store: Storage, name: str) -> Passing | None:
     if ext in MP4_EXTENSIONS:
         return PassingVideo()
     if ext in IMAGE_EXTENSIONS:
-        return PassingPhoto(store, name)
+        return UploadedPhoto(store, name)
     return PassingSong(store, name) if is_audio(name) else None
 
 
-def stored_watcher(store: Storage, name: str, size: int, info: dict, wants_thumb: bool) -> Passing | None:
+def stored_watcher(store: Storage, name: str, size: int, info: dict, wants_thumb: bool,
+                   wants_photo: bool = False) -> Passing | None:
     """What reads a stored file for what isn't in its details (`info`) yet, or None."""
     ext = os.path.splitext(name)[1].lower()
     if ext in MP4_EXTENSIONS:
         return PassingVideo() if needs_date(info) else None
     if ext in IMAGE_EXTENSIONS or thumbs.can_generate(name, size):
         makes_thumb = wants_thumb and thumbs.can_generate(name, size)
-        if not makes_thumb and not needs_date(info):
+        wants_photo = wants_photo and thumbs.can_generate(name, size)
+        if not makes_thumb and not needs_date(info) and not wants_photo:
             return None
-        return WholePhoto(store, name) if size <= thumbs.SOURCE_MAX else PassingPhoto(store, name)
+        photo = WholePhoto(store, name) if size <= thumbs.SOURCE_MAX else PassingPhoto(store, name)
+        photo.makes_thumb, photo.wants_photo = makes_thumb, wants_photo
+        return photo
     return PassingSong(store, name) if is_audio(name) and needs_tags(info) else None
 
 
 class Passing:
     """Sees that chunks are taken once each and in order, and that nothing raises."""
+    #: The photo itself is wanted too, for the faces in it (see vision/finding.py).
+    wants_photo = False
 
     def __init__(self) -> None:
         self.passed = 0       # how much of the file has been seen
@@ -137,6 +147,7 @@ class PassingVideo(Passing):
 
 class PassingPhoto(Passing):
     """Reads the first chunk, which for most photos is all of it."""
+    makes_thumb = True
 
     def __init__(self, store: Storage, name: str):
         super().__init__()
@@ -153,7 +164,10 @@ class PassingPhoto(Passing):
         learned = Learned(info)
         if whole and thumbs.can_generate(self.name, len(data)):
             try:
-                learned.thumb = await self.store.make_thumbnail(data)
+                if self.makes_thumb:
+                    learned.thumb = await self.store.make_thumbnail(data)
+                if self.wants_photo:
+                    learned.photo = await self.store.shrink_photo(data)
             except thumbs.BadImage:
                 learned.unreadable = True
         return learned
@@ -171,6 +185,43 @@ class WholePhoto(PassingPhoto):
         if final:
             data, self._kept = bytes(self._kept), bytearray()
             self.work(self._read(data, True))
+
+
+class UploadedPhoto(PassingPhoto):
+    """Keeps all of a photo of several chunks while there is room for it, as
+    many may upload at once, and a stalled one stays a while. With no room, or
+    when it is too large for a thumbnail, its first chunk has to do."""
+    #: Those there are, for what they keep. One whose upload is gone drops out by itself.
+    _all: weakref.WeakSet[UploadedPhoto] = weakref.WeakSet()
+
+    def __init__(self, store: Storage, name: str):
+        super().__init__(store, name)
+        self._kept = bytearray()
+        self._keeps = thumbs.can_generate(name, 0)
+        self.holds = 0   # bytes kept, until they are read
+        self._all.add(self)
+
+    def take(self, start: int, data: bytes, final: bool) -> None:
+        super().take(start, data, final)   # its first chunk
+        if not self._keeps or (start == 0 and final):
+            return
+        if (self.holds + len(data) > thumbs.SOURCE_MAX
+                or sum(p.holds for p in self._all) + len(data) > UPLOADS_KEPT):
+            self._keeps, self._kept, self.holds = False, bytearray(), 0
+            return
+        self._kept += data
+        self.holds += len(data)
+        if final:
+            data, self._kept = bytes(self._kept), bytearray()
+            self.work(self._read_all(self._work, data))
+
+    async def _read_all(self, first: asyncio.Task[Learned | None] | None, data: bytes) -> Learned:
+        try:
+            if first is not None:
+                await first
+            return await self._read(data, True)
+        finally:
+            self.holds = 0
 
 
 class PassingSong(Passing):

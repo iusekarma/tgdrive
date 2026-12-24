@@ -8,7 +8,8 @@ services:
         FFMPEG: ${TGDRIVE_FFMPEG:-false}
         # TGDRIVE_TORRENTS=true puts aria2c in the image, for torrents.
         ARIA2: ${TGDRIVE_TORRENTS:-false}
-        # TGDRIVE_VISION=true puts in what searching photos by content needs.
+        # TGDRIVE_VISION=true puts in what searching photos by content, and
+        # finding the people in them, needs.
         VISION: ${TGDRIVE_VISION:-false}
     image: tgdrive:latest
     container_name: tgdrive

@@ -80,6 +80,12 @@ def level_frames(base: int, level: int) -> int:
     return base if level == 0 else base * 2 ** (level - 1)
 
 
+def frames_made(plan: dict) -> int:
+    """How many frames a video has, by its details' `sheets` (perhaps empty)."""
+    levels = plan.get("levels", 0)
+    return plan["base"] * 2 ** (levels - 1) if levels > 0 else 0
+
+
 def frame_place(base: int, level: int, m: int) -> float:
     """How far into the video (0 to 1) frame m of a level is."""
     return m / base if level == 0 else (2 * m + 1) / (base * 2 ** level)

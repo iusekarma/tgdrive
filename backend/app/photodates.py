@@ -15,7 +15,7 @@ isn't read again; its date stays its own last-modified time or upload time.
 
 A new file is read as it passes through on its way to Telegram
 (see passing.py), which fetches nothing. What that can't tell (an upload resumed
-after a restart, a photo over one chunk with no date in the first) is left to
+after a restart, a photo not kept whole with no date in its first chunk) is left to
 the job (after_upload): a file from a browser or WebDAV AFTER_UPLOAD seconds
 after it is stored, as a browser sends a JPEG's date itself by then; one the
 server fetched, at once.

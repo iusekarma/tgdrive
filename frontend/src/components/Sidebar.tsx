@@ -559,7 +559,8 @@ export default function Sidebar({
           </button>
         </span>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
+      {/* Its own solid background: phones may draw a scrolling area apart from the drawer behind it, and lose that one. */}
+      <div className="min-h-0 flex-1 overflow-y-auto bg-shell px-3 pb-4">
         {drives.isPending && <p className="px-2.5 py-1 text-sm text-muted">Loading…</p>}
         <ul className="space-y-px">
           {drives.data?.map((d) => (

@@ -15,7 +15,7 @@ try:
 except ImportError:  # pragma: no cover
     raise unittest.SkipTest("fastapi not installed")
 
-from app import passing, photodates
+from app import passing, photodates, thumbs
 from app.config import Config
 from app.server import create_app
 
@@ -294,8 +294,50 @@ class GalleryTest(unittest.TestCase):
         noise = Image.frombytes("RGB", (64, 64), os.urandom(64 * 64 * 3))
         buf = io.BytesIO()
         noise.save(buf, "PNG")
-        png = self.upload("big.png", data=buf.getvalue())
+        with mock.patch.object(passing, "UPLOADS_KEPT", 2048):   # no room to keep it whole
+            png = self.upload("big.png", data=buf.getvalue())
         self.assertIn(png, self._client.app.state.dates._waiting)
+
+    def test_photos_of_several_chunks_get_thumbnails_as_they_pass_through(self):
+        buf = io.BytesIO()
+        Image.frombytes("RGB", (64, 64), os.urandom(64 * 64 * 3)).save(buf, "PNG")
+        data = buf.getvalue()
+        self.assertGreater(len(data), 5 * 1024)   # chunks are 1 KB here
+        whole = self.upload("whole.png", data=data)
+        up = self.c.post(f"{DRIVE}/uploads", json={"filename": "cut.png", "size": len(data)}).json()["id"]
+        stored = self.c.put(f"{DRIVE}/uploads/{up}", content=data[:2500]).json()["stored"]
+        r = self.c.put(f"{DRIVE}/uploads/{up}", params={"offset": stored}, content=data[stored:])
+        self.assertEqual(r.status_code, 201, r.text)
+        with mock.patch.object(thumbs, "SOURCE_MAX", 2048):
+            large = self.upload("large.png", data=data)
+        entries = {e["id"]: e for e in self.gallery()["entries"]}
+        self.assertEqual([bool(entries[i]["thumb"]) for i in (whole, up, large)], [True, True, False])
+        self.assertNotIn(whole, self._client.app.state.dates._waiting)
+        self.assertEqual(self.c.get(f"{DRIVE}/files/{up}").content, data)
+
+    def test_uploading_photos_share_the_room_there_is(self):
+        store = self._client.app.state.store
+        buf = io.BytesIO()
+        Image.frombytes("RGB", (64, 64), os.urandom(64 * 64 * 3)).save(buf, "PNG")
+        data = buf.getvalue()
+        half = len(data) // 2 + 1   # two of them are too much
+
+        async def go():
+            a, b = passing.watcher(store, "a.png"), passing.watcher(store, "b.png")
+            for reader in (a, b):
+                reader.feed(0, data[:half], False)
+            self.assertEqual((a.holds, b.holds), (half, 0))   # no room for the second
+            for reader in (a, b):
+                reader.feed(half, data[half:], True)
+            first, second = await a.result(), await b.result()
+            self.assertIsNotNone(first.thumb)
+            self.assertIsNone(second.thumb)
+            self.assertEqual(a.holds, 0)   # given back
+            c = passing.watcher(store, "c.png")
+            c.feed(0, data[:half], False)
+            self.assertEqual(c.holds, half)
+        with mock.patch.object(passing, "UPLOADS_KEPT", len(data)):
+            asyncio.run(go())
 
     def test_reading_dates(self):
         self.no_passing()

@@ -21,6 +21,7 @@ import { useFileInfo } from "../fileinfo";
 import { driveUrl, formatDateTime, formatLength, formatSize, previewKind, typeName, type PreviewKind } from "../format";
 import { sheetsAfterRewrite } from "../sheets";
 import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
+import { FilePeople } from "./people";
 import { Button, Dialog, ICON_BUTTON, useSubmit } from "./ui";
 
 const KIND_ICONS: Record<PreviewKind, LucideIcon> = {
@@ -389,6 +390,7 @@ export function EntryDetails({ drive, entry, path, onLeave }: {
           <PathLinks drive={drive} path={path} entry={entry} onLeave={onLeave} />
         </Row>
       </dl>
+      {(kind === "image" || kind === "video") && <FilePeople key={entry.id} drive={drive} id={entry.id} onLeave={onLeave} />}
       {media && info && !shape && (
         <p className="mt-3 text-xs text-muted">
           {kind === "audio" ? "Its length and song details" : kind === "image" ? "Its dimensions" : "Its dimensions and length"} will

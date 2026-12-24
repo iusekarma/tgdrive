@@ -76,6 +76,8 @@ export const photosUrl = (drive: string) => `${driveUrl(drive)}/photos`;
 export const albumsUrl = (drive: string) => `${photosUrl(drive)}/albums`;
 export const albumUrl = (drive: string, id: string) => `${albumsUrl(drive)}/${id}`;
 export const photoFoldersUrl = (drive: string) => `${photosUrl(drive)}/folders`;
+export const peopleUrl = (drive: string) => `${photosUrl(drive)}/people`;
+export const personUrl = (drive: string, id: string) => `${peopleUrl(drive)}/${id}`;
 /** "root" is the top of the drive. */
 export const photoFolderUrl = (drive: string, id: string) => `${photoFoldersUrl(drive)}/${id}`;
 

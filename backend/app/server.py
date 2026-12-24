@@ -54,9 +54,12 @@ from .uploadqueue import UploadQueue
 from .tasks import Tasks
 from .torrents import MAX_TORRENT_FILE, Aria2, TorrentError, Torrents, find_magnets
 from .urlimport import PasteError, UrlImports, parse_paste
-from .videosheets import FFmpeg, ServerSheets, clear_local
+from .videosheets import FIRST_LEVELS, FFmpeg, ServerSheets, clear_local
 from .vision.client import Worker, WorkerError
-from .vision.models import Models
+from .vision.faces import FaceReader
+from .vision.finding import FaceFinder
+from .vision.models import FACES, Models
+from .vision.people import People
 from .vision.search import VisionSearch
 from .webdav import router as webdav_router
 from .zipstream import Member, ZipStream
@@ -324,6 +327,36 @@ class AlbumItems(BaseModel):
 
 class VisionModel(BaseModel):
     model: str = Field(max_length=64)
+
+
+class DriveFaces(BaseModel):
+    enabled: bool
+    full: bool = False
+
+
+class PersonUpdate(BaseModel):
+    """`name` null (or blank) takes the name off; `cover` is one of their
+    faces' ids, null for the server to pick one."""
+    model_config = {"extra": "forbid"}
+    name: str | None = Field(None, max_length=100)
+    hidden: bool | None = None
+    cover: str | None = None
+
+
+class PeopleIds(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=1000)
+
+
+class FacesAssign(BaseModel):
+    """`person` is whose the faces are; or `name` that of someone new; neither: nobody's."""
+    model_config = {"extra": "forbid"}
+    faces: list[str] = Field(min_length=1, max_length=1000)
+    person: str | None = None
+    name: str | None = Field(None, min_length=1, max_length=100)
+
+
+class FacesReject(BaseModel):
+    faces: list[str] = Field(min_length=1, max_length=1000)
 
 
 class VisionDrive(BaseModel):
@@ -607,7 +640,13 @@ def _uploaded(request: Request, drive: Drive, entry: Entry) -> None:
     sheets: ServerSheets | None = request.app.state.server_sheets
     if sheets is not None:
         sheets.after_upload(drive, entry)
-    request.app.state.vision.nudge(drive)
+    _look_at_new(request.app, drive)
+
+
+def _look_at_new(app: FastAPI, drive: Drive) -> None:
+    """There is a new file, or a new picture of one, for the models to look at."""
+    app.state.vision.nudge(drive)
+    app.state.faces.nudge(drive)
 
 
 def _discard_later(request: Request, refs: list[BlobRef]) -> None:
@@ -880,6 +919,7 @@ async def delete_drive(name: str, body: Unlock, request: Request, session: Sessi
     request.app.state.dates.cancel(drive)
     request.app.state.hashes.cancel(drive)
     request.app.state.vision.cancel(drive)
+    request.app.state.faces.cancel(drive)
     _changed(request)
     return Response(status_code=204)
 
@@ -1014,20 +1054,25 @@ async def get_vision(request: Request) -> VisionSearch:
     return request.app.state.vision
 
 
+async def get_faces(request: Request) -> FaceFinder:
+    return request.app.state.faces
+
+
 @router.get("/drives/{name}/gallery")
 async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] = None,
-                  album: str | None = None, folder: str | None = None, starred: bool = False,
+                  album: str | None = None, folder: str | None = None, person: str | None = None,
+                  starred: bool = False,
                   q: Annotated[str, Query(max_length=200)] = "", fuzzy: bool = False,
                   content: Annotated[str, Query(max_length=300)] = "", like: str | None = None,
                   order: Annotated[str, Query(pattern="^(newest|oldest)$")] = "newest",
                   offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=1000)] = 200,
                   drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery),
-                  vision: VisionSearch = Depends(get_vision)):
+                  vision: VisionSearch = Depends(get_vision), faces: FaceFinder = Depends(get_faces)):
     """Photos and videos, newest first (or `order` "oldest" first), `limit` from `offset`: the timeline
-    (folders hidden from the gallery left out), one album's, or those right
+    (folders hidden from the gallery left out), of it those a `person` is in, one album's, or those right
     in one folder (`folder` "root" for the top of the drive); of one `kind`
     or both; with `starred`, only what is starred or in a starred folder; with `q`, only
-    those with every word of it in their name or (except with `folder`) in a folder's they are in (`fuzzy`: or something close to it). `total`, `months` (how many in each, in the same order) and
+    those with every word of it in their name or (except with `folder`) in a folder's they are in, or a person's in them (`fuzzy`: or something close to it). `total`, `months` (how many in each, in the same order) and
     `undated` (not dated by when taken, nor read for it yet) count every one. `at` is when it was
     taken, last modified or added (`source`); a time taken is the camera's
     own, given as UTC (`local`), so show it in UTC.
@@ -1037,7 +1082,9 @@ async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] 
     at most a few hundred, and `months` null. Each has a `score`, and in a
     video `moment`, where in it that is (seconds). 409 when that isn't set up
     (see /vision)."""
-    items = gallery.select(drive, kind, album, folder, starred, q, fuzzy)
+    items = gallery.select(drive, kind, album, folder, starred, q, fuzzy,
+                           only=None if person is None else faces.people.files_of(drive, person),
+                           also=faces.people.names(drive) if q.strip() else None)
     ranked = None
     if content.strip() or like is not None:
         found = await vision.find(drive, items, words=content, like=like)
@@ -1085,6 +1132,176 @@ async def remove_vision_model(model_id: str, vision: VisionSearch = Depends(get_
     """Deletes a downloaded model from the server's disk, or stops its download."""
     await vision.remove_model(model_id)
     return vision.status()
+
+
+@router.get("/faces")
+async def faces_status(faces: FaceFinder = Depends(get_faces), _: Session = Depends(unlocked_vault)):
+    """Finding faces on this server: whether it can (`available`), the packages
+    `lacking`, the `model` and its download, and whether that is here (`ready`)."""
+    return faces.reader.status()
+
+
+@router.put("/faces")
+async def download_faces_model(faces: FaceFinder = Depends(get_faces), _: Session = Depends(unlocked_vault)):
+    """Downloads the model, unless it is here."""
+    faces.reader.download()
+    return faces.reader.status()
+
+
+@router.delete("/faces/model")
+async def remove_faces_model(faces: FaceFinder = Depends(get_faces), _: Session = Depends(unlocked_vault)):
+    """Deletes the model from the server's disk. What was found with it stays."""
+    await faces.remove_model()
+    return faces.reader.status()
+
+
+@router.get("/drives/{name}/faces")
+async def drive_faces(drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """Whether the drive's photos and videos are looked through for faces
+    (`enabled`), and the photos themselves too, not only thumbnails (`full`).
+    Of `total` files, how many are still to be looked at (`missing`), have no
+    picture to look at (`blank`), are videos without preview frames (`unframed`) and have faces (`with_faces`); the `photos` a
+    full look has still to read, and their size, on or not; how many `people`
+    the faces were put together into, and whether more are about to be
+    (`grouping`); and the jobs doing each look, with their ids in /tasks."""
+    return faces.status(drive)
+
+
+@router.put("/drives/{name}/faces")
+async def set_drive_faces(body: DriveFaces, drive: Drive = Depends(unlocked_drive),
+                          faces: FaceFinder = Depends(get_faces)):
+    """Turns it on in the drive, which looks through every photo and video in
+    it and each new one, or off, which deletes every face and person found."""
+    if body.enabled:
+        faces.enable(drive, body.full)
+    else:
+        await faces.disable(drive)
+    return faces.status(drive)
+
+
+@router.post("/drives/{name}/faces/previews", status_code=202)
+async def make_previews_for_faces(request: Request, drive: Drive = Depends(unlocked_drive),
+                                  faces: FaceFinder = Depends(get_faces)):
+    """Has the server make previews of the videos without one (`unframed`),
+    whose frames are then looked through. Each takes a few reads of the video from Telegram."""
+    sheets = _server_sheets(request)
+    ids = faces.without_frames(drive)
+    for node_id in ids:
+        sheets.ask(drive, node_id, FIRST_LEVELS, False)
+    return {"queued": len(ids)}
+
+
+def _shown(gallery: Gallery, drive: Drive) -> set[str]:
+    """What the timeline shows: people are counted, and shown, by it."""
+    return {item.id for item in gallery.items(drive) if not item.hidden}
+
+
+@router.get("/drives/{name}/people")
+async def list_people(order: Literal["files", "alike"] = "files",
+                      drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces),
+                      gallery: Gallery = Depends(get_gallery)):
+    """Everyone in the drive's photos and videos (folders hidden from the
+    gallery left out), those in the most first: `name` (null: none given),
+    `hidden`, how many `files` they are in, and `cover`, the id of a face to show them by.
+    With `order=alike`, each is followed by whoever left looks most like them."""
+    among = _shown(gallery, drive)
+    covers = await faces.people.covers(drive, among)
+    people = faces.people.people(drive, among)
+    if order == "alike" and faces.reader.available:
+        people = await faces.people.alike(drive, people, among)
+    return {"people": [{"id": p.id, "name": p.name, "hidden": p.hidden, "files": p.files, "cover": covers.get(p.id)}
+                       for p in people]}
+
+
+@router.get("/drives/{name}/people/likeness")
+async def people_likeness(of: str, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces),
+                          gallery: Gallery = Depends(get_gallery)):
+    """How much each person looks like `of`, the id of a face or a person: up to 1, by
+    their ids. Whoever has no face large enough to compare is left out."""
+    if not faces.reader.available:
+        return {"likeness": {}}
+    return {"likeness": await faces.people.likeness(drive, of, _shown(gallery, drive))}
+
+
+@router.patch("/drives/{name}/people/{person_id}", status_code=204)
+async def update_person(person_id: str, body: PersonUpdate, drive: Drive = Depends(unlocked_drive),
+                        faces: FaceFinder = Depends(get_faces)):
+    """Changes what is given. Someone with a name is never made one with another who has one."""
+    if "name" in body.model_fields_set:
+        faces.people.rename(drive, person_id, body.name)
+    if body.hidden is not None:
+        faces.people.hide(drive, person_id, body.hidden)
+    if "cover" in body.model_fields_set:
+        faces.people.set_cover(drive, person_id, body.cover)
+    return Response(status_code=204)
+
+
+@router.delete("/drives/{name}/people/{person_id}", status_code=204)
+async def forget_person(person_id: str, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """Forgets the person, their name and what was said of their faces, which are put together afresh."""
+    faces.people.delete(drive, person_id)
+    faces.corrected(drive)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/people/{person_id}/merge", status_code=204)
+async def merge_people(person_id: str, body: PeopleIds, drive: Drive = Depends(unlocked_drive),
+                       faces: FaceFinder = Depends(get_faces)):
+    """`ids` are the same person as this one, whose name stays (or who gets theirs, if without)."""
+    faces.people.merge(drive, person_id, body.ids)
+    faces.corrected(drive)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/people/{person_id}/remove")
+async def not_in_files(person_id: str, body: AlbumItems, drive: Drive = Depends(unlocked_drive),
+                       faces: FaceFinder = Depends(get_faces)):
+    """The person isn't in the files `ids`. Their faces there may be put with someone else."""
+    removed = faces.people.reject_in(drive, person_id, body.ids)
+    faces.corrected(drive)
+    return {"removed": removed}
+
+
+@router.get("/drives/{name}/files/{node_id}/faces")
+async def file_faces(node_id: str, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """The faces found in a file: whose each is (`person`, null for no one, and
+    their `name`), whether someone said it is `nobody`, whether it is large
+    enough to be `known` by, and in a video the `moment` it is at, in seconds."""
+    return {"faces": faces.people.in_file(drive, node_id)}
+
+
+@router.get("/drives/{name}/faces/{face_id}/picture")
+async def face_picture(face_id: str, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """The face, cut out of its photo or video, as a small square WebP; 404 if there is no picture of it."""
+    data = await faces.people.picture(drive, face_id)
+    if data is None:
+        raise HTTPException(404, "no picture of this face")
+    return Response(data, media_type="image/webp", headers={
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+    })
+
+
+@router.post("/drives/{name}/faces/assign")
+async def assign_faces(body: FacesAssign, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """Says whose these faces are, which grouping then keeps to. Answers with the person's id."""
+    if body.person is not None and body.name is not None:
+        raise HTTPException(422, "either a person or a name")
+    person = body.person
+    if body.name is not None:
+        faces.people.check_faces(drive, body.faces)
+        person = faces.people.create(drive, body.name)
+    faces.people.assign(drive, body.faces, person)
+    faces.corrected(drive)
+    return {"person": person}
+
+
+@router.post("/drives/{name}/faces/reject", status_code=204)
+async def reject_faces(body: FacesReject, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """These faces aren't of the person they are with; they may be put with anyone else."""
+    faces.people.reject(drive, body.faces)
+    faces.corrected(drive)
+    return Response(status_code=204)
 
 
 @router.get("/drives/{name}/vision")
@@ -1999,7 +2216,7 @@ async def put_file_info(node_id: str, body: FileInfo, request: Request, drive: D
     """Merges the fields sent into the file's details and returns them all."""
     info = store.set_info(drive, node_id, body.model_dump(exclude_none=True))
     if body.sheets is not None:
-        request.app.state.vision.nudge(drive)
+        _look_at_new(request.app, drive)
     return info
 
 
@@ -2015,6 +2232,7 @@ async def put_thumbnail(node_id: str, request: Request, drive: Drive = Depends(u
             raise HTTPException(413, "thumbnail is too large")
     await store.set_thumbnail(drive, node_id, bytes(data))
     request.app.state.vision.new_picture(drive, node_id)
+    request.app.state.faces.new_picture(drive, node_id)
     return Response(status_code=204)
 
 
@@ -3320,6 +3538,10 @@ async def lifespan(app: FastAPI):
         store, app.state.gallery, Models(cfg.model_dir), Worker(cfg.vision_threads), on=cfg.vision != "off",
         # Vectors can be made again, so they don't hurry a snapshot along.
         changed=functools.partial(backup.mark_dirty, cfg.music_backup_debounce))
+    app.state.faces = FaceFinder(
+        store, app.state.gallery,
+        FaceReader(Models(cfg.model_dir, catalogue=FACES), Worker(cfg.vision_threads), on=cfg.vision != "off"),
+        People(store, changed=functools.partial(backup.mark_dirty, cfg.music_backup_debounce)))
     if cfg.vision == "on" and app.state.vision.lacking:
         log.warning("TGDRIVE_VISION is on, but %s aren't installed (requirements-search.txt): "
                     "photos can't be searched by content", ", ".join(app.state.vision.lacking))
@@ -3328,7 +3550,7 @@ async def lifespan(app: FastAPI):
         ffmpeg = FFmpeg.find()
         if ffmpeg is not None:
             app.state.server_sheets = ServerSheets(store, ffmpeg, auto=cfg.ffmpeg_after_upload)
-            app.state.server_sheets.on_made = app.state.vision.nudge
+            app.state.server_sheets.on_made = functools.partial(_look_at_new, app)
             await app.state.server_sheets.start()
             log.info("video previews are made on the server with %s", ffmpeg.ffmpeg)
         elif cfg.ffmpeg == "on":
@@ -3343,7 +3565,7 @@ async def lifespan(app: FastAPI):
             sheets.after_import(drive, entry, path, folder)
         elif sheets is not None:
             sheets.after_upload(drive, entry)
-        app.state.vision.nudge(drive)
+        _look_at_new(app, drive)
     make_room = app.state.server_sheets.make_room if app.state.server_sheets is not None else None
     app.state.imports = UrlImports(store, on_done=functools.partial(imported, cfg.download_dir),
                                    spool_dir=cfg.download_dir, make_room=make_room)
@@ -3356,7 +3578,7 @@ async def lifespan(app: FastAPI):
                                   make_room=make_room)
     app.state.tasks = Tasks(store, app.state.uploads, app.state.imports, app.state.torrents, app.state.reformat,
                             app.state.scanner, app.state.server_sheets, backup, dates=app.state.dates,
-                            hashes=app.state.hashes, vision=app.state.vision)
+                            hashes=app.state.hashes, vision=app.state.vision, faces=app.state.faces)
     try:
         yield
     finally:
@@ -3369,6 +3591,7 @@ async def lifespan(app: FastAPI):
         if app.state.server_sheets is not None:
             await app.state.server_sheets.stop()
         await app.state.vision.stop()
+        await app.state.faces.stop()
         await app.state.scanner.stop()
         await app.state.dates.stop()
         await app.state.hashes.stop()

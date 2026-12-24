@@ -74,6 +74,7 @@ def _uploaded(request: Request, drive: Drive, node_id: str) -> None:
     if sheets is not None:
         sheets.after_upload(drive, entry)
     request.app.state.vision.nudge(drive)
+    request.app.state.faces.nudge(drive)
 
 
 def _changed(request: Request) -> None:

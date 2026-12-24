@@ -124,6 +124,38 @@ erDiagram
         INTEGER frames "of a video looked at"
         BLOB vectors_enc "sealed with the file's key; NULL: no readable picture"
     }
+    face_drives {
+        TEXT drive_id PK,FK
+        INTEGER full "photos themselves too, not only thumbnails"
+        INTEGER created_at
+    }
+    face_scans {
+        TEXT node_id PK,FK
+        TEXT model
+        INTEGER full
+        INTEGER frames "of a video looked at"
+        INTEGER readable
+    }
+    people {
+        TEXT id PK
+        TEXT drive_id FK
+        BLOB name_enc "sealed with the drive's key for them; NULL: no name"
+        TEXT cover_face_id FK
+        INTEGER hidden
+        INTEGER created_at
+    }
+    faces {
+        TEXT id PK
+        TEXT node_id FK
+        TEXT person_id FK "NULL: nobody known"
+        INTEGER by_hand "someone said whose it is"
+        INTEGER full
+        BLOB face_enc "place and vector, sealed with the file's key"
+    }
+    faces_apart {
+        TEXT face_id PK,FK
+        TEXT person_id PK,FK
+    }
     album_items {
         TEXT album_id PK,FK
         TEXT node_id PK,FK
@@ -213,6 +245,14 @@ erDiagram
     drives ||--o| gallery_settings : "ON DELETE CASCADE"
     drives ||--o| vision_drives : "ON DELETE CASCADE"
     nodes ||--o| vectors : "ON DELETE CASCADE"
+    drives ||--o| face_drives : "ON DELETE CASCADE"
+    nodes ||--o| face_scans : "ON DELETE CASCADE"
+    drives ||--o{ people : "ON DELETE CASCADE"
+    nodes ||--o{ faces : "ON DELETE CASCADE"
+    people ||--o{ faces : "ON DELETE SET NULL"
+    faces ||--o{ people : "cover_face_id, ON DELETE SET NULL"
+    faces ||--o{ faces_apart : "ON DELETE CASCADE"
+    people ||--o{ faces_apart : "ON DELETE CASCADE"
     albums ||--o{ album_items : "ON DELETE CASCADE"
     nodes ||--o{ album_items : "ON DELETE CASCADE"
     nodes ||--o{ albums : "cover_id, ON DELETE SET NULL"
@@ -364,6 +404,13 @@ list until the list is next saved, and is ignored.
 picture looked at ([backend.md](backend.md#vision)). They say something about what a picture
 shows, so they are sealed with the file's key, and deleted when it is turned
 off in the drive. Rows of another model than **`vision`** names are made again.
+**`faces`** are those found in photos and videos, about 300 bytes each, and
+**`people`** whose they are. **`face_scans`** says which files were looked
+through, with a face in them or not, and **`faces_apart`** whom a face was
+said not to be. Where a face is, its vector and people's names are sealed. Which faces
+are of one person isn't, so the database (not its snapshot, which is sealed
+whole) shows which files have someone in common, but not whom. All of it is
+deleted when it is turned off in the drive (**`face_drives`**).
 **`playlists`** keep their name and comment sealed with
 `DriveKeys.seal_music`; **`playlist_items`** are node ids in `position`
 order, so deleting a file takes it out of every playlist. **`queues`** are

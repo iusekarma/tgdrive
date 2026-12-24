@@ -4,22 +4,24 @@ import {
   ArrowUpNarrowWide,
   CalendarClock,
   Check,
-  ChevronLeft,
   Eye,
   EyeOff,
   Folder,
   FolderInput,
   Image as ImageIcon,
-  ImageOff,
-  Images,
   ImagePlus,
+  Images,
   Pencil,
   Play,
   Plus,
+  RotateCcw,
   ScanSearch,
   Star,
   StarOff,
   Trash2,
+  UserRound,
+  Users,
+  UserX,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
@@ -33,12 +35,14 @@ import { SearchBox } from "../components/browserBars";
 import { ContentSearchDialog, useContentSearch } from "../components/ContentSearch";
 import { NameDialog } from "../components/fileDialogs";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
-import { Dock, Page, Toast, Topbar } from "../components/shell";
-import { Button, ErrorNote, ICON_BUTTON, Segmented, TileSizeToggle, useSavedTileSize, type TileSize } from "../components/ui";
+import { Bar, Empty, Tabs } from "../components/galleryBars";
+import { FacePicture, usePeople, useFaces, useRefreshPeople, WhoDialog } from "../components/people";
+import { Dock, Page, Toast } from "../components/shell";
+import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, Segmented, TileSizeToggle, useSavedTileSize, type TileSize } from "../components/ui";
 import { Viewer } from "../components/viewer";
 import { useFuzzySearch, useSavedFlag } from "../saved";
 import { compareNames } from "../sorting";
-import { albumsUrl, albumUrl, driveUrl, formatLength, photoFoldersUrl, photoFolderUrl, photosUrl } from "../format";
+import { albumsUrl, albumUrl, driveUrl, formatLength, photoFoldersUrl, photoFolderUrl, peopleUrl, personUrl } from "../format";
 
 /** How many are fetched at a time, as the page nears the end of what it has. */
 const PAGE = 300;
@@ -56,88 +60,33 @@ const monthOf = (at: number) => new Date(at * 1000).toISOString().slice(0, 7);
 
 /**
  * Every photo and video in a drive, newest first and by month (`photos`),
- * the folders they are in (`folders`) and one of them (`folder`), the
+ * the folders they are in (`folders`) and one of them (`folder`), one
+ * person's (`person`), the
  * drive's albums (`albums`) or one album (`album`).
  */
-export default function GalleryPage({ view }: { view: "photos" | "folders" | "folder" | "albums" | "album" }) {
-  const { drive = "", albumId = "", folderId = "" } = useParams();
+export default function GalleryPage({ view }: { view: "photos" | "folders" | "folder" | "person" | "albums" | "album" }) {
+  const { drive = "", albumId = "", folderId = "", personId = "" } = useParams();
   if (view === "albums") return <AlbumsView drive={drive} />;
   if (view === "folders") return <FoldersView drive={drive} />;
   return (
     <PhotosView
-      key={`${view}:${albumId}:${folderId}`}
+      key={`${view}:${albumId}:${folderId}:${personId}`}
       drive={drive}
       albumId={view === "album" ? albumId : null}
       folderId={view === "folder" ? folderId : null}
+      personId={view === "person" ? personId : null}
     />
-  );
-}
-
-/** Photos, Folders and Albums, as tabs under the title. */
-function Tabs({ drive, here }: { drive: string; here: "photos" | "folders" | "albums" }) {
-  const tab = (on: boolean) =>
-    `inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] transition-colors ${on ? "bg-ink/9 text-ink" : "text-muted hover:text-ink"}`;
-  return (
-    <nav aria-label="Gallery" className="flex gap-1">
-      <Link to={photosUrl(drive)} aria-current={here === "photos" ? "page" : undefined} className={tab(here === "photos")}>
-        <ImageIcon size={15} aria-hidden="true" />
-        Photos
-      </Link>
-      <Link to={photoFoldersUrl(drive)} aria-current={here === "folders" ? "page" : undefined} className={tab(here === "folders")}>
-        <Folder size={15} aria-hidden="true" />
-        Folders
-      </Link>
-      <Link to={albumsUrl(drive)} aria-current={here === "albums" ? "page" : undefined} className={tab(here === "albums")}>
-        <Images size={15} aria-hidden="true" />
-        Albums
-      </Link>
-    </nav>
-  );
-}
-
-/** `children` go at the end; `covered` while they need the title's room on a narrow bar. */
-function Bar({
-  drive,
-  title,
-  back,
-  covered = false,
-  children,
-}: {
-  drive: string;
-  title: string;
-  back?: { to: string; label: string };
-  covered?: boolean;
-  children?: React.ReactNode;
-}) {
-  const label = back?.label ?? `Back to ${drive}`;
-  return (
-    <Topbar>
-      <Link to={back?.to ?? driveUrl(drive)} className={ICON_BUTTON} aria-label={label} title={label}>
-        <ChevronLeft size={18} aria-hidden="true" />
-      </Link>
-      <span className={`min-w-0 flex-1 truncate px-1 text-[15px] font-semibold tracking-tight ${covered ? "@max-2xl:hidden" : ""}`}>
-        {title}
-      </span>
-      {children}
-    </Topbar>
-  );
-}
-
-function Empty({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <div className="flex flex-col items-center px-4 py-20 text-center">
-      <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-ink/6 text-muted">
-        <ImageOff size={22} aria-hidden="true" />
-      </span>
-      <p className="mt-4 text-sm font-medium">{title}</p>
-      <p className="mt-1 max-w-sm text-pretty text-sm text-muted">{children}</p>
-    </div>
   );
 }
 
 // --- the photos, all of them or one album's --------------------------------------
 
-function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: string | null; folderId: string | null }) {
+function PhotosView({ drive, albumId, folderId, personId }: {
+  drive: string;
+  albumId: string | null;
+  folderId: string | null;
+  personId: string | null;
+}) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [kind, setKind] = useState<Kind>("all");
@@ -169,11 +118,11 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<number | null>(null);
   const [viewing, setViewing] = useState<Entry | null>(null);
-  const [dialog, setDialog] = useState<"add" | "rename" | "delete" | "content" | null>(null);
+  const [dialog, setDialog] = useState<"add" | "rename" | "delete" | "content" | "who" | "merge" | "regroup" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [trashed, setTrashed] = useState<string[] | null>(null);
   const end = useRef<HTMLDivElement>(null);
-  const timeline = albumId === null && folderId === null;
+  const timeline = albumId === null && folderId === null && personId === null;
 
   const folders = useQuery({ queryKey: foldersKey(drive), queryFn: () => api.galleryFolders(drive), enabled: folderId !== null });
   const folder = folders.data?.folders.find((f) => f.id === folderId);
@@ -181,19 +130,24 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
   const hideFolder = useHideFolder(drive);
   const folderHidden = folderId !== null && (hidden.data?.folders.some((f) => f.id === folderId) ?? false);
 
+  const people = usePeople(drive, personId !== null);
+  const person = people.data?.people.find((p) => p.id === personId);
+  const refreshPeople = useRefreshPeople(drive);
+  useFaces(drive);   // refreshes the photos when faces were grouped
+
   const album = useQuery({
     queryKey: [...albumsKey(drive), albumId],
     queryFn: () => api.photoAlbum(drive, albumId ?? ""),
     enabled: albumId !== null,
   });
   // Under "nodes", so a change anywhere in the drive (a move, the trash) refreshes it.
-  const listKey = ["nodes", drive, "gallery", kind, albumId, folderId, starredOnly, oldestFirst];
+  const listKey = ["nodes", drive, "gallery", kind, albumId, folderId, personId, starredOnly, oldestFirst];
   const gallery = useInfiniteQuery({
     queryKey: [...listKey, q, q !== "" && !byContent && fuzzy, byContent && q !== "", like],
     queryFn: ({ pageParam }) =>
       api.gallery(
         drive,
-        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, starred: starredOnly, q: byContent ? "" : q, content: byContent ? q : "", like, fuzzy, oldestFirst },
+        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, person: personId, starred: starredOnly, q: byContent ? "" : q, content: byContent ? q : "", like, fuzzy, oldestFirst },
         pageParam,
         PAGE,
       ),
@@ -361,12 +315,40 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
     }
   }
 
-  const title = albumId ? (album.data?.name ?? "Album") : folderId ? (folder?.name ?? "Folder") : "Photos";
+  /** Changes something of the person, or of who is in what. */
+  async function say(what: () => Promise<unknown>, failed: string) {
+    const ok = await act(what, failed);
+    await refreshPeople();
+    return ok;
+  }
+
+  async function notThem(items: Entry[]) {
+    if (!personId) return;
+    const ids = items.map((e) => e.id);
+    if (await say(() => api.removeFromPerson(drive, personId, ids), "Couldn't change who that is.")) {
+      setSelected(new Set());
+      setNotice(`${ids.length === 1 ? "1 item is" : `${ids.length} items are`} no longer with ${person?.name ?? "this person"}`);
+    }
+  }
+
+  async function showThemBy(entry: Entry) {
+    if (!personId) return;
+    const done = await say(async () => {
+      const { faces } = await api.fileFaces(drive, entry.id);
+      const face = faces.find((f) => f.person === personId);
+      if (face) await api.updatePerson(drive, personId, { cover: face.id });
+    }, "Couldn't change their picture.");
+    if (done) setSelected(new Set());
+  }
+
+  const title = personId ? (person ? (person.name ?? "No name yet") : "Person") : albumId ? (album.data?.name ?? "Album") : folderId ? (folder?.name ?? "Folder") : "Photos";
   const missing =
     (albumId !== null && album.error instanceof ApiError && album.error.status === 404) ||
-    (folderId !== null && gallery.error instanceof ApiError && gallery.error.status === 404);
+    ((folderId !== null || personId !== null) && gallery.error instanceof ApiError && gallery.error.status === 404);
   const px = TILE_PX[tileSize];
-  const back = albumId
+  const back = personId
+    ? { to: peopleUrl(drive), label: "Back to people" }
+    : albumId
     ? { to: albumsUrl(drive), label: "Back to albums" }
     : folderId
       ? { to: photoFoldersUrl(drive), label: "Back to folders" }
@@ -417,6 +399,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
         </Bar>
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
           <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
+            {person && <FacePicture drive={drive} id={person.cover} className="h-16 w-16" />}
             <div className="min-w-0 flex-1">
               <h1 className="truncate text-2xl font-semibold tracking-tight">{title}</h1>
               <p className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
@@ -429,6 +412,11 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
                   {starredOnly && " · starred"}
                   {folderHidden && " · hidden from Photos"}
                 </span>
+                {person && !person.name && (
+                  <button type="button" onClick={() => setDialog("who")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+                    Add a name
+                  </button>
+                )}
                 {like && (
                   <button type="button" onClick={() => setParams({})} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
                     Show all
@@ -481,6 +469,31 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
                 )}
               </Menu>
             )}
+            {person && (
+              <Menu label="Person actions">
+                {(close) => (
+                  <>
+                    <MenuItem onSelect={() => (close(), setDialog("who"))}>
+                      <Pencil size={16} />
+                      {person.name ? "Rename…" : "Add a name…"}
+                    </MenuItem>
+                    <MenuItem onSelect={() => (close(), setDialog("merge"))}>
+                      <Users size={16} />
+                      Same person as…
+                    </MenuItem>
+                    <MenuItem onSelect={() => (close(), void say(() => api.updatePerson(drive, person.id, { hidden: !person.hidden }), "Couldn't change that."))}>
+                      {person.hidden ? <Eye size={16} /> : <EyeOff size={16} />}
+                      {person.hidden ? "Show in People" : "Hide from People"}
+                    </MenuItem>
+                    <MenuDivider />
+                    <MenuItem onSelect={() => (close(), setDialog("regroup"))}>
+                      <RotateCcw size={16} />
+                      Forget and regroup…
+                    </MenuItem>
+                  </>
+                )}
+              </Menu>
+            )}
             {folderId && (
               <Menu label="Folder actions">
                 {(close) => (
@@ -527,9 +540,9 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
             )}
           </div>
 
-          <div className="sticky top-14 z-20 -mx-4 mt-3 flex h-12 items-center gap-2 bg-paper px-4 @3xl:-mx-8 @3xl:px-8">
+          <div className="sticky top-14 z-20 -mx-4 mt-3 flex h-12 items-center gap-2 overflow-x-auto bg-paper px-4 [scrollbar-width:none] @3xl:-mx-8 @3xl:px-8">
             {timeline ? (
-              <div className="flex-1">
+              <div className="flex-1 shrink-0">
                 <Tabs drive={drive} here="photos" />
               </div>
             ) : (
@@ -568,7 +581,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
           </div>
 
           {missing ? (
-            <ErrorNote>{albumId ? "This album no longer exists." : "This folder no longer exists."}</ErrorNote>
+            <ErrorNote>{personId ? "This person is no longer here. Their photos may be with someone else now." : albumId ? "This album no longer exists." : "This folder no longer exists."}</ErrorNote>
           ) : (
             <ErrorNote>{gallery.error ? gallery.error.message : null}</ErrorNote>
           )}
@@ -585,7 +598,7 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
               <Empty title={`Nothing matches “${q}”`}>
                 {folderId
                   ? `Every word has to ${fuzzy ? "be close to one" : "be"} in the file’s name.`
-                  : `Every word has to ${fuzzy ? "be close to one" : "be"} in the file’s name, or in the name of a folder it is in.`}
+                  : `Every word has to ${fuzzy ? "be close to one" : "be"} in the file’s name, in the name of a folder it is in, or in that of someone in it.`}
                 {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
                 {timeline && !starredOnly && " Folders hidden from Photos aren’t searched."}
               </Empty>
@@ -597,6 +610,8 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
               <Empty title="This album is empty">
                 Select photos or videos in Photos or in a folder, then choose Add to album.
               </Empty>
+            ) : personId ? (
+              <Empty title="No photos or videos of them">They may be in the trash, or in a folder hidden from Photos.</Empty>
             ) : folderId ? (
               <Empty title="No photos or videos here">They may have been moved, or put in the trash.</Empty>
             ) : (
@@ -677,6 +692,12 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
                 <ImagePlus size={14} aria-hidden="true" />
                 Add to album
               </Button>
+              {personId && (
+                <Button size="sm" onClick={() => void notThem(chosen)} className="max-w-48">
+                  <UserX size={14} aria-hidden="true" />
+                  <span className="truncate">Not {person?.name ?? "this person"}</span>
+                </Button>
+              )}
               {albumId && (
                 <Button size="sm" onClick={() => void removeFromAlbum(chosen)}>
                   <X size={14} aria-hidden="true" />
@@ -706,6 +727,12 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
                       <MenuItem onSelect={() => (close(), similar(chosen[0]))}>
                         <ScanSearch size={16} />
                         Find similar
+                      </MenuItem>
+                    )}
+                    {personId && chosen.length === 1 && (
+                      <MenuItem onSelect={() => (close(), void showThemBy(chosen[0]))}>
+                        <UserRound size={16} />
+                        Use as their picture
                       </MenuItem>
                     )}
                     {albumId && chosen.length === 1 && (
@@ -740,6 +767,72 @@ function PhotosView({ drive, albumId, folderId }: { drive: string; albumId: stri
           onSimilar={vision.ready ? similar : undefined}
           startOf={(e) => (e as GalleryEntry).moment ?? undefined}
         />
+      )}
+      {person && dialog === "who" && (
+        <WhoDialog
+          drive={drive}
+          title={person.name ? `Rename ${person.name}` : "Who is this?"}
+          face={person.cover}
+          of={person.id}
+          not={person.id}
+          initial={person.name ?? ""}
+          confirm
+          onClose={() => setDialog(null)}
+          onName={async (name) => {
+            await api.updatePerson(drive, person.id, { name });
+            await refreshPeople();
+            setDialog(null);
+          }}
+          onPerson={async (p) => {
+            await api.mergePeople(drive, p.id, [person.id]);
+            navigate(personUrl(drive, p.id), { replace: true });
+            await refreshPeople();
+          }}
+        />
+      )}
+      {person && dialog === "merge" && (
+        <WhoDialog
+          drive={drive}
+          title="Who are they the same person as?"
+          face={person.cover}
+          of={person.id}
+          not={person.id}
+          confirm
+          keeps={person.name}
+          onClose={() => setDialog(null)}
+          onPerson={async (p) => {
+            await api.mergePeople(drive, person.id, [p.id]);
+            await refreshPeople();
+            setDialog(null);
+          }}
+        />
+      )}
+      {person && dialog === "regroup" && (
+        <Dialog title={`Forget ${person.name ?? "this person"}?`} onClose={() => setDialog(null)}>
+          <p className="text-pretty text-sm text-muted">
+            {person.name ? "The name goes, and so does what you corrected here. " : "What you corrected here goes. "}
+            Their photos stay, and the faces in them are put together again from the start, which can undo a wrong merge.
+          </p>
+          <DialogActions>
+            <Button onClick={() => setDialog(null)}>Cancel</Button>
+            <Button
+              variant="danger"
+              onClick={() => {
+                setDialog(null);
+                // Left first: there is nothing to refresh here once they are gone.
+                api.forgetPerson(drive, person.id).then(
+                  () => {
+                    navigate(peopleUrl(drive), { replace: true });
+                    void refreshPeople();
+                  },
+                  (e: Error) => setNotice(e.message),
+                );
+              }}
+            >
+              Forget and regroup
+            </Button>
+          </DialogActions>
+        </Dialog>
       )}
       {dialog === "content" && <ContentSearchDialog drive={drive} onClose={() => setDialog(null)} />}
       {dialog === "add" && (

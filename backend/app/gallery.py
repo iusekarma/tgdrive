@@ -31,13 +31,14 @@ import os
 import sqlite3
 import time
 import uuid
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
 from . import crypto
 from .fuzzy import Fuzzy, fold
 from .storage import Drive, Entry, NotFound, Storage, StorageError
-from .videosheets import is_video
+from .videosheets import frames_made, is_video
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".heic", ".heif", ".hif"}
 KINDS = ("image", "video")
@@ -68,6 +69,8 @@ class Item:
     undated: bool = False
     #: A video with a preview sheet.
     sheet: bool = False
+    #: How many preview frames a video has, on all its levels.
+    frames: int = 0
 
 
 def _taken(text: str) -> int | None:
@@ -130,9 +133,10 @@ class Gallery:
                         at, source = taken, "taken"
                     elif isinstance(info.get("modified"), int):
                         at, source = info["modified"], "modified"
+                sheets = (info.get("sheets") or {}) if kind == "video" else {}
                 items.append(Item(r["id"], kind, at, source, r["parent_id"], hidden,
                                   source != "taken" and not info.get("dated"),
-                                  kind == "video" and (info.get("sheets") or {}).get("levels", 0) > 0))
+                                  sheets.get("levels", 0) > 0, frames_made(sheets)))
         items.sort(key=lambda i: (-i.at, i.id))
         return items
 
@@ -157,16 +161,20 @@ class Gallery:
 
     def select(self, drive: Drive, kind: str | None = None, album_id: str | None = None,
                folder_id: str | None = None, starred: bool = False, query: str = "",
-               fuzzy: bool = False) -> list[Item]:
+               fuzzy: bool = False, only: Collection[str] | None = None,
+               also: Mapping[str, Collection[str]] | None = None) -> list[Item]:
         """The timeline (hidden folders left out), or one album's, or what is
         right in one folder (ROOT for the top of the drive), of one kind or both.
         `starred` keeps only what is starred, or in a starred folder at any
         depth; on the timeline that includes what is in hidden folders, as a
         star is chosen as an album is. `query` keeps what matches a search (see
-        `_matching`), with `fuzzy` loosely (see fuzzy.py)."""
+        `_matching`), with `fuzzy` loosely (see fuzzy.py); `also` has more names
+        to search some files by, those of the people in them. `only`: none but these."""
         items = self.items(drive)
         if kind:
             items = [i for i in items if i.kind == kind]
+        if only is not None:
+            items = [i for i in items if i.id in only]
         if starred:
             stars = self.store._starred_ids(drive)
             folders = self._under(drive, stars)
@@ -180,13 +188,14 @@ class Gallery:
         elif not starred:
             items = [i for i in items if not i.hidden]
         if query.strip():
-            items = self._matching(drive, items, query, folder_id is None, fuzzy)
+            items = self._matching(drive, items, query, folder_id is None, fuzzy, also or {})
         return items
 
-    def _matching(self, drive: Drive, items: list[Item], query: str, folders: bool, fuzzy: bool) -> list[Item]:
+    def _matching(self, drive: Drive, items: list[Item], query: str, folders: bool, fuzzy: bool,
+                  also: Mapping[str, Collection[str]]) -> list[Item]:
         """Those of `items`, in their order, with every word of `query`, in any case,
-        in the file's name or, with `folders`, in the name of a folder it is in,
-        at any depth. Names are decrypted for this and not kept."""
+        in the file's name, in one `also` has for it or, with `folders`, in the
+        name of a folder it is in, at any depth. Names are decrypted for this and not kept."""
         close = Fuzzy(query) if fuzzy else None
         terms = close.terms if close else query.casefold().split()
         plain = fold if close else str.casefold
@@ -215,7 +224,11 @@ class Gallery:
                 left[folder] = [t for t in terms if not any(has(t, name) for name in above)]
             return left[folder]
 
-        return [i for i in items if i.id in names and all(has(t, names[i.id]) for t in missing(i.parent_id))]
+        def found(item: Item) -> bool:
+            own = [names[item.id], *map(plain, also.get(item.id, ()))]
+            return all(any(has(t, name) for name in own) for t in missing(item.parent_id))
+
+        return [i for i in items if i.id in names and found(i)]
 
     def _under(self, drive: Drive, roots: set[str]) -> set[str]:
         """The folders among `roots`, and every folder inside them."""
