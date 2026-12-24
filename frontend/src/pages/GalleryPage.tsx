@@ -36,7 +36,8 @@ import { ContentSearchDialog, useContentSearch } from "../components/ContentSear
 import { NameDialog } from "../components/fileDialogs";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
 import { Bar, Empty, Tabs } from "../components/galleryBars";
-import { FacePicture, usePeople, useFaces, useRefreshPeople, WhoDialog } from "../components/people";
+import { FolderName } from "../components/FolderPicker";
+import { FacePicture, usePeople, usePeopleHere, useFaces, useRefreshPeople, WhoDialog } from "../components/people";
 import { Dock, Page, Toast } from "../components/shell";
 import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, Segmented, TileSizeToggle, useSavedTileSize, type TileSize } from "../components/ui";
 import { Viewer } from "../components/viewer";
@@ -75,17 +76,20 @@ export default function GalleryPage({ view }: { view: "photos" | "folders" | "fo
       albumId={view === "album" ? albumId : null}
       folderId={view === "folder" ? folderId : null}
       personId={view === "person" ? personId : null}
+      within={view === "person" && folderId ? folderId : null}
     />
   );
 }
 
 // --- the photos, all of them or one album's --------------------------------------
 
-function PhotosView({ drive, albumId, folderId, personId }: {
+function PhotosView({ drive, albumId, folderId, personId, within }: {
   drive: string;
   albumId: string | null;
   folderId: string | null;
   personId: string | null;
+  /** Only their photos in this folder, at any depth. */
+  within: string | null;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -133,6 +137,7 @@ function PhotosView({ drive, albumId, folderId, personId }: {
   const people = usePeople(drive, personId !== null);
   const person = people.data?.people.find((p) => p.id === personId);
   const refreshPeople = useRefreshPeople(drive);
+  const peopleHere = usePeopleHere();
   useFaces(drive);   // refreshes the photos when faces were grouped
 
   const album = useQuery({
@@ -141,13 +146,13 @@ function PhotosView({ drive, albumId, folderId, personId }: {
     enabled: albumId !== null,
   });
   // Under "nodes", so a change anywhere in the drive (a move, the trash) refreshes it.
-  const listKey = ["nodes", drive, "gallery", kind, albumId, folderId, personId, starredOnly, oldestFirst];
+  const listKey = ["nodes", drive, "gallery", kind, albumId, folderId, personId, within, starredOnly, oldestFirst];
   const gallery = useInfiniteQuery({
     queryKey: [...listKey, q, q !== "" && !byContent && fuzzy, byContent && q !== "", like],
     queryFn: ({ pageParam }) =>
       api.gallery(
         drive,
-        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, person: personId, starred: starredOnly, q: byContent ? "" : q, content: byContent ? q : "", like, fuzzy, oldestFirst },
+        { kind: kind === "all" ? null : kind, album: albumId, folder: folderId, person: personId, within, starred: starredOnly, q: byContent ? "" : q, content: byContent ? q : "", like, fuzzy, oldestFirst },
         pageParam,
         PAGE,
       ),
@@ -347,7 +352,7 @@ function PhotosView({ drive, albumId, folderId, personId }: {
     ((folderId !== null || personId !== null) && gallery.error instanceof ApiError && gallery.error.status === 404);
   const px = TILE_PX[tileSize];
   const back = personId
-    ? { to: peopleUrl(drive), label: "Back to people" }
+    ? { to: peopleUrl(drive, within), label: "Back to people" }
     : albumId
     ? { to: albumsUrl(drive), label: "Back to albums" }
     : folderId
@@ -410,8 +415,19 @@ function PhotosView({ drive, albumId, folderId, personId }: {
                   {q && !gallery.isPending && !gallery.isPlaceholderData && ` matching “${q}”`}
                   {kind !== "all" && ` (${kind === "image" ? "photos" : "videos"} only)`}
                   {starredOnly && " · starred"}
+                  {within && (
+                    <>
+                      {" in "}
+                      <FolderName drive={drive} id={within} />
+                    </>
+                  )}
                   {folderHidden && " · hidden from Photos"}
                 </span>
+                {within && personId && (
+                  <Link to={personUrl(drive, personId)} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+                    Show all
+                  </Link>
+                )}
                 {person && !person.name && (
                   <button type="button" onClick={() => setDialog("who")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
                     Add a name
@@ -507,6 +523,12 @@ function PhotosView({ drive, albumId, folderId, personId }: {
                       <FolderInput size={16} />
                       Open in drive
                     </MenuItem>
+                    {folderId !== "root" && peopleHere && (
+                      <MenuItem onSelect={() => (close(), navigate(peopleUrl(drive, folderId)))}>
+                        <Users size={16} />
+                        People here
+                      </MenuItem>
+                    )}
                     {folderId !== "root" && (
                       <MenuItem onSelect={() => (close(), void hideFolder(folderId, !folderHidden).catch((e) => setNotice(e.message)))}>
                         {folderHidden ? <Eye size={16} /> : <EyeOff size={16} />}
@@ -785,7 +807,7 @@ function PhotosView({ drive, albumId, folderId, personId }: {
           }}
           onPerson={async (p) => {
             await api.mergePeople(drive, p.id, [person.id]);
-            navigate(personUrl(drive, p.id), { replace: true });
+            navigate(personUrl(drive, p.id, within), { replace: true });
             await refreshPeople();
           }}
         />
@@ -822,7 +844,7 @@ function PhotosView({ drive, albumId, folderId, personId }: {
                 // Left first: there is nothing to refresh here once they are gone.
                 api.forgetPerson(drive, person.id).then(
                   () => {
-                    navigate(peopleUrl(drive), { replace: true });
+                    navigate(peopleUrl(drive, within), { replace: true });
                     void refreshPeople();
                   },
                   (e: Error) => setNotice(e.message),

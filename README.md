@@ -440,7 +440,7 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_THUMB_PACK_WAIT_SECONDS` | `60` | The same for thumbnails, which go to the channel in packs of their own |
 | `TGDRIVE_REFORMAT_ON_READ` | `true` | Files uploaded before chunks were sealed in segments are rewritten in the new format, chunk by chunk, as they are read. Costs one upload per chunk read; `false` leaves them until you choose **Storage format** in a drive's menu |
 | `TGDRIVE_FFMPEG` | `auto` | Video previews (the frames shown when scrubbing a video's tile or seek bar) made on the server with ffmpeg, for any video, including those browsers can't play (HEVC, AVI, MPEG-TS...). `auto` turns it on when `ffmpeg` and `ffprobe` are installed. In Docker, set `TGDRIVE_FFMPEG=true` in the `.env` next to `compose.yaml` and rebuild, which puts ffmpeg in the image (a few hundred MB larger) |
-| `TGDRIVE_FFMPEG_AFTER_UPLOAD` | `true` | With server previews on, a new video that has no preview two minutes after its upload (no browser could make one, or it came over WebDAV) gets one from the server. One from a torrent, or a link downloaded to disk, gets its previews at once from the downloaded file, which is deleted afterwards |
+| `TGDRIVE_FFMPEG_AFTER_UPLOAD` | `true` | With server previews on, a new video that has no preview two minutes after its upload (no browser could make one, or it came over WebDAV; a browser still working on one is waited for) gets one from the server. One from a torrent, or a link downloaded to disk, gets its previews at once from the downloaded file, which is deleted afterwards |
 | `TGDRIVE_VISION` | `auto` | Searching photos and videos by what is in them, like "dog on a beach", and finding the people in them, with models that run on this server. `auto` allows it when `backend/requirements-search.txt` is installed (about 150 MB). In Docker, set `TGDRIVE_VISION=true` in the `.env` next to `compose.yaml` and rebuild. It then does nothing until it is turned on for a drive in **Photos**, where the model is chosen and downloaded (325 or 581 MB; for people 39 MB). The models' runtime reports its use to Microsoft unless told not to; tgdrive tells it not to |
 | `TGDRIVE_MODEL_DIR` | `$TGDRIVE_CACHE_DIR/models` | Where its models are kept. They can be downloaded again from the web UI |
 | `TGDRIVE_VISION_THREADS` | `0` | CPU threads the model may use; `0` is half of them |
@@ -584,6 +584,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET | `/api/drives/{name}/zips/{id}` | The zip, streamed as it is built (stored, not compressed; length known up front) |
 | GET · PUT · DELETE | `/api/drives/{name}/files/{id}/thumbnail` | Get, upload, or forget (to make a new one) a 320px WebP thumbnail |
 | GET | `/api/drives/{name}/files/{id}/preview` | A HEIC/HEIF image (up to 50 MB) converted to JPEG for viewing |
+| POST | `/api/drives/{name}/sheets/claim` | A browser is still to make these new videos' preview sheets (`ids`): the server leaves them to it for three more minutes |
 | POST · GET · DELETE | `/api/drives/{name}/files/{id}/sheets/make` | With `TGDRIVE_FFMPEG`: have the server make a video's preview sheets (up to `levels`, `exact` frames or keyframes) / how that is going (`state`, `progress`, `info`) / stop it |
 | GET · PUT | `/api/drives/{name}/files/{id}/info` | Get or merge a file's details (dimensions, length, dates, camera) |
 | GET | `/api/drives/{name}/files/{id}/chunks` | How many of the file's chunks are still in the old storage format |
@@ -600,15 +601,16 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · PUT | `/api/vision` | Searching photos by content: whether it can be used here, what is `lacking`, the models and their downloads / choose the `model`, and download it |
 | DELETE | `/api/vision/models/{id}` | Delete a downloaded model |
 | GET · PUT · DELETE | `/api/faces` (DELETE: `/api/faces/model`) | Finding faces: whether it can be used here, what is `lacking`, and the model / download the model / delete it |
-| GET · PUT | `/api/drives/{name}/faces` | Whether the drive is looked through for faces, how far that is, the `photos` a full look has still to read, with their size, and how many `people` the faces were put together into / turn it on or off (`enabled`; off deletes every face and person), with `full` the photos themselves too |
+| GET · PUT | `/api/drives/{name}/faces` | Whether the drive is looked through for faces, how far that is, the `photos` a full look has still to read, with their size, and how many `people` the faces were put together into / turn it on or off (`enabled`; off deletes every face and person), with `full` the photos themselves too, and with `folder` (an id) only in that folder and those in it |
+| GET | `/api/drives/{name}/faces/photos?folder=ID` | How many photos a full look would have to read there (without `folder`: in the whole drive), and their size |
 | POST | `/api/drives/{name}/faces/previews` | With `TGDRIVE_FFMPEG`: make previews of the videos without one, to look for faces in |
-| GET | `/api/drives/{name}/people` | Everyone found, those in the most photos first: `name`, `hidden`, `files`, and `cover`, a face's id. With `?order=alike`, each is followed by whoever left looks most like them |
+| GET | `/api/drives/{name}/people` | Everyone found, those in the most photos first: `name`, `hidden`, `files`, and `cover`, a face's id. With `?order=alike`, each is followed by whoever left looks most like them; with `folder=ID`, only who is in it, at any depth |
 | GET | `/api/drives/{name}/people/likeness?of=ID` | How much each person looks like a face or person, up to 1, by their ids |
 | PATCH · DELETE | `/api/drives/{name}/people/{id}` | Change `name`, `hidden` or `cover` / forget them, and group their faces afresh |
 | POST | `/api/drives/{name}/people/{id}/merge` · `/remove` | `ids` are the same person / the person isn't in the files `ids` |
 | GET | `/api/drives/{name}/files/{id}/faces` · `/faces/{face}/picture` | The faces in a file and whose they are / one face, a small WebP |
 | POST | `/api/drives/{name}/faces/assign` · `/faces/reject` | Say whose `faces` are (`person`, a new `name`, or neither: no one) / that they aren't of who they are with |
-| GET | `/api/drives/{name}/gallery?person=ID` | Photos and videos someone is in. `q` finds people's names too |
+| GET | `/api/drives/{name}/gallery?person=ID` | Photos and videos someone is in; with `within=ID`, only those in that folder, at any depth. `q` finds people's names too |
 | GET · PUT | `/api/drives/{name}/vision` | Whether it is on in the drive, the files still to look at (`missing`), those with no picture (`blank`) and the job / turn it on or off (`enabled`; off deletes what was made) |
 | POST | `/api/drives/{name}/vision/previews` | With `TGDRIVE_FFMPEG`: make previews of the videos with no picture, to be looked at |
 | GET | `/api/drives/{name}/gallery?content=X` · `?like=ID` | Photos and videos that look like the words, or like a file, best first, each with its `score` and, in a video, the `moment` in seconds |

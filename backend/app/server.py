@@ -235,6 +235,11 @@ class SheetsMake(BaseModel):
     exact: bool = False
 
 
+class SheetsClaim(BaseModel):
+    model_config = {"extra": "forbid"}
+    ids: list[str] = Field(max_length=1000)
+
+
 class FileInfo(BaseModel):
     """Details a browser read from a file it had in hand: while uploading it,
     or while showing it. Only what is sent is changed. `modified` is the
@@ -330,8 +335,10 @@ class VisionModel(BaseModel):
 
 
 class DriveFaces(BaseModel):
+    """`folder`: only what is in this folder, at any depth; null: the whole drive."""
     enabled: bool
     full: bool = False
+    folder: str | None = None
 
 
 class PersonUpdate(BaseModel):
@@ -975,6 +982,7 @@ async def update_node(node_id: str, body: NodeUpdate, request: Request,
                       drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
     if "parent_id" in body.model_fields_set:
         store.move(drive, node_id, body.parent_id)
+        request.app.state.faces.nudge(drive)   # it may be in the folder looked through now
     if body.name is not None:
         store.rename(drive, node_id, body.name)
     _changed(request)
@@ -994,6 +1002,7 @@ async def move_nodes(body: NodesMove, request: Request, drive: Drive = Depends(u
                      store: Storage = Depends(get_store)):
     """Moves every item or none of them."""
     store.move_many(drive, body.ids, body.parent_id)
+    request.app.state.faces.nudge(drive)   # they may be in the folder looked through now
     _changed(request)
     return Response(status_code=204)
 
@@ -1060,7 +1069,7 @@ async def get_faces(request: Request) -> FaceFinder:
 
 @router.get("/drives/{name}/gallery")
 async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] = None,
-                  album: str | None = None, folder: str | None = None, person: str | None = None,
+                  album: str | None = None, folder: str | None = None, person: str | None = None, within: str | None = None,
                   starred: bool = False,
                   q: Annotated[str, Query(max_length=200)] = "", fuzzy: bool = False,
                   content: Annotated[str, Query(max_length=300)] = "", like: str | None = None,
@@ -1070,7 +1079,8 @@ async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] 
                   vision: VisionSearch = Depends(get_vision), faces: FaceFinder = Depends(get_faces)):
     """Photos and videos, newest first (or `order` "oldest" first), `limit` from `offset`: the timeline
     (folders hidden from the gallery left out), of it those a `person` is in, one album's, or those right
-    in one folder (`folder` "root" for the top of the drive); of one `kind`
+    in one folder (`folder` "root" for the top of the drive), or what is in the
+    folder `within` at any depth, hidden or not; of one `kind`
     or both; with `starred`, only what is starred or in a starred folder; with `q`, only
     those with every word of it in their name or (except with `folder`) in a folder's they are in, or a person's in them (`fuzzy`: or something close to it). `total`, `months` (how many in each, in the same order) and
     `undated` (not dated by when taken, nor read for it yet) count every one. `at` is when it was
@@ -1084,7 +1094,7 @@ async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] 
     (see /vision)."""
     items = gallery.select(drive, kind, album, folder, starred, q, fuzzy,
                            only=None if person is None else faces.people.files_of(drive, person),
-                           also=faces.people.names(drive) if q.strip() else None)
+                           also=faces.people.names(drive) if q.strip() else None, within=within)
     ranked = None
     if content.strip() or like is not None:
         found = await vision.find(drive, items, words=content, like=like)
@@ -1158,7 +1168,8 @@ async def remove_faces_model(faces: FaceFinder = Depends(get_faces), _: Session 
 @router.get("/drives/{name}/faces")
 async def drive_faces(drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
     """Whether the drive's photos and videos are looked through for faces
-    (`enabled`), and the photos themselves too, not only thumbnails (`full`).
+    (`enabled`), and the photos themselves too, not only thumbnails (`full`),
+    and the only `folder` looked in, if not the whole drive.
     Of `total` files, how many are still to be looked at (`missing`), have no
     picture to look at (`blank`), are videos without preview frames (`unframed`) and have faces (`with_faces`); the `photos` a
     full look has still to read, and their size, on or not; how many `people`
@@ -1171,12 +1182,21 @@ async def drive_faces(drive: Drive = Depends(unlocked_drive), faces: FaceFinder 
 async def set_drive_faces(body: DriveFaces, drive: Drive = Depends(unlocked_drive),
                           faces: FaceFinder = Depends(get_faces)):
     """Turns it on in the drive, which looks through every photo and video in
-    it and each new one, or off, which deletes every face and person found."""
+    it (or in one `folder`) and each new one, or off, which deletes every face
+    and person found. Choosing a folder later keeps those found elsewhere."""
     if body.enabled:
-        faces.enable(drive, body.full)
+        faces.enable(drive, body.full, body.folder)
     else:
         await faces.disable(drive)
     return faces.status(drive)
+
+
+@router.get("/drives/{name}/faces/photos")
+async def photos_for_faces(folder: str | None = None, drive: Drive = Depends(unlocked_drive),
+                           faces: FaceFinder = Depends(get_faces)):
+    """How many photos (`files`) a full look would have to read in the folder,
+    or the whole drive, and their `size`: what choosing it would download."""
+    return faces.photos(drive, folder)
 
 
 @router.post("/drives/{name}/faces/previews", status_code=202)
@@ -1191,22 +1211,24 @@ async def make_previews_for_faces(request: Request, drive: Drive = Depends(unloc
     return {"queued": len(ids)}
 
 
-def _shown(gallery: Gallery, drive: Drive) -> set[str]:
-    """What the timeline shows: people are counted, and shown, by it."""
-    return {item.id for item in gallery.items(drive) if not item.hidden}
+def _shown(gallery: Gallery, drive: Drive, folder: str | None = None) -> set[str]:
+    """What the timeline shows, or all there is in a folder, at any depth:
+    people are counted, and shown, by it."""
+    return {item.id for item in gallery.select(drive, within=folder)}
 
 
 @router.get("/drives/{name}/people")
-async def list_people(order: Literal["files", "alike"] = "files",
+async def list_people(order: Literal["files", "alike"] = "files", folder: str | None = None,
                       drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces),
                       gallery: Gallery = Depends(get_gallery)):
     """Everyone in the drive's photos and videos (folders hidden from the
     gallery left out), those in the most first: `name` (null: none given),
     `hidden`, how many `files` they are in, and `cover`, the id of a face to show them by.
-    With `order=alike`, each is followed by whoever left looks most like them."""
-    among = _shown(gallery, drive)
-    covers = await faces.people.covers(drive, among)
-    people = faces.people.people(drive, among)
+    With `order=alike`, each is followed by whoever left looks most like them.
+    With `folder`, only who is in it, at any depth, and in how many files there."""
+    among = _shown(gallery, drive, folder)
+    covers = await faces.people.covers(drive, among, keep=folder is None)
+    people = [p for p in faces.people.people(drive, among) if p.files or folder is None]
     if order == "alike" and faces.reader.available:
         people = await faces.people.alike(drive, people, among)
     return {"people": [{"id": p.id, "name": p.name, "hidden": p.hidden, "files": p.files, "cover": covers.get(p.id)}
@@ -1463,6 +1485,7 @@ async def list_trash(request: Request, drive: Drive = Depends(unlocked_drive), s
 async def restore_nodes(body: NodesDelete, request: Request, drive: Drive = Depends(unlocked_drive),
                         store: Storage = Depends(get_store)):
     store.restore(drive, body.ids)
+    request.app.state.faces.nudge(drive)
     _changed(request)
     return Response(status_code=204)
 
@@ -2309,6 +2332,16 @@ async def make_sheets(node_id: str, body: SheetsMake, request: Request, drive: D
     if store.stat(drive, node_id).kind != "file":
         raise HTTPException(400, "not a file")
     return sheets.ask(drive, node_id, body.levels, body.exact)
+
+
+@router.post("/drives/{name}/sheets/claim", status_code=204)
+async def claim_sheets(body: SheetsClaim, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """A browser is still to make these newly uploaded videos' sheets from
+    its own copies: the server leaves them to it for three more minutes."""
+    sheets: ServerSheets | None = request.app.state.server_sheets
+    if sheets is not None:
+        sheets.claim(drive, body.ids)
+    return Response(status_code=204)
 
 
 @router.get("/drives/{name}/files/{node_id}/sheets/make")

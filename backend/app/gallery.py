@@ -102,6 +102,13 @@ class Gallery:
         self._cache[drive.id] = (version, hidden, items)
         return items
 
+    def within(self, drive: Drive, folder_id: str | None) -> list[Item]:
+        """Those of `items` in the folder, at any depth; None: all of them."""
+        if folder_id is None:
+            return self.items(drive)
+        folders = self._under(drive, {folder_id})
+        return [i for i in self.items(drive) if i.parent_id in folders]
+
     def _build(self, drive: Drive, hidden_folders: frozenset[str]) -> list[Item]:
         rows = self.conn.execute(
             "SELECT id, parent_id, kind, name_enc, size, created_at, wrapped_key, info_enc FROM nodes "
@@ -162,15 +169,16 @@ class Gallery:
     def select(self, drive: Drive, kind: str | None = None, album_id: str | None = None,
                folder_id: str | None = None, starred: bool = False, query: str = "",
                fuzzy: bool = False, only: Collection[str] | None = None,
-               also: Mapping[str, Collection[str]] | None = None) -> list[Item]:
+               also: Mapping[str, Collection[str]] | None = None, within: str | None = None) -> list[Item]:
         """The timeline (hidden folders left out), or one album's, or what is
         right in one folder (ROOT for the top of the drive), of one kind or both.
         `starred` keeps only what is starred, or in a starred folder at any
         depth; on the timeline that includes what is in hidden folders, as a
         star is chosen as an album is. `query` keeps what matches a search (see
         `_matching`), with `fuzzy` loosely (see fuzzy.py); `also` has more names
-        to search some files by, those of the people in them. `only`: none but these."""
-        items = self.items(drive)
+        to search some files by, those of the people in them. `only`: none but
+        these. `within`: only what is in this folder at any depth, hidden or not."""
+        items = self.items(drive) if within is None else self.within(drive, self._folder(drive, within))
         if kind:
             items = [i for i in items if i.kind == kind]
         if only is not None:
@@ -185,7 +193,7 @@ class Gallery:
         elif folder_id is not None:
             parent = self._folder(drive, folder_id)
             items = [i for i in items if i.parent_id == parent]
-        elif not starred:
+        elif not starred and within is None:
             items = [i for i in items if not i.hidden]
         if query.strip():
             items = self._matching(drive, items, query, folder_id is None, fuzzy, also or {})

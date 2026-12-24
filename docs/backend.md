@@ -730,6 +730,8 @@ server (`vision`), as vectors of different models can't be compared.
   `on_photo` with what else was learned from the read. Up to 64 MiB of them wait
   their turn. Beyond that reads of stored files wait (`photo_room`), while uploads
   go on and leave the photo to the jobs. In a video, each person is kept once.
+  With a `folder`, only what is in it, at any depth, is looked through, and
+  passing photos too (`People.looks_in`); what was found elsewhere stays.
 - **`grouping.py`**: `group`, which puts faces together into people, with no
   database. It takes the most alike pairs first, and joins what they belong to
   if that is alike on average too. Linking all that is alike (DBSCAN) mixed up
@@ -1410,14 +1412,21 @@ tell who made them.
   and links streamed straight to Telegram)
   queues a new video for `AFTER_UPLOAD` seconds later, and then makes its
   first two levels only if it still has no sheet: a browser that had the
-  file has made them from its local copy by then. `ask` (`POST
+  file has made them from its local copy by then. One with many videos in
+  line says every 45 seconds which it is still to make (`claim`, `POST
+  /drives/{name}/sheets/claim`), and each time they are left to it for
+  `CLAIM` (180) more seconds; if its tab is closed or frozen, the server
+  takes over. `ask` (`POST
   /sheets/make`) queues a video ahead of those, to make up to `levels`
   levels, going on from any it has. One job runs at a time. The queue is in
   memory and holds the keys of the drives it has work in until that work is
   done, as a rewrite does; a restart forgets it.
 
 In the UI, a browser still makes a video's sheets from its local copy right
-after uploading it, and hands any it can't make (or an MPEG-TS) to the
+after uploading it, with WebCodecs (`frontend/src/frames.ts`): a `<video>` in
+a tab that is minimised or behind another may never load. A `<video>` is the
+fallback (over plain http there is no WebCodecs), and waits until the tab is
+shown. The browser hands any it can't make to the
 server. With server previews on, everything made from the stored copy (a
 folder's **Make video previews**, a video opened in the viewer) is made by
 the server.

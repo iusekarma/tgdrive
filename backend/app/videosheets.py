@@ -21,7 +21,9 @@ for at most RUN_SECONDS.
 
 Jobs come from two places. After an upload (after_upload), a video that
 still has no sheet AFTER_UPLOAD seconds later gets FIRST_LEVELS levels: by
-then a browser that had the file has made its own from its local copy. After
+then a browser that had the file has made its own from its local copy, or
+says it is still to (claim), which puts the job off for as long as it keeps
+saying so. After
 a torrent, or a link downloaded to disk (after_import), the job is given the
 downloaded file itself, and makes every level from it at once, reading
 nothing back from Telegram; the file is deleted when the job ends, or sooner
@@ -383,6 +385,7 @@ def _png(im: Image.Image) -> bytes:
 # --- the jobs -------------------------------------------------------------------
 
 AFTER_UPLOAD = 120.0   # seconds a new video is left for the browser that sent it
+CLAIM = 180.0          # and again each time that browser says it is still to make its sheets
 KEEP_FINISHED = 600.0  # seconds a finished job's outcome can still be asked for
 
 
@@ -485,6 +488,17 @@ class ServerSheets:
         if job is not None and job.state in ("queued", "working"):
             return
         self._add(_Job(drive, entry.id, FIRST_LEVELS, False, False, time.monotonic() + AFTER_UPLOAD))
+
+    def claim(self, drive: Drive, node_ids: list[str]) -> None:
+        """A browser still has these videos' files and is to make their sheets:
+        those only waiting after their upload are left to it for CLAIM more
+        seconds. It says so again until it is done; if it stops, they are made here."""
+        until = time.monotonic() + CLAIM
+        for node_id in node_ids:
+            job = self._jobs.get(node_id)
+            if job is not None and job.drive.id == drive.id and job.state == "queued" \
+                    and not job.asked and job.local is None:
+                job.after = max(job.after, until)
 
     def after_import(self, drive: Drive, entry: Entry, path: str, folder: str) -> None:
         """A file the server downloaded has just been stored, and is still

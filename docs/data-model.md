@@ -127,6 +127,7 @@ erDiagram
     face_drives {
         TEXT drive_id PK,FK
         INTEGER full "photos themselves too, not only thumbnails"
+        TEXT folder_id "the only folder looked in; NULL: the whole drive"
         INTEGER created_at
     }
     face_scans {
@@ -410,7 +411,9 @@ through, with a face in them or not, and **`faces_apart`** whom a face was
 said not to be. Where a face is, its vector and people's names are sealed. Which faces
 are of one person isn't, so the database (not its snapshot, which is sealed
 whole) shows which files have someone in common, but not whom. All of it is
-deleted when it is turned off in the drive (**`face_drives`**).
+deleted when it is turned off in the drive (**`face_drives`**). Its `folder_id`
+isn't a foreign key: with that folder deleted, nothing is looked through, rather
+than the whole drive.
 **`playlists`** keep their name and comment sealed with
 `DriveKeys.seal_music`; **`playlist_items`** are node ids in `position`
 order, so deleting a file takes it out of every playlist. **`queues`** are

@@ -182,11 +182,24 @@ class People:
         row = self.conn.execute("SELECT full FROM face_drives WHERE drive_id = ?", (drive.id,)).fetchone()
         return row is not None and bool(row["full"])
 
-    def enable(self, drive: Drive, full: bool = False) -> None:
+    def folder(self, drive: Drive) -> str | None:
+        """The only folder looked through, with those in it; None: the whole drive."""
+        row = self.conn.execute("SELECT folder_id FROM face_drives WHERE drive_id = ?", (drive.id,)).fetchone()
+        return None if row is None else row["folder_id"]
+
+    def looks_in(self, drive: Drive, node_id: str) -> bool:
+        """Whether the file is in the folder looked through, at any depth."""
+        folder = self.folder(drive)
+        return folder is None or self.conn.execute(
+            "WITH RECURSIVE up(id) AS (SELECT parent_id FROM nodes WHERE id = ? UNION "
+            "SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id) SELECT 1 FROM up WHERE id = ?",
+            (node_id, folder)).fetchone() is not None
+
+    def enable(self, drive: Drive, full: bool = False, folder: str | None = None) -> None:
         with self.conn:
-            self.conn.execute("INSERT INTO face_drives (drive_id, full, created_at) VALUES (?, ?, ?) "
-                              "ON CONFLICT (drive_id) DO UPDATE SET full = excluded.full",
-                              (drive.id, int(full), int(time.time())))
+            self.conn.execute("INSERT INTO face_drives (drive_id, full, folder_id, created_at) VALUES (?, ?, ?, ?) "
+                              "ON CONFLICT (drive_id) DO UPDATE SET full = excluded.full, folder_id = excluded.folder_id",
+                              (drive.id, int(full), folder, int(time.time())))
         self.store.on_change()
 
     async def disable(self, drive: Drive) -> None:
@@ -447,9 +460,9 @@ class People:
         place = await asyncio.to_thread(order)
         return sorted(people, key=lambda p: place.get(p.id, len(place)))
 
-    async def covers(self, drive: Drive, among: Collection[str]) -> dict[str, str]:
+    async def covers(self, drive: Drive, among: Collection[str], keep: bool = True) -> dict[str, str]:
         """The face to show each person by, in the files `among`: the one
-        chosen, or else a large one of theirs."""
+        chosen, or else a large one of theirs. `keep`: the one picked is to stay."""
         theirs: dict[str, list[sqlite3.Row]] = {}
         chosen: dict[str, str | None] = {}
         for r in self.conn.execute("SELECT f.id, f.node_id, f.person_id, f.full, p.cover_face_id FROM faces f "
@@ -474,7 +487,8 @@ class People:
                 if face.person_id is not None and (face.person_id not in best or face.side > best[face.person_id].side):
                     best[face.person_id] = face
             picked = {person_id: face.id for person_id, face in best.items()}
-            self._covers.update(picked)
+            if keep:
+                self._covers.update(picked)
             out.update(picked)
         return out
 

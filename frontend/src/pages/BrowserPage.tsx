@@ -28,6 +28,7 @@ import {
   StarOff,
   Trash2,
   Upload,
+  Users,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -50,6 +51,7 @@ import {
 } from "../components/driveDialogs";
 import { AddCards, AddMenu, Breadcrumbs, FilterTabs, RewriteMenuItem, SearchBox, SelectionBar, ShortcutsDialog } from "../components/browserBars";
 import { AddToAlbumDialog, hiddenKey, useHideFolder } from "../components/albums";
+import { usePeopleHere } from "../components/people";
 import { DetailsDialog, DetailsPanel } from "../components/details";
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
 import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
@@ -71,7 +73,7 @@ import {
 } from "../sheets";
 import { startMeasuring, useDebug } from "../debug";
 import { DEFAULT_SORT, sortByColumn, sortEntries, useSavedSort, type Sort } from "../sorting";
-import { driveUrl, duplicatesUrl, formatSize, previewKind, trashUrl } from "../format";
+import { driveUrl, duplicatesUrl, formatSize, peopleUrl, previewKind, trashUrl } from "../format";
 import {
   forgetThumbnails, hasNoCover, hasNoTags, hasSongInfo, inMakeLane, makeThumbnail, MAKE_PARALLEL, readSongDetails,
   regenerateThumbnail,
@@ -936,6 +938,8 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     }
   }
 
+  const people = usePeopleHere();
+
   function itemMenu(entry: Entry) {
     return (
       <Menu label={`More actions for ${entry.name}`}>
@@ -978,6 +982,12 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                 >
                   <Copy size={16} />
                   Find duplicates here
+                </MenuItem>
+              )}
+              {entry.kind === "dir" && people && (
+                <MenuItem onSelect={() => (closeMenu(), navigate(peopleUrl(drive, entry.id)))}>
+                  <Users size={16} />
+                  People here
                 </MenuItem>
               )}
               {entry.kind === "dir" && galleryHidden.data && (
@@ -1351,6 +1361,12 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                               <Copy size={16} />
                               Find duplicates here
                             </MenuItem>
+                            {people && (
+                              <MenuItem onSelect={() => (close(), navigate(peopleUrl(drive, parent)))}>
+                                <Users size={16} />
+                                People here
+                              </MenuItem>
+                            )}
                             {galleryHidden.data &&
                               (hiddenWith && !hereHidden ? (
                                 <p className={`${MENU_ROW} pointer-events-none text-muted`}>

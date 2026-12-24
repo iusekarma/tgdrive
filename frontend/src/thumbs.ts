@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 import { api, type Entry, type FileInfo } from "./api";
 import { readExif, seconds } from "./fileinfo";
 import { previewKind } from "./format";
+import { canDecodeFrames, openDecoded, whileShown } from "./frames";
 import { firstPage } from "./pdf/page";
 import { forgetSheets } from "./sheets";
 import { comicPages, listZip, pageType, readZipEntry, type ZipSource } from "./zip";
@@ -248,8 +249,35 @@ function fromMedia(
   });
 }
 
+/** The frame at frameTime(), of a local copy with WebCodecs, which a hidden
+ * tab can do too; otherwise with a player, once the tab is shown. */
+async function fromVideo(source: Blob | string, signal?: AbortSignal): Promise<Look> {
+  if (typeof source !== "string") {
+    const look = await fromDecoded(source, signal).catch(() => null);
+    if (look) return look;
+    // A player most likely can't either: not worth waiting for the tab.
+    if (document.hidden && canDecodeFrames()) return { image: null, info: {} };
+  }
+  return whileShown(() => fromPlayer(source, signal), (look) => !!look.image, signal)
+    .catch(() => ({ image: null, info: {} }));
+}
+
+async function fromDecoded(file: Blob, signal?: AbortSignal): Promise<Look | null> {
+  const frames = await openDecoded(file, signal);
+  if (!frames) return null;
+  try {
+    const { width, height, duration } = frames;
+    const time = frameTime(duration);
+    await frames.start([time], width, height);
+    const image = await toBlob(await frames.frame(time), width, height);
+    return { image, info: { width, height, duration: seconds(duration) } };
+  } finally {
+    frames.close();
+  }
+}
+
 /** Seeks to frameTime() and draws that frame. */
-const fromVideo = (source: Blob | string, signal?: AbortSignal) =>
+const fromPlayer = (source: Blob | string, signal?: AbortSignal) =>
   fromMedia(source, "video", (media, done, info) => {
     const video = media as HTMLVideoElement;
     video.onloadedmetadata = () => {

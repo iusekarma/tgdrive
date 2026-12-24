@@ -67,6 +67,8 @@ export type GalleryQuery = {
   like?: string | null;
   /** Only what this person is in. */
   person?: string | null;
+  /** Only what is in this folder, at any depth. */
+  within?: string | null;
   /** Newest first unless set. */
   oldestFirst?: boolean;
 };
@@ -388,6 +390,8 @@ export type Faces = { available: boolean; lacking: string[]; ready: boolean; mod
  * look, at the photos themselves, has still to read, on or not. `grouping`: `people` is about to change. */
 export type DriveFaces = DriveVision & {
   full: boolean;
+  /** The only folder looked in, at any depth; null: the whole drive. */
+  folder: string | null;
   with_faces: number;
   /** Videos without preview frames to look at. */
   unframed: number;
@@ -971,7 +975,7 @@ export const api = {
   gallery: (drive: string, q: GalleryQuery, offset: number, limit: number) =>
     request<GalleryPage>(
       "GET",
-      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, person: q.person, starred: q.starred || null, q: q.q || null, fuzzy: (q.q && q.fuzzy) || null, content: q.content || null, like: q.like, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
+      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, person: q.person, within: q.within, starred: q.starred || null, q: q.q || null, fuzzy: (q.q && q.fuzzy) || null, content: q.content || null, like: q.like, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
     ),
   vision: () => request<Vision>("GET", "/vision"),
   /** Chooses the model for the server, and downloads it if it isn't there. */
@@ -985,12 +989,16 @@ export const api = {
   downloadFacesModel: () => request<Faces>("PUT", "/faces"),
   driveFaces: (drive: string) => request<DriveFaces>("GET", `${drivePath(drive)}/faces`),
   /** Turning it off deletes every face and person found. */
-  setDriveFaces: (drive: string, enabled: boolean, full = false) =>
-    request<DriveFaces>("PUT", `${drivePath(drive)}/faces`, { enabled, full }),
+  setDriveFaces: (drive: string, enabled: boolean, full = false, folder: string | null = null) =>
+    request<DriveFaces>("PUT", `${drivePath(drive)}/faces`, { enabled, full, folder }),
+  /** What a `full` look in the folder (null: the whole drive) would have to read. */
+  photosForFaces: (drive: string, folder: string | null) =>
+    request<DriveFaces["photos"]>("GET", `${drivePath(drive)}/faces/photos${query({ folder })}`),
   makeFacePreviews: (drive: string) => request<{ queued: number }>("POST", `${drivePath(drive)}/faces/previews`),
-  /** Those in the most files first; `alike`: each followed by whoever left looks most like them. */
-  people: (drive: string, alike = false) =>
-    request<{ people: Person[] }>("GET", `${drivePath(drive)}/people${query({ order: alike ? "alike" : null })}`),
+  /** Those in the most files first; `alike`: each followed by whoever left looks most like them.
+   * `folder`: only who is in it, at any depth. */
+  people: (drive: string, alike = false, folder: string | null = null) =>
+    request<{ people: Person[] }>("GET", `${drivePath(drive)}/people${query({ order: alike ? "alike" : null, folder })}`),
   /** How much each person looks like a face or a person, `of`, by their ids. */
   peopleLikeness: (drive: string, of: string) =>
     request<{ likeness: Record<string, number> }>("GET", `${drivePath(drive)}/people/likeness${query({ of })}`),
@@ -1088,6 +1096,8 @@ export const api = {
   askSheets: (drive: string, id: string, levels?: number, exact = false) =>
     request<SheetsJob>("POST", `${drivePath(drive)}/files/${id}/sheets/make`, { levels: levels ?? null, exact }),
   sheetsJob: (drive: string, id: string) => request<SheetsJob>("GET", `${drivePath(drive)}/files/${id}/sheets/make`),
+  /** This tab is still to make these new videos' sheets: the server leaves them to it for now. */
+  claimSheets: (drive: string, ids: string[]) => request<void>("POST", `${drivePath(drive)}/sheets/claim`, { ids }),
   cancelSheetsJob: (drive: string, id: string) =>
     request<void>("DELETE", `${drivePath(drive)}/files/${id}/sheets/make`),
 

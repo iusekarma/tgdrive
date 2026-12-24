@@ -8,6 +8,7 @@ import { formatSize, personUrl } from "../format";
 import { compareNames } from "../sorting";
 import { countText } from "./albums";
 import { Progress } from "./ContentSearch";
+import { FolderName, FolderPicker, ROOT } from "./FolderPicker";
 import { Menu, MENU_ROW, MenuDivider, MenuItem } from "./menu";
 import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 
@@ -35,6 +36,13 @@ export function useRefreshPeople(drive: string) {
   );
 }
 
+/** Whether there is anything to say about people: not where finding faces was
+ * turned off for the whole server. */
+export function usePeopleHere(): boolean {
+  const faces = useQuery({ queryKey: facesKey, queryFn: api.faces, staleTime: 60_000 }).data;
+  return faces !== undefined && (faces.available || faces.lacking.length > 0);
+}
+
 /** Finding faces: on this server, and in the drive. Kept up to date while the
  * model downloads, or photos are looked at. */
 export function useFaces(drive: string) {
@@ -60,13 +68,13 @@ export function useFaces(drive: string) {
   return { server: server.data, here: here.data, error: server.error ?? here.error };
 }
 
-export const usePeople = (drive: string, enabled = true, alike = false) =>
+export const usePeople = (drive: string, enabled = true, { alike = false, folder = null }: { alike?: boolean; folder?: string | null } = {}) =>
   useQuery({
-    queryKey: alike ? [...peopleKey(drive), "alike"] : peopleKey(drive),
-    queryFn: () => api.people(drive, alike),
+    queryKey: alike || folder ? [...peopleKey(drive), "list", folder, alike] : peopleKey(drive),
+    queryFn: () => api.people(drive, alike, folder),
     enabled,
     // The same people in the order before, while another is fetched.
-    placeholderData: (before, query) => (query?.queryKey[1] === drive ? before : undefined),
+    placeholderData: (before, query) => (query?.queryKey[1] === drive && (query.queryKey[3] ?? null) === folder ? before : undefined),
   });
 
 /** A face, round. `id` null, or no picture of it: an outline. */
@@ -85,14 +93,14 @@ export function FacePicture({ drive, id, className = "" }: { drive: string; id: 
 
 // --- setting it up ---------------------------------------------------------------
 
-function Depth({ full, chosen, title, about, onChoose }: { full: boolean; chosen: boolean; title: string; about: string; onChoose: (full: boolean) => void }) {
+function Choice({ name, chosen, title, about, onChoose }: { name: string; chosen: boolean; title: string; about?: string; onChoose: () => void }) {
   return (
     <label className={`block cursor-pointer rounded-xl border p-3 transition-colors has-focus-visible:border-accent ${chosen ? "border-accent bg-accent/8" : "border-line hover:border-ink/25"}`}>
       <span className="flex items-center gap-2">
-        <input type="radio" name="faces-depth" checked={chosen} onChange={() => onChoose(full)} className="accent-[var(--accent)]" />
+        <input type="radio" name={name} checked={chosen} onChange={onChoose} className="accent-[var(--accent)]" />
         <span className="text-sm font-medium">{title}</span>
       </span>
-      <span className="mt-1 block pl-6 text-[13px] text-muted">{about}</span>
+      {about && <span className="mt-1 block pl-6 text-[13px] text-muted">{about}</span>}
     </label>
   );
 }
@@ -128,7 +136,12 @@ function Look({ label, job, done, total, busy, onResume }: {
 
 /** Sets up finding people in photos: the model, once for the server, and
  * turning it on in this drive. Later, how far it is, and changing it. */
-export function FacesDialog({ drive, onClose }: { drive: string; onClose: () => void }) {
+export function FacesDialog({ drive, folder: opened, onClose }: {
+  drive: string;
+  /** Picked to begin with. */
+  folder?: string;
+  onClose: () => void;
+}) {
   const queryClient = useQueryClient();
   const refresh = useRefreshPeople(drive);
   const { server, here, error: failed } = useFaces(drive);
@@ -141,7 +154,16 @@ export function FacesDialog({ drive, onClose }: { drive: string; onClose: () => 
   const setHere = (v: DriveFaces) => queryClient.setQueryData(driveFacesKey(drive), v);
   const full = picked ?? here?.full ?? false;
   const model = server?.model;
-  const toRead = here ? `${here.photos.files.toLocaleString()} ${here.photos.files === 1 ? "photo" : "photos"}, ${formatSize(here.photos.size)}` : "";
+  // undefined: as it is now.
+  const [pickedFolder, setPickedFolder] = useState<string | null | undefined>(opened);
+  const [choosing, setChoosing] = useState(false);
+  const folder = pickedFolder === undefined ? (here?.folder ?? null) : pickedFolder;
+  const elsewhere = here !== undefined && folder !== here.folder;
+  const there = useQuery({ queryKey: [...driveFacesKey(drive), "photos", folder], queryFn: () => api.photosForFaces(drive, folder), enabled: elsewhere });
+  const photos = elsewhere ? there.data : here?.photos;
+  const toRead = photos && (photos.files > 0
+    ? `Downloads what is left to read from Telegram: ${photos.files.toLocaleString()} ${photos.files === 1 ? "photo" : "photos"}, ${formatSize(photos.size)}.`
+    : "There is nothing left to read.");
   const resume = (task: string | null) => () =>
     void run(async () => {
       if (task) await api.taskAction(task, "resume");
@@ -149,18 +171,53 @@ export function FacesDialog({ drive, onClose }: { drive: string; onClose: () => 
     });
 
   const choice = here && (
-    <fieldset className="space-y-2">
-      <legend className="mb-2 text-sm font-medium">What to look at</legend>
-      <Depth full={false} chosen={!full} onChoose={setPicked} title="Thumbnails" about="Quick, with almost nothing to download. Misses people who are small in the picture." />
-      <Depth
-        full
-        chosen={full}
-        onChoose={setPicked}
-        title="Thumbnails, then the photos themselves"
-        about={`Finds more people, in the background. ${here.photos.files > 0 ? `Downloads what is left to read from Telegram: ${toRead}.` : "There is nothing left to read."}`}
-      />
-    </fieldset>
+    <div className="space-y-4">
+      <fieldset className="space-y-2">
+        <legend className="mb-2 text-sm font-medium">Where to look</legend>
+        <Choice name="faces-where" chosen={folder === null && !choosing} onChoose={() => (setPickedFolder(null), setChoosing(false))} title={`All of ${drive}`} />
+        <Choice name="faces-where" chosen={folder !== null || choosing} onChoose={() => setChoosing(true)} title="One folder" about="With the folders in it." />
+        {choosing ? (
+          <FolderPicker
+            drive={drive}
+            chosen={[ROOT]}
+            label={(name) => (name === null ? "Open a folder" : `Look in ${name}`)}
+            onPick={(id) => (setPickedFolder(id), setChoosing(false))}
+            onCancel={() => setChoosing(false)}
+          />
+        ) : (
+          folder !== null && (
+            <p className="flex items-center gap-2 pl-3 text-sm">
+              <span className="min-w-0 break-words">
+                <FolderName drive={drive} id={folder} />
+              </span>
+              <Button size="sm" onClick={() => setChoosing(true)}>
+                Change
+              </Button>
+            </p>
+          )
+        )}
+        {here.enabled && elsewhere && folder !== null && (
+          <p className="text-[13px] text-muted">New photos elsewhere won’t be looked at. People already found there stay.</p>
+        )}
+      </fieldset>
+      <fieldset className="space-y-2">
+        <legend className="mb-2 text-sm font-medium">What to look at</legend>
+        <Choice name="faces-depth" chosen={!full} onChoose={() => setPicked(false)} title="Thumbnails" about="Quick, with almost nothing to download. Misses people who are small in the picture." />
+        <Choice
+          name="faces-depth"
+          chosen={full}
+          onChoose={() => setPicked(true)}
+          title="Thumbnails, then the photos themselves"
+          about={`Finds more people, in the background. ${toRead ?? ""}`}
+        />
+      </fieldset>
+    </div>
   );
+  const save = async () => {
+    setHere(await api.setDriveFaces(drive, true, full, folder));
+    setPicked(null);
+    setPickedFolder(undefined);
+  };
 
   return (
     <Dialog title="Find people in photos" onClose={onClose}>
@@ -190,7 +247,7 @@ export function FacesDialog({ drive, onClose }: { drive: string; onClose: () => 
       {server?.available && here && model && !here.enabled && (
         <div className="space-y-4">
           <p className="text-sm text-muted">
-            Finds the faces in {drive}’s photos and videos, and puts those of the same person together for you to name.
+            Finds the faces in your photos and videos, and puts those of the same person together for you to name.
             It runs on your server: no face or name leaves it unencrypted.
           </p>
           {choice}
@@ -208,12 +265,11 @@ export function FacesDialog({ drive, onClose }: { drive: string; onClose: () => 
             <Button onClick={onClose}>Cancel</Button>
             <Button
               variant="primary"
-              disabled={busy}
+              disabled={busy || choosing}
               onClick={() =>
                 void run(async () => {
                   if (!model.installed) setServer(await api.downloadFacesModel());
-                  setHere(await api.setDriveFaces(drive, true, full));
-                  setPicked(null);
+                  await save();
                 })
               }
             >
@@ -256,6 +312,7 @@ export function FacesDialog({ drive, onClose }: { drive: string; onClose: () => 
                 {here.grouping && " Those of the same person are being put together."}
                 {here.missing > 0 && " You can close this."}
               </p>
+              {here.folder !== null && here.total === 0 && <p>There are no photos or videos in the folder chosen, or it is in the trash.</p>}
               {here.unframed > 0 && (
                 <div className="text-[13px] text-muted">
                   <p>
@@ -282,8 +339,8 @@ export function FacesDialog({ drive, onClose }: { drive: string; onClose: () => 
           <DialogActions>
             {/* First, so it has the focus: not the one that turns it off. */}
             <Button onClick={onClose}>Close</Button>
-            {full !== here.full && (
-              <Button variant="primary" disabled={busy} onClick={() => void run(async () => (setHere(await api.setDriveFaces(drive, true, full)), setPicked(null)))}>
+            {(full !== here.full || elsewhere) && (
+              <Button variant="primary" disabled={busy || choosing} onClick={() => void run(save)}>
                 Save
               </Button>
             )}
@@ -312,12 +369,16 @@ export function FacesDialog({ drive, onClose }: { drive: string; onClose: () => 
 
 // --- saying who someone is -------------------------------------------------------
 
+/** How many of several people's faces are shown when they are made one. */
+const FACES_SHOWN = 14;
+
 /** Says who a face, or everyone in a group, is: someone new by name, or one
  * of the people there are, those who look most like them first. */
 export function WhoDialog({
   drive,
   title,
   face,
+  others: also = [],
   of,
   not,
   initial = "",
@@ -331,6 +392,8 @@ export function WhoDialog({
   title: string;
   /** Whom it is about. */
   face: string | null;
+  /** More of them, if it is about several people who are one. */
+  others?: Person[];
   /** The id of that face or person, for whoever is most like them to come first. */
   of: string;
   /** A person who can't be chosen: the one it is about. */
@@ -352,7 +415,7 @@ export function WhoDialog({
   const { busy, error, setError, run } = useSubmit();
   const typed = name.trim();
   const wanted = typed === initial ? "" : typed.toLocaleLowerCase();
-  const others = (people.data?.people ?? []).filter((p) => p.id !== not);
+  const others = (people.data?.people ?? []).filter((p) => p.id !== not && !also.some((a) => a.id === p.id));
   const likeness = (p: Person) => near.data?.likeness[p.id] ?? -2; // less than any
   // Not before their order is known, for no one to move away from under the pointer.
   const shown = (near.isPending ? [] : others)
@@ -376,6 +439,7 @@ export function WhoDialog({
       <Dialog title="The same person?" onClose={onClose}>
         <div className="flex items-center justify-center gap-4 py-2">
           <FacePicture drive={drive} id={face} className="h-24 w-24" />
+          {also.length > 0 && <span className="text-sm text-muted">+{also.length.toLocaleString()}</span>}
           <FacePicture drive={drive} id={same.cover} className="h-24 w-24" />
         </div>
         <p className="mt-3 text-pretty text-center text-sm text-muted">
@@ -397,8 +461,21 @@ export function WhoDialog({
   return (
     <Dialog title={title} onClose={onClose}>
       <div onKeyDown={(e) => arrowKeys(e, "list", "li button:enabled")}>
+        {also.length > 0 && (
+          <div className="mb-4">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[face, ...also.map((p) => p.cover)].slice(0, FACES_SHOWN).map((id, i) => (
+                <FacePicture key={i} drive={drive} id={id} className="h-12 w-12" />
+              ))}
+              {also.length + 1 > FACES_SHOWN && <span className="pl-1 text-sm text-muted">+{(also.length + 1 - FACES_SHOWN).toLocaleString()}</span>}
+            </div>
+            <p className="mt-3 text-pretty text-sm text-muted">
+              Their photos are put together under one name. To undo it later, their faces have to be grouped from the start.
+            </p>
+          </div>
+        )}
         <form onSubmit={submit} className="flex items-center gap-3">
-          <FacePicture drive={drive} id={face} className="h-14 w-14" />
+          {also.length === 0 && <FacePicture drive={drive} id={face} className="h-14 w-14" />}
           <input
             data-autofocus
             value={name}

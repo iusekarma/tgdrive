@@ -110,8 +110,8 @@ class FindingTest(unittest.TestCase):
             self.running, going = None, self.running
             going.__exit__(None, None, None)
 
-    def upload(self, name, data=b"x"):
-        r = self.c.put(f"{DRIVE}/files", params={"filename": name}, content=data)
+    def upload(self, name, data=b"x", parent=None):
+        r = self.c.put(f"{DRIVE}/files", params={"filename": name} | ({"parent": parent} if parent else {}), content=data)
         self.assertEqual(r.status_code, 201, r.text)
         return r.json()["id"]
 
@@ -248,6 +248,66 @@ class FindingTest(unittest.TestCase):
         self.assertEqual(set(r), {p["id"] for p in people()})
         self.assertAlmostEqual(r[people()[0]["id"]], 1, places=3)
         did(self.c.get(f"{DRIVE}/people/likeness", params={"of": "nope"}), 404)
+
+    def test_one_folder(self):
+        def folder(name, parent=None):
+            r = self.c.post(f"{DRIVE}/folders", json={"name": name, "parent_id": parent})
+            self.assertEqual(r.status_code, 201, r.text)
+            return r.json()["id"]
+        trip = folder("trip")
+        day = folder("day", trip)
+        red = lambda i: picture("red", (400 + i, 300))
+        out, in_, deep = self.upload("out.png", red(0)), self.upload("in.png", red(1), trip), self.upload("deep.png", red(2), day)
+        looked = lambda *ids: [self.rows(i)[0] is not None for i in ids]
+        put = lambda **body: self.c.put(f"{DRIVE}/faces", json={"enabled": True, **body})
+        read = lambda **q: self.c.get(f"{DRIVE}/faces/photos", params=q).json()["files"]
+        self.assertEqual((read(), read(folder=trip), read(folder=day)), (3, 2, 1))
+        self.assertEqual((put(folder="nope").status_code, put(folder=out).status_code), (404, 409))
+        self.assertFalse(self.status()["enabled"])
+
+        self.assertEqual(put(folder=trip).json()["folder"], trip)
+        self.settled()
+        s = self.status()
+        self.assertEqual((s["total"], s["with_faces"], s["photos"]["files"], looked(out, in_, deep)), (2, 2, 2, [False, True, True]))
+        # What is new or read for something else, too.
+        new, new_in = self.upload("new.png", red(3)), self.upload("new_in.png", red(4), day)
+        self.wait(lambda: self.rows(new_in)[0] == (1, 0, 1))   # in full, as it passed by
+        self.assertEqual(self.c.get(f"{DRIVE}/files/{out}").status_code, 200)
+        self.settled()
+        self.assertEqual(looked(out, new), [False, False])
+        # Moved into it.
+        self.assertEqual(self.c.post(f"{DRIVE}/nodes/move", json={"ids": [new], "parent_id": day}).status_code, 204)
+        self.wait(lambda: looked(new) == [True])
+        # Who is in a folder, and their photos there; one hidden from Photos shows them too.
+        self.finder.group_now(next(iter(self.finder.rough.jobs.values())).drive)
+        self.wait(lambda: self.status()["people"] == 1 and not self.status()["grouping"])
+        people = lambda **q: [(p["files"], p["cover"] is not None) for p in self.c.get(f"{DRIVE}/people", params=q).json()["people"]]
+        [who] = self.c.get(f"{DRIVE}/people").json()["people"]
+        theirs = lambda **q: {e["id"] for e in self.c.get(f"{DRIVE}/gallery", params={"person": who["id"], **q}).json()["entries"]}
+        empty = folder("empty")
+        self.assertEqual((people(), people(folder=trip), people(folder=day), people(folder=empty)), ([(4, True)], [(4, True)], [(3, True)], []))
+        self.assertEqual((theirs(within=trip), theirs(within=day), theirs(within=empty)), ({in_, deep, new_in, new}, {deep, new_in, new}, set()))
+        self.assertEqual(self.c.get(f"{DRIVE}/people", params={"folder": day, "order": "alike"}).json()["people"][0]["files"], 3)
+        self.assertEqual(self.c.get(f"{DRIVE}/people").json()["people"][0]["cover"], who["cover"])   # not a folder's
+        self.c.patch(f"{DRIVE}/people/{who['id']}", json={"name": "Ann"})
+        self.assertEqual(people(folder=empty), [])
+        self.assertEqual([self.c.get(f"{DRIVE}/{u}").status_code for u in ("people?folder=nope", "gallery?within=nope")], [404, 404])
+        self.assertEqual(self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [day]}).status_code, 200)
+        self.assertEqual((people(), people(folder=day), theirs(within=day)), ([(1, True)], [(3, True)], {deep, new_in, new}))
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": []})
+        # Another folder keeps what was found; the whole drive looks at the rest; the folder gone, nothing is.
+        put(folder=day, full=True)
+        self.settled()
+        self.assertEqual((looked(out, in_), self.rows(in_)[0][0], self.rows(deep)[0][0]), ([False, True], 0, 1))
+        put(folder=day)
+        self.assertEqual(self.c.post(f"{DRIVE}/nodes/delete", json={"ids": [day]}).status_code, 204)
+        self.assertEqual((self.status()["total"], self.status()["folder"]), (0, day))
+        self.assertEqual(put(folder=day, full=True).status_code, 200)
+        self.settled()
+        self.assertEqual(looked(out), [False])
+        put()
+        self.settled()
+        self.assertEqual((looked(out), self.status()["folder"]), ([True], None))
 
     def test_the_full_look(self):
         """Photos with a face go first, each is fetched once, and that teaches the rest too."""

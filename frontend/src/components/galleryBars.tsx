@@ -1,10 +1,8 @@
-import { useQuery } from "@tanstack/react-query";
 import { ChevronLeft, Folder, Image as ImageIcon, ImageOff, Images, Users, type LucideIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 
-import { api } from "../api";
 import { albumsUrl, driveUrl, peopleUrl, photoFoldersUrl, photosUrl } from "../format";
-import { facesKey } from "./people";
+import { usePeopleHere } from "./people";
 import { Topbar } from "./shell";
 import { ICON_BUTTON } from "./ui";
 
@@ -12,9 +10,7 @@ import { ICON_BUTTON } from "./ui";
 export function Tabs({ drive, here }: { drive: string; here: "photos" | "people" | "folders" | "albums" }) {
   const tab = (on: boolean) =>
     `inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] transition-colors ${on ? "bg-ink/9 text-ink" : "text-muted hover:text-ink"}`;
-  const faces = useQuery({ queryKey: facesKey, queryFn: api.faces, staleTime: 60_000 }).data;
-  // Not where finding faces was turned off for the whole server.
-  const people = faces !== undefined && (faces.available || faces.lacking.length > 0);
+  const people = usePeopleHere();
   return (
     <nav aria-label="Gallery" className="flex gap-1">
       <Link to={photosUrl(drive)} aria-current={here === "photos" ? "page" : undefined} className={tab(here === "photos")}>

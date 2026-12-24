@@ -599,10 +599,13 @@ person's actions, and **Not _name_** for the selection.
 
 Everyone found in a drive's photos, sorted by most photos, name, or similar
 faces (`GET /people?order=alike`: groups that may be one person end up side by
-side); the choice is remembered in the browser. Anyone without a name can be
-given one there. What it shares is in `components/people.tsx`:
-`useFaces` (how far finding them is), `FacesDialog` (setting it up, and
-later the progress), `WhoDialog` (a name, or someone there is, the closest match first by
+side); the choice is remembered in the browser. **People here** in a folder's
+menu, in the drive or in Photos, opens it for that folder and those in it
+(`/photos/folders/:folderId/people`, and `/:personId` for their photos there). Anyone without a name can be
+given one there. Several can be selected, as photos are, and given one name or
+merged into someone there is (**Same person…**). What it shares is in `components/people.tsx`:
+`useFaces` (how far finding them is), `FacesDialog` (setting it up, for the
+whole drive or one folder, and later the progress), `WhoDialog` (a name, or someone there is, the closest match first by
 `GET /people/likeness`; choosing
 someone for a whole person merges the two, after asking) and `FilePeople`, the
 faces in one file, which the details show for photos and videos. The tabs and

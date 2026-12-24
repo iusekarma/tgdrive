@@ -213,6 +213,26 @@ class ServerSheetsTest(unittest.TestCase):
         self.assertNotIn("sheets", self.c.get(f"/api/drives/main/files/{done_by_browser['id']}/info").json())
         self.assertEqual(self.c.get(f"/api/drives/main/files/{not_video['id']}/sheets/make").json(), {"state": "none"})
 
+    def test_left_to_a_browser_that_claims_it(self):
+        claim = "/api/drives/main/sheets/claim"
+        with mock.patch.object(videosheets, "AFTER_UPLOAD", 1.0), mock.patch.object(videosheets, "CLAIM", 2.5):
+            node = self.upload("a.mp4", make_video(os.path.join(self.tmp.name, "a.mp4")))
+            url = f"/api/drives/main/files/{node['id']}/sheets/make"
+            for _ in range(3):
+                self.assertEqual(self.c.post(claim, json={"ids": [node["id"], "gone"]}).status_code, 204)
+                time.sleep(1.2)
+                self.assertEqual(self.c.get(url).json()["state"], "queued")
+            job = self.wait(node["id"])   # the browser has gone quiet
+            self.assertEqual((job["state"], job["info"]["sheets"]["levels"]), ("done", 1), job)
+
+    def test_a_claim_doesnt_hold_back_what_was_asked_for(self):
+        node = self.upload("a.mp4", make_video(os.path.join(self.tmp.name, "a.mp4")))
+        sheets = self._client.app.state.server_sheets
+        self._client.portal.call(sheets.hold, True)
+        self.c.post(f"/api/drives/main/files/{node['id']}/sheets/make", json={})
+        self.c.post("/api/drives/main/sheets/claim", json={"ids": [node["id"]]})
+        self.assertEqual(sheets._jobs[node["id"]].after, 0.0)
+
     def imported(self, name: str, data: bytes) -> tuple[dict, str]:
         """A download just stored, handed over as torrents and links do; it can't be read back."""
         state = self._client.app.state

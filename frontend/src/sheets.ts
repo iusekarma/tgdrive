@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 
 import { api, type Entry, type FileInfo, type SheetsInfo, type SheetsJob } from "./api";
 import { isTransportStream, previewKind } from "./format";
+import { canDecodeFrames, openDecoded, whileShown, type FrameSource } from "./frames";
 import { nearestKeyframe, readKeyframes, type Keyframes } from "./keyframes";
 
 // A video's preview sheets: frames from through it, drawn into grids by the
@@ -121,7 +122,22 @@ export async function makeStoredSheets(
 ): Promise<FileInfo | null> {
   if (await serverAnswer) return makeSheetsOnServer(drive, entry.id, options);
   if (isTransportStream(entry.name)) return null;
-  return makeSheets(drive, entry.id, api.fileUrl(drive, entry.id, true), options);
+  return playSheets(drive, entry.id, api.fileUrl(drive, entry.id, true), options);
+}
+
+/** Whether all the levels asked for are there. */
+const complete = (sheets: SheetsInfo | undefined, upTo = Infinity) =>
+  !!sheets && sheets.levels >= Math.min(sheetLevels(sheets.base, sheets.span), upTo);
+
+/** makeSheets with a player, which may need the tab shown: it waits for that,
+ * and goes on from the levels it had if the tab was hidden on the way. */
+async function playSheets(drive: string, id: string, source: Blob | string, options: MakeOptions = {}): Promise<FileInfo | null> {
+  let info: FileInfo | null = null;
+  const work = async () => {
+    info = (await makeSheets(drive, id, source, { ...options, known: info?.sheets ?? options.known })) ?? info;
+    return info;
+  };
+  return whileShown(work, (made) => complete(made?.sheets, options.upTo), options.signal).catch(() => info);
 }
 
 /** How many levels a video of this length gets. */
@@ -294,29 +310,14 @@ export type MakeOptions = {
   exact?: boolean;
   /** After each level is saved, with the details as the server now has them. */
   onLevel?: (info: FileInfo) => void;
+  /** Read a local copy with WebCodecs, which a hidden tab can do too, rather than with a player. */
+  decode?: boolean;
   /** How much of what this call makes is done, 0 to 1: after each level, as it is saved. */
   onProgress?: (fraction: number) => void;
 };
 
-/** Draws the levels a video doesn't have yet with a hidden player, seeking from
- * frame to frame in order, and saves each as it is finished. `source` is a
- * local copy (right after uploading it) or the server's, of which the player
- * fetches only what each seek needs. Resolves to the details as the server
- * has them after the last level saved, or null if none could be.
- *
- * Not exact, a frame is the keyframe nearest its moment, when there is one
- * close enough: a seek to an exact moment fetches the video from the keyframe
- * before it, which in a video with keyframes far apart is many MB a frame. */
-export async function makeSheets(
-  drive: string,
-  id: string,
-  source: Blob | string,
-  { known, upTo = Infinity, exact: askedExact, signal, onLevel, onProgress }: MakeOptions = {},
-): Promise<FileInfo | null> {
-  const local = typeof source !== "string";
-  const going = known && known.levels > 0 ? known : undefined;
-  const exact = askedExact ?? (going ? !going.keyframes : local);
-  const url = local ? URL.createObjectURL(source) : source;
+/** Frames from a hidden player, which seeks to each. */
+async function openPlayer(url: string, local: boolean, signal?: AbortSignal): Promise<FrameSource> {
   // From the server, each frame may first have to come from Telegram.
   const wait = local ? 15_000 : 45_000;
   const newPlayer = () => {
@@ -331,12 +332,67 @@ export async function makeSheets(
     v.load();
   };
   let video = newPlayer();
+  let used = false;
+  const load = () => mediaEvent(video, "loadedmetadata", () => (video.src = url), wait, signal);
+  try {
+    await load();
+  } catch (err) {
+    closePlayer(video);
+    throw err;
+  }
+  return {
+    width: video.videoWidth,
+    height: video.videoHeight,
+    duration: video.duration,
+    // Each level goes through the video from the start again. Some browsers
+    // (decoding on the GPU, it seems) take a seek that far back as done yet
+    // keep giving frames from where they were: a whole level came out as the
+    // end of the video. So a player only ever seeks forward: a new one per
+    // level, at the cost of reading the video's index again.
+    start: async () => {
+      if (used) {
+        closePlayer(video);
+        video = newPlayer();
+        await load();
+      }
+      used = true;
+    },
+    frame: async (time) => {
+      await mediaEvent(video, "seeked", () => (video.currentTime = time), wait, signal);
+      return video;
+    },
+    failed: () => !!video.error,
+    close: () => closePlayer(video),
+  };
+}
+
+/** Draws the levels a video doesn't have yet with a hidden player (or, with
+ * `decode`, WebCodecs), from frame to frame in order, and saves each as it is finished. `source` is a
+ * local copy (right after uploading it) or the server's, of which the player
+ * fetches only what each seek needs. Resolves to the details as the server
+ * has them after the last level saved, or null if none could be.
+ *
+ * Not exact, a frame is the keyframe nearest its moment, when there is one
+ * close enough: a seek to an exact moment fetches the video from the keyframe
+ * before it, which in a video with keyframes far apart is many MB a frame. */
+export async function makeSheets(
+  drive: string,
+  id: string,
+  source: Blob | string,
+  { known, upTo = Infinity, exact: askedExact, decode = false, signal, onLevel, onProgress }: MakeOptions = {},
+): Promise<FileInfo | null> {
+  const local = typeof source !== "string";
+  const going = known && known.levels > 0 ? known : undefined;
+  const exact = askedExact ?? (going ? !going.keyframes : local);
+  const url = local ? URL.createObjectURL(source) : source;
+  let frames: FrameSource | null = null;
   let info: FileInfo | null = null;
   try {
-    await mediaEvent(video, "loadedmetadata", () => (video.src = url), wait, signal);
-    const duration = video.duration;
-    if (!Number.isFinite(duration) || duration <= 0 || !video.videoWidth || !video.videoHeight) return null;
-    let plan = going ?? newPlan(duration, video.videoWidth, video.videoHeight);
+    frames = decode && local ? await openDecoded(source, signal) : await openPlayer(url, local, signal);
+    if (!frames) return null;
+    const { duration, width, height } = frames;
+    if (!Number.isFinite(duration) || duration <= 0 || !width || !height) return null;
+    let plan = going ?? newPlan(duration, width, height);
     const target = Math.min(sheetLevels(plan.base, plan.span), upTo);
     if (plan.levels >= target) return { sheets: plan };
     const first = plan.levels;
@@ -358,16 +414,7 @@ export async function makeSheets(
     let good = plan.levels > 0;
     let missed = 0;   // in a row
     for (let level = first; level < target; level += 1) {
-      // Each level goes through the video from the start again. Some browsers
-      // (decoding on the GPU, it seems) take a seek that far back as done yet
-      // keep giving frames from where they were: a whole level came out as the
-      // end of the video. So a player only ever seeks forward: a new one per
-      // level, at the cost of reading the video's index again.
-      if (level > first) {
-        closePlayer(video);
-        video = newPlayer();
-        await mediaEvent(video, "loadedmetadata", () => (video.src = url), wait, signal);
-      }
+      await frames.start(seeks[level], plan.w, plan.h);
       const count = levelFrames(plan.base, level);
       for (let part = 0; part * PER_PART < count; part += 1) {
         const n = Math.min(PER_PART, count - part * PER_PART);
@@ -380,19 +427,20 @@ export async function makeSheets(
           const time = seeks[level][part * PER_PART + i];
           const x = (i % COLUMNS) * plan.w;
           const y = Math.floor(i / COLUMNS) * plan.h;
+          let frame: CanvasImageSource;
           try {
-            await mediaEvent(video, "seeked", () => (video.currentTime = time), wait, signal);
+            frame = await frames.frame(time);
           } catch (err) {
             // Stopped; never a frame, so not one this browser can show; the
-            // player itself failed; or Telegram is out of reach for now.
-            if (signal?.aborted || !good || video.error || (missed += 1) >= MISSES) throw err;
+            // source itself failed; or Telegram is out of reach for now.
+            if (signal?.aborted || !good || frames.failed() || (missed += 1) >= MISSES) throw err;
             ctx.drawImage(held, x, y);
             continue;
           }
           good = true;
           missed = 0;
-          ctx.drawImage(video, x, y, plan.w, plan.h);
-          heldCtx.drawImage(video, 0, 0, plan.w, plan.h);
+          ctx.drawImage(frame, x, y, plan.w, plan.h);
+          heldCtx.drawImage(frame, 0, 0, plan.w, plan.h);
         }
         const image = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/webp", 0.85));
         if (!image || signal?.aborted) return info;
@@ -407,7 +455,7 @@ export async function makeSheets(
   } catch {
     return info;   // not decodable here, a seek that never finished, or stopped
   } finally {
-    closePlayer(video);
+    frames?.close();
     if (local) URL.revokeObjectURL(url);
   }
 }
@@ -450,19 +498,71 @@ function seekTimes(plan: SheetsInfo, levels: number, keys: Keyframes | null): nu
 // One local video at a time: each decodes the whole way through.
 let localChain: Promise<unknown> = Promise.resolve();
 
+function inTurn<T>(work: () => Promise<T>): Promise<T> {
+  const job = localChain.then(work);
+  localChain = job.catch(() => null);
+  return job;
+}
+
+// The server makes previews itself of a new video that has none after a while,
+// by reading it back from Telegram. While one is waiting its turn here, or
+// being made, this tab keeps telling it not to; once the tab is closed, or the
+// browser has frozen it, the server hears no more and goes ahead.
+const CLAIM_EVERY = 45_000;   // a hidden tab's timers may be a minute late; the server allows three
+const CLAIM_MOST = 1000;      // in one request
+const claimed = new Map<string, Set<string>>();   // drive -> its videos
+let claiming: ReturnType<typeof setInterval> | undefined;
+
+function sendClaims() {
+  for (const [drive, ids] of claimed) {
+    const all = [...ids];
+    for (let i = 0; i < all.length; i += CLAIM_MOST) {
+      void api.claimSheets(drive, all.slice(i, i + CLAIM_MOST)).catch(() => undefined);
+    }
+  }
+}
+
+/** Keeps the server from making the video's sheets until the function returned is called. */
+function claim(drive: string, id: string): () => void {
+  const ids = claimed.get(drive) ?? new Set<string>();
+  claimed.set(drive, ids.add(id));
+  void serverAnswer.then((makes) => {
+    if (makes && claimed.size > 0) claiming ??= setInterval(sendClaims, CLAIM_EVERY);
+  });
+  return () => {
+    ids.delete(id);
+    if (ids.size === 0 && claimed.get(drive) === ids) claimed.delete(drive);
+    if (claimed.size === 0) {
+      clearInterval(claiming);
+      claiming = undefined;
+    }
+  };
+}
+
 /** Made from the local copy right after an upload, every level at once: the
  * file is here, so it costs nothing from Telegram. A video this browser can't
  * make them of is left to the server, when it makes them: its first levels,
  * as for any video not yet opened. */
 export async function sendSheets(drive: string, id: string, file: File): Promise<FileInfo | null> {
   if (previewKind(file.name, file.size) !== "video") return null;
-  if (!isTransportStream(file.name)) {
-    const job = localChain.then(() => makeSheets(drive, id, file));
-    localChain = job.catch(() => null);
-    const info = await job;
-    if (info) return info;
+  const release = claim(drive, id);
+  let info: FileInfo | null = null;
+  try {
+    info = await inTurn(() => makeSheets(drive, id, file, { decode: true })).catch(() => null);
+    if (complete(info?.sheets)) return info;
+    // A player can't show a transport stream. Nor, most likely, anything else
+    // WebCodecs can't, so with the tab hidden that isn't worth waiting for if
+    // the server can do it now.
+    const leave = document.hidden && canDecodeFrames() && (await serverAnswer);
+    if (!isTransportStream(file.name) && !leave) {
+      // Waits for the tab outside the line, so videos that need no player go on.
+      const play = () => inTurn(() => makeSheets(drive, id, file, { known: info?.sheets }));
+      info = await whileShown(async () => (info = (await play()) ?? info), (made) => complete(made?.sheets));
+    }
+  } finally {
+    release();
   }
-  if (!(await serverAnswer)) return null;
+  if (info || !(await serverAnswer)) return info;
   return makeSheetsOnServer(drive, id, { upTo: FIRST_LEVELS, keep: true });
 }
 

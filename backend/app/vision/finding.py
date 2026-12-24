@@ -156,12 +156,20 @@ class FaceFinder:
         self._drop()
         await self.reader.remove()
 
-    def enable(self, drive: Drive, full: bool = False) -> None:
+    def enable(self, drive: Drive, full: bool = False, folder: str | None = None) -> None:
         """Turns it on in the drive, looking through the photos themselves too
-        if `full`, and starts. Turning only that off keeps what was found."""
+        if `full`, and starts. Turning only that off keeps what was found, and
+        so does looking only in a `folder` from now on (and those in it)."""
         if not self.reader.available:
             raise Conflict("finding faces isn't set up on this server")
-        self.people.enable(drive, full)
+        before = self.people.folder(drive)
+        if folder not in (None, before) and self.store.stat(drive, folder).kind != "dir":
+            raise Conflict("not a folder")
+        self.people.enable(drive, full, folder)
+        if folder != before:   # what is queued may be elsewhere; what isn't is queued again
+            self.rough.cancel(drive)
+            self.full.cancel(drive)
+            self._drop(drive.id)
         if not full:
             self.full.cancel(drive)
         self.nudge(drive, 0)
@@ -199,12 +207,12 @@ class FaceFinder:
 
     # --- what is left to do -------------------------------------------------------
 
-    def _survey(self, drive: Drive) -> dict:
-        """`rough` and `full`: files to look at each way, the newest first, in
+    def _survey(self, drive: Drive, folder: str | None) -> dict:
+        """Of what is in `folder` (None: the whole drive), `rough` and `full`: files to look at each way, the newest first, in
         `full` those with a face in them before the others; `size`: the bytes
         of the latter; `blank`: files with no picture to look at; `total`."""
         scans, model = self.people.scans(drive), model_version()
-        items = self.gallery.items(drive)
+        items = self.gallery.within(drive, folder)
         sizes = {r["id"]: r["size"] for r in self.store.conn.execute(
             "SELECT id, size FROM nodes WHERE drive_id = ? AND kind = 'file'", (drive.id,))}
         rough, full, blank = [], [], 0
@@ -226,12 +234,19 @@ class FaceFinder:
         full.sort(key=lambda node_id: node_id not in faces)
         return {"rough": rough, "full": full, "size": sum(sizes[i] for i in full), "blank": blank, "total": len(items)}
 
+    def photos(self, drive: Drive, folder: str | None) -> dict:
+        """How many photos a full look would have to read, and their size,
+        were it to look in this folder (None: the whole drive)."""
+        s = self._survey(drive, folder)
+        return {"files": len(s["full"]), "size": s["size"]}
+
     def status(self, drive: Drive) -> dict:
         """For people: whether it is on, and how far it is. `photos` is what a
         full look has still to read, whether or not it is on."""
         enabled = self.people.enabled(drive)
-        s = self._survey(drive)
-        out = {"enabled": enabled, "full": self.people.full(drive), "total": len(self.gallery.items(drive)),
+        folder = self.people.folder(drive)
+        s = self._survey(drive, folder)
+        out = {"enabled": enabled, "full": self.people.full(drive), "folder": folder, "total": s["total"],
                "missing": 0, "blank": 0, "with_faces": 0,
                "unframed": len(self.without_frames(drive)), "photos": {"files": len(s["full"]), "size": s["size"]},
                "people": 0, "grouping": False, "job": None, "task": None, "full_job": None, "full_task": None}
@@ -245,7 +260,7 @@ class FaceFinder:
 
     def without_frames(self, drive: Drive) -> list[str]:
         """Videos with no preview, of which a thumbnail is all there is to look at, if that."""
-        return [i.id for i in self.gallery.items(drive) if i.kind == "video" and not i.sheet]
+        return [i.id for i in self.gallery.within(drive, self.people.folder(drive)) if i.kind == "video" and not i.sheet]
 
     def new_picture(self, drive: Drive, node_id: str) -> None:
         """A browser sent the file's thumbnail: it may be one nothing could be made of before."""
@@ -270,7 +285,7 @@ class FaceFinder:
         self._nudged.pop(drive.id, None)
         try:
             if self.reader.ready and self.people.enabled(drive):
-                rough = self._survey(drive)["rough"]
+                rough = self._survey(drive, self.people.folder(drive))["rough"]
                 if rough:
                     self.rough.add(drive, rough)   # and then start_full
                 else:
@@ -281,7 +296,7 @@ class FaceFinder:
     def start_full(self, drive: Drive) -> None:
         """Queues the photos still to be read whole, if that is on."""
         if self.reader.ready and self.people.full(drive):
-            photos = self._survey(drive)["full"]
+            photos = self._survey(drive, self.people.folder(drive))["full"]
             if photos:
                 self.full.add(drive, photos)
 
@@ -474,7 +489,7 @@ class FaceFinder:
 
     def wants_photo(self, drive: Drive, node_id: str) -> bool:
         return (self.reader.ready and self.people.enabled(drive) and node_id not in self._reading
-                and not self._done(node_id, full=True))
+                and not self._done(node_id, full=True) and self.people.looks_in(drive, node_id))
 
     async def photo_room(self) -> None:
         while self._bytes >= WAITING_MAX:

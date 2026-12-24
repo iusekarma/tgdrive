@@ -352,6 +352,15 @@ class PeopleTest(PeopleCase):
         self.assertFalse(People(Storage(older, self.transport, chunk_size=4096)).enabled(self.drive))
         self.assertEqual(older.execute("SELECT COUNT(*) FROM nodes").fetchone()[0], 2)
         self.assertEqual(older.execute("PRAGMA foreign_key_check").fetchall(), [])
+        # One from before looking in one folder: it goes on with the whole drive.
+        older.executescript("ALTER TABLE face_drives DROP COLUMN folder_id;")
+        older.execute("INSERT INTO face_drives (drive_id, full, created_at) VALUES (?, 1, 0)", (self.drive.id,))
+        older.commit()
+        older.close()
+        old = db.connect(path)
+        self.addCleanup(old.close)
+        people = People(Storage(old, self.transport, chunk_size=4096))
+        self.assertEqual((people.full(self.drive), people.folder(self.drive)), (True, None))
 
 
 if __name__ == "__main__":

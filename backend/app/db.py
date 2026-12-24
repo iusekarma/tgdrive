@@ -244,10 +244,13 @@ CREATE TABLE IF NOT EXISTS vectors (
 );
 
 -- Drives whose photos are looked through for faces. full: the photos
--- themselves too, not only their thumbnails.
+-- themselves too, not only their thumbnails. folder_id: only what is in this
+-- folder, at any depth. It doesn't reference it, as nothing is looked through
+-- once the folder is gone, not the whole drive.
 CREATE TABLE IF NOT EXISTS face_drives (
     drive_id   TEXT PRIMARY KEY REFERENCES drives(id) ON DELETE CASCADE,
     full       INTEGER NOT NULL DEFAULT 0,
+    folder_id  TEXT,
     created_at INTEGER NOT NULL
 );
 
@@ -434,6 +437,8 @@ def connect(path: str) -> sqlite3.Connection:
     if "imported" not in [r["name"] for r in conn.execute("PRAGMA table_info(listen_days)")]:
         # Databases from before the Namida import.
         conn.execute("ALTER TABLE listen_days ADD COLUMN imported REAL NOT NULL DEFAULT 0")
+    if "folder_id" not in [r["name"] for r in conn.execute("PRAGMA table_info(face_drives)")]:
+        conn.execute("ALTER TABLE face_drives ADD COLUMN folder_id TEXT")   # from before looking in one folder
     conn.commit()
     return conn
 
