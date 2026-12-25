@@ -424,7 +424,7 @@ def _artist_texts(a: Artist) -> tuple[str | None, ...]:
     return (a.name,)
 
 
-def _search(pool: list, q: str | None, texts: Callable, fuzzy: bool, order: Callable | None) -> list:
+def search(pool: list, q: str | None, texts: Callable, fuzzy: bool = False, order: Callable | None = None) -> list:
     """Those of `pool` with every word of `q` in their `texts`; with `fuzzy`
     something close to it will do (see fuzzy.py), and the closest come first.
     `order` is a sort key (with `fuzzy`, among those equally close)."""
@@ -454,7 +454,7 @@ def find_songs(index: Index, q: str | None = None, artist_id: str | None = None,
         pool = [index.songs[s] for s in g.songs] if g else []
     else:
         pool = list(index.songs.values())
-    return _search(pool, q, _song_texts, fuzzy, order)
+    return search(pool, q, _song_texts, fuzzy, order)
 
 
 def find_albums(index: Index, q: str | None = None, artist_id: str | None = None,
@@ -468,12 +468,12 @@ def find_albums(index: Index, q: str | None = None, artist_id: str | None = None
         pool = [index.albums[a] for a in g.albums] if g else []
     else:
         pool = list(index.albums.values())
-    return _search(pool, q, _album_texts, fuzzy, order)
+    return search(pool, q, _album_texts, fuzzy, order)
 
 
 def find_artists(index: Index, q: str | None = None, fuzzy: bool = False,
                  order: Callable | None = None) -> list[Artist]:
-    return _search(list(index.artists.values()), q, _artist_texts, fuzzy, order)
+    return search(list(index.artists.values()), q, _artist_texts, fuzzy, order)
 
 
 SONG_SORTS = {

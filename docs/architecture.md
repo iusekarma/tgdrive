@@ -135,7 +135,7 @@ requests opening a drive together then read each other's rows.)
 
 ```mermaid
 flowchart LR
-    REQ["request<br/>cookie tgdrive_session"] --> GS["get_session()<br/>Sessions.get(token)<br/>(slides idle timer)"]
+    REQ["request<br/>cookie tgdrive_session"] --> GS["get_session()<br/>Sessions.get(token)<br/>(slides idle timer,<br/>unless automatic)"]
     GS --> UV{"unlocked_vault()<br/>session.vault set?"}
     UV -- no --> L1["401 {locked: 'vault'}"]
     UV -- yes --> UD{"unlocked_drive(name)<br/>in session.drives?"}

@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, type DriveVision, type Vision, type VisionModel } from "../api";
 import { formatSize } from "../format";
 import { Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
+import { Progress, waitText } from "./work";
 
 const visionKey = ["vision"];
 const driveVisionKey = (drive: string) => ["vision", drive];
@@ -39,15 +40,6 @@ export function useContentSearch(drive: string) {
     wasBusy.current = busy;
   }, [busy, drive, queryClient]);
   return { server: server.data, here: here.data, ready, error: server.error ?? here.error };
-}
-
-export function Progress({ done, total, label }: { done: number; total: number; label: string }) {
-  const percent = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
-  return (
-    <div className="h-1.5 overflow-hidden rounded-full bg-ink/10" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-label={label}>
-      <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${percent}%` }} />
-    </div>
-  );
 }
 
 function ModelChoice({ model, chosen, current, recommended, onChoose }: {
@@ -199,7 +191,7 @@ export function ContentSearchDialog({ drive, onClose }: { drive: string; onClose
                 <div className="mt-2">
                   <Progress done={here.total - here.missing - here.blank} total={here.total - here.blank} label="Looked at" />
                   <p className="mt-2 text-[13px] text-muted">
-                    {job?.state === "paused" ? "Paused." : job?.wait ? "Waiting for Telegram." : "The rest are being looked at. You can close this."}
+                    {job?.state === "paused" ? "Paused." : job?.wait ? `${waitText(job.wait)}.` : "The rest are being looked at. You can close this."}
                   </p>
                 </div>
               )}

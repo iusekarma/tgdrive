@@ -164,6 +164,13 @@ them: exact name or name-without-extension first, then names starting with
 the first word, then the rest; folders before files. It returns up to
 `limit` results with their folder path, plus the total match count.
 
+`GET /drives/{name}/search/library` finds what else in the drive goes by those
+words: people who have a name (not those hidden), photo albums, and the music
+library's artists, albums and songs, matched as the music search is
+(`music.search`). It is apart from `search`, so files don't wait for it, and
+doesn't count what the search would find in Photos, as that opens every name in
+the drive again.
+
 **`fuzzy.py`**: with `fuzzy`, `search`, `Gallery.select` and the music library's
 `find_*` match words with `Fuzzy` instead: as typed, with a typo (one edit in
 words of 4 to 7 letters, two from 8, against the start of a word in the name), or with
@@ -730,7 +737,7 @@ server (`vision`), as vectors of different models can't be compared.
   `on_photo` with what else was learned from the read. Up to 64 MiB of them wait
   their turn. Beyond that reads of stored files wait (`photo_room`), while uploads
   go on and leave the photo to the jobs. In a video, each person is kept once.
-  With a `folder`, only what is in it, at any depth, is looked through, and
+  With `folders`, only what is in them, at any depth, is looked through, and
   passing photos too (`People.looks_in`); what was found elsewhere stays.
 - **`grouping.py`**: `group`, which puts faces together into people, with no
   database. It takes the most alike pairs first, and joins what they belong to
@@ -1130,7 +1137,9 @@ limit as Telegram, so behaviour matches.
   with a password must be unlocked on each device; `/drives/{name}/lock`
   locks it only on the caller's. `get(token)` returns `None`
   for an unknown token, and ends the session for everyone once it has been
-  idle longer than `idle_seconds`; otherwise it slides the timer forward.
+  idle longer than `idle_seconds` (infinite: never); otherwise it slides the
+  timer forward, unless the request is `automatic`: the web UI marks what it
+  asks for on its own after a minute without anyone there (`X-Tgdrive-Automatic`).
   `end()` logs every device out. `forget_drive(name)` re-locks a drive on
   every device (used after its password changes or it is deleted); `rename_drive`
   follows a rename.

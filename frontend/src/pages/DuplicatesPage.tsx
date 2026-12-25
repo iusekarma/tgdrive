@@ -1,15 +1,18 @@
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronLeft, Copy, Folder, FolderOpen, Trash2 } from "lucide-react";
+import { Copy, Folder, FolderOpen, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 
 import { api, type DuplicateGroup, type DuplicateScope, type SearchResult } from "../api";
+import { Breadcrumbs } from "../components/browserBars";
 import { HashDialog } from "../components/driveDialogs";
+import { SearchDrive } from "../components/finds";
 import { FolderDuplicates } from "../components/FolderDuplicates";
 import { Thumb } from "../components/listing";
 import { Dock, Page, Toast, Topbar } from "../components/shell";
 import { Button, ErrorNote, ICON_BUTTON, Segmented } from "../components/ui";
 import { Viewer } from "../components/viewer";
+import { Offer, useWork, WorkChip } from "../components/work";
 import { driveUrl, formatDate, formatSize, previewKind } from "../format";
 
 /** Groups shown at first, and added by each "Show more". */
@@ -72,12 +75,13 @@ function Duplicates({ drive }: { drive: string }) {
   }, [unhashed, drive, queryClient]);
 
   const job = hashes.data?.job;
-  const working = job?.state === "running" || job?.state === "waiting";
+  const unfinished = !!job && job.state !== "done";
+  const work = useWork(drive, ["hashes"], job?.state);
   const unknown = hashes.data?.twins.files ?? 0;
   const note = (
     <>
       {folder !== null && (
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border border-line px-3 py-2 text-sm">
+        <Offer>
           <p className="flex min-w-0 flex-1 basis-64 items-center gap-2">
             <Folder size={16} className="shrink-0 text-muted" aria-hidden="true" />
             <span className="min-w-0 break-words">
@@ -97,19 +101,23 @@ function Duplicates({ drive }: { drive: string }) {
           <Button size="sm" onClick={() => setParams(view === "folders" ? { view } : {})}>
             Look in whole drive
           </Button>
-        </div>
+        </Offer>
       )}
-      {(unknown > 0 || working) && (
-        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-ink/4 px-3 py-2 text-sm">
+      {(unknown > 0 || unfinished) && (
+        <Offer>
           <p className="min-w-0 flex-1 basis-64">
-            {working
-              ? "Older files are being hashed. Copies show here as they are found."
+            {unfinished
+              ? "Older files are hashed to tell which are copies. Those show here as they are found."
               : `${files(unknown)}${folder !== null ? " in the drive" : ""} could also be ${unknown === 1 ? "a copy" : "copies"}, but ${unknown === 1 ? "has" : "have"} to be hashed first to tell.`}
           </p>
-          <Button size="sm" onClick={() => setHashing(true)}>
-            {working ? "Progress" : "Hash them"}
-          </Button>
-        </div>
+          {work.length > 0 ? (
+            <WorkChip tasks={work} onDetails={() => setHashing(true)} />
+          ) : (
+            <Button size="sm" onClick={() => setHashing(true)}>
+              {unfinished ? "Details" : "Hash them"}
+            </Button>
+          )}
+        </Offer>
       )}
       <ErrorNote>{hashes.error?.message}</ErrorNote>
     </>
@@ -119,15 +127,10 @@ function Duplicates({ drive }: { drive: string }) {
     <>
       <Page>
         <Topbar>
-          <Link
-            to={driveUrl(drive, folder)}
-            className={ICON_BUTTON}
-            aria-label={`Back to ${folder !== null ? folderName : drive}`}
-            title={`Back to ${folder !== null ? folderName : drive}`}
-          >
-            <ChevronLeft size={18} aria-hidden="true" />
-          </Link>
-          <span className="min-w-0 flex-1 truncate px-1 text-[15px] font-semibold tracking-tight">Duplicate files</span>
+          <div className="flex min-w-0 flex-1">
+            <Breadcrumbs drive={drive} path={path ?? []} end="Duplicate files" />
+          </div>
+          <SearchDrive drive={drive} />
           <Segmented
             label="Show duplicates by"
             value={view}

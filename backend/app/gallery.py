@@ -104,9 +104,13 @@ class Gallery:
 
     def within(self, drive: Drive, folder_id: str | None) -> list[Item]:
         """Those of `items` in the folder, at any depth; None: all of them."""
-        if folder_id is None:
+        return self.under(drive, None if folder_id is None else [folder_id])
+
+    def under(self, drive: Drive, folder_ids: Collection[str] | None) -> list[Item]:
+        """Those of `items` in any of the folders, at any depth; None: all of them."""
+        if folder_ids is None:
             return self.items(drive)
-        folders = self._under(drive, {folder_id})
+        folders = self._under(drive, set(folder_ids))
         return [i for i in self.items(drive) if i.parent_id in folders]
 
     def _build(self, drive: Drive, hidden_folders: frozenset[str]) -> list[Item]:

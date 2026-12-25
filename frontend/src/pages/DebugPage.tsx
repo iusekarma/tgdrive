@@ -1,11 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, Copy, RefreshCw } from "lucide-react";
+import { Copy, RefreshCw } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useParams } from "react-router-dom";
 
 import { api, type DebugDetails, type DebugSlot } from "../api";
+import { Trail } from "../components/pageBars";
 import { Page, Topbar } from "../components/shell";
-import { Button, ErrorNote, ICON_BUTTON } from "../components/ui";
+import { Button, ErrorNote } from "../components/ui";
 import { useDebug, VISION_STATES } from "../debug";
 import { driveUrl, formatDateTime, formatSize, typeName } from "../format";
 
@@ -21,15 +22,17 @@ export default function DebugPage() {
     staleTime: 0,
   });
   const d = query.data;
-  const back = driveUrl(drive, d?.node.parent_id);
 
   return (
     <Page>
       <Topbar>
-        <Link to={back} className={ICON_BUTTON} aria-label="Back to folder" title="Back to folder">
-          <ChevronLeft size={18} aria-hidden="true" />
-        </Link>
-        <span className="min-w-0 truncate px-1 text-[15px] font-semibold tracking-tight">Technical details</span>
+        <Trail
+          steps={[
+            { name: drive, to: driveUrl(drive) },
+            ...(d?.node.parent_id ? [{ name: "Its folder", to: driveUrl(drive, d.node.parent_id) }] : []),
+            { name: "Technical details" },
+          ]}
+        />
         <div className="ml-auto flex items-center gap-1">
           {d && <CopyJson data={d} />}
           <Button size="sm" onClick={() => void query.refetch()} disabled={query.isFetching}>

@@ -547,7 +547,7 @@ of it.
 4. **Subsonic API (built).** A thin layer over 1–3, in
    `music/subsonic.py` (routes) and `music/access.py` (sign-ins). As built:
    - Keys and the password are managed under **Music apps** in a drive's
-     menu on the drives page (shown while the drive is open). Making a key,
+     settings. Making a key,
      showing it again and setting the password ask for the drive's password
      (or the master password); revoking and removing don't.
    - A key reads `ts` + an 8-character row id + a 32-character secret

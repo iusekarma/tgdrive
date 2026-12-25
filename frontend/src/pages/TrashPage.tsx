@@ -1,10 +1,12 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronLeft, Folder, RotateCcw, Trash2 } from "lucide-react";
+import { Folder, RotateCcw, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useParams } from "react-router-dom";
 
 import { api, type TrashEntry } from "../api";
 import { DeleteNodeDialog } from "../components/fileDialogs";
+import { SearchDrive } from "../components/finds";
+import { Trail } from "../components/pageBars";
 import { Page, Topbar } from "../components/shell";
 import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, useSubmit } from "../components/ui";
 import { driveUrl, formatDate, formatSize } from "../format";
@@ -62,11 +64,9 @@ export default function TrashPage() {
   return (
     <Page>
       <Topbar>
-        <Link to={driveUrl(drive)} className={ICON_BUTTON} aria-label={`Back to ${drive}`} title={`Back to ${drive}`}>
-          <ChevronLeft size={18} aria-hidden="true" />
-        </Link>
-        <span className="min-w-0 truncate px-1 text-[15px] font-semibold tracking-tight">Trash</span>
+        <Trail steps={[{ name: drive, to: driveUrl(drive) }, { name: "Trash" }]} />
         <div className="ml-auto flex items-center gap-1.5">
+          {chosen.length === 0 && <SearchDrive drive={drive} />}
           {chosen.length > 0 && (
             <>
               <Button size="sm" onClick={() => void restore(chosen)}>
@@ -87,8 +87,9 @@ export default function TrashPage() {
           )}
         </div>
       </Topbar>
-      <main className="mx-auto w-full max-w-5xl px-4 pb-24 pt-4 @3xl:px-8">
-        <p className="mb-4 text-sm text-muted">
+      <main className="mx-auto w-full max-w-5xl px-4 pb-24 pt-6 @3xl:px-8">
+        <h1 className="text-2xl font-semibold tracking-tight">Trash</h1>
+        <p className="mb-4 mt-1 text-sm text-muted">
           {days
             ? `Items in the trash are deleted permanently after ${days} ${days === 1 ? "day" : "days"}.`
             : "Items stay in the trash until you empty it."}{" "}

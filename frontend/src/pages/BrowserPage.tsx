@@ -10,20 +10,15 @@ import {
   HardDrive,
   Images,
   Info,
-  KeyRound,
   Copy,
-  Fingerprint,
-  Layers,
   Lock,
-  LockOpen,
   MoreHorizontal,
   Music,
-  Network,
   PanelRight,
   Pencil,
   RefreshCw,
   SearchX,
-  ShieldPlus,
+  SlidersHorizontal,
   Star,
   StarOff,
   Trash2,
@@ -35,22 +30,11 @@ import {
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { api, ApiError, type Crumb, type DriveInfo, type Entry, type FileInfo } from "../api";
+import { api, ApiError, type Crumb, type Entry, type FileInfo } from "../api";
 import { infoKey } from "../fileinfo";
-import { musicUrl } from "../music/links";
-import {
-  DeleteDriveDialog,
-  DrivePasswordDialog,
-  HashDialog,
-  RecoveryKeyDialog,
-  ReformatDialog,
-  RenameDriveDialog,
-  RewriteToast,
-  WebDavDialog,
-  type PasswordAction,
-} from "../components/driveDialogs";
-import { AddCards, AddMenu, Breadcrumbs, FilterTabs, RewriteMenuItem, SearchBox, SelectionBar, ShortcutsDialog } from "../components/browserBars";
-import { AddToAlbumDialog, hiddenKey, useHideFolder } from "../components/albums";
+import { ReformatDialog, useRewrite } from "../components/driveDialogs";
+import { AddCards, AddMenu, Breadcrumbs, downloadZip as zip, FilterTabs, RewriteMenuItem, SearchBox, SelectionBar, ShortcutsDialog } from "../components/browserBars";
+import { AddToAlbumDialog, hiddenKey, PhotosMenuItem, useHideFolder } from "../components/albums";
 import { usePeopleHere } from "../components/people";
 import { DetailsDialog, DetailsPanel } from "../components/details";
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
@@ -62,7 +46,11 @@ import { SortMenu } from "../components/SortMenu";
 import { Viewer } from "../components/viewer";
 import { Button, ErrorNote, ICON_BUTTON, TileSizeToggle, useSavedTileSize, useSavedView, ViewToggle } from "../components/ui";
 import { LinksDialog } from "../components/LinksDialog";
+import { Progress, useWork, WorkChip } from "../components/work";
 import { pickedFromInput, readDropped, useUploads, type Picked } from "../components/uploads";
+import { Finds, useFinds } from "../components/finds";
+import { SongFileItems, songsAmongQuery, useSongsAmong } from "../music/files";
+import { usePlayer } from "../music/player";
 import { category, countCategories, type Category } from "../filters";
 import { refreshSoon } from "../refresh";
 import type { RenameItem } from "../rename";
@@ -73,7 +61,7 @@ import {
 } from "../sheets";
 import { startMeasuring, useDebug } from "../debug";
 import { DEFAULT_SORT, sortByColumn, sortEntries, useSavedSort, type Sort } from "../sorting";
-import { driveUrl, duplicatesUrl, formatSize, peopleUrl, previewKind, trashUrl } from "../format";
+import { driveUrl, duplicatesUrl, formatSize, peopleUrl, previewKind, settingsUrl, trashUrl } from "../format";
 import {
   forgetThumbnails, hasNoCover, hasNoTags, hasSongInfo, inMakeLane, makeThumbnail, MAKE_PARALLEL, readSongDetails,
   regenerateThumbnail,
@@ -88,13 +76,7 @@ type Open =
   | { type: "delete"; entries: Entry[] }
   | { type: "preview"; entry: Entry }
   | { type: "details"; entry: Entry }
-  | { type: "password"; action: PasswordAction }
-  | { type: "recoveryKey"; recoveryKey: string }
-  | { type: "renameDrive" }
-  | { type: "deleteDrive" }
-  | { type: "webdav" }
   | { type: "reformat" }
-  | { type: "hashes" }
   | { type: "shortcuts" }
   | { type: "addToAlbum"; entries: Entry[] }
   | null;
@@ -142,6 +124,8 @@ const typingIn = (target: EventTarget | null) => {
 };
 
 /** A folder, search results, or (`starred`) what is starred in the drive. */
+const isAudio = (entry: Entry) => entry.kind === "file" && previewKind(entry.name, entry.size) === "audio";
+
 export default function BrowserPage({ starred = false }: { starred?: boolean }) {
   const { drive = "", folderId } = useParams();
   const parent = folderId ?? null;
@@ -201,6 +185,15 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     return () => clearTimeout(timer);
   }, [typed, query, wide, setParams]);
   const searching = query !== "";
+  // Sent here to search, by a page without a search box. Only once: Back finds the page as it was.
+  const toSearch = (location.state as { search?: boolean } | null)?.search === true;
+  useEffect(() => {
+    if (!toSearch) return;
+    navigate({ search: location.search }, { replace: true, state: null });
+    setSearchOpen(true);
+    requestAnimationFrame(() => searchInput.current?.focus());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [toSearch]);
   /** Items from all over the drive stand in for the folder: search results, or what is starred. */
   const gathered = searching || starred;
   useEffect(() => {
@@ -217,6 +210,8 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     enabled: searching,
     placeholderData: keepPreviousData,
   });
+  // A search of the whole drive looks through people, photo albums and music too.
+  const library = useFinds(drive, query, fuzzy, searching && scope === null);
   // Under "nodes" too, so starring, renaming or moving anything refreshes it.
   const starredList = useQuery({
     queryKey: ["nodes", drive, "starred"],
@@ -229,22 +224,13 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   const hideFolder = useHideFolder(drive);
   // Older-format pieces left in the drive. New uploads are all in the current
   // format, so once none are left (and no rewrite is unfinished) the rewrite
-  // options are hidden. RewriteToast keeps this fresh while a rewrite runs.
-  const reformat = useQuery({ queryKey: ["reformat", drive], queryFn: () => api.reformat(drive) });
-  const reformatJob = reformat.data?.job;
-  const hasLegacy = (reformat.data?.legacy ?? 0) > 0 || (!!reformatJob && reformatJob.state !== "done");
+  // options are hidden.
+  const older = useRewrite(drive);
+  const hasLegacy = older.legacy > 0 || older.unfinished;
+  const rewriteWork = useWork(drive, ["reformat"], older.job?.state);
   const info = drives.data?.find((d) => d.name === drive);
   const status = listing.error instanceof ApiError ? listing.error.status : null;
   const driveLocked = listing.error instanceof ApiError && listing.error.locked === "drive";
-
-  // The drive was locked elsewhere or timed out: ask for its password, then come back here.
-  // (A locked vault is handled above the router, by the login screen.)
-  const settled = !listing.isFetching;
-  useEffect(() => {
-    if (driveLocked && settled) {
-      navigate("/", { replace: true, state: { unlock: drive, from: location.pathname } });
-    }
-  }, [driveLocked, settled, drive, location.pathname, navigate]);
 
   // Uploads left unfinished (a closed tab, a reload) show up once the drive opens, to resume or discard.
   const opened = listing.isSuccess;
@@ -252,16 +238,6 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   useEffect(() => {
     if (opened) adopt(drive);
   }, [opened, drive, adopt]);
-
-  // Navigation is a transition: dropping the old name's cache any sooner would refetch it under that name.
-  const renamedFrom = useRef<string | null>(null);
-  useEffect(() => {
-    const old = renamedFrom.current;
-    if (old === null || old === drive) return;
-    renamedFrom.current = null;
-    queryClient.removeQueries({ queryKey: ["nodes", old] });
-    forgetThumbnails(old);
-  }, [drive, queryClient]);
 
   // Making a folder's thumbnails or video previews, or reading its songs' tags, a few files at a time. Leaving the folder stops it.
   // `progress` is files finished plus how far along those being worked on are, out of `total`.
@@ -368,9 +344,23 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     }
   };
 
-  /** What clicking it does, without the click: folders open, files preview or download. */
+  // Songs in the music library play in the player, and the ones after them here follow. The viewer plays any others.
+  const player = usePlayer();
+  const audioIds = useMemo(() => entries.filter(isAudio).map((e) => e.id), [entries]);
+  useSongsAmong(drive, audioIds);   // known by the time one is clicked
+  async function playFile(entry: Entry) {
+    const songs = await queryClient.ensureQueryData(songsAmongQuery(drive, audioIds)).catch(() => null);
+    const list = audioIds.flatMap((id) => songs?.get(id) ?? []);
+    const at = list.findIndex((s) => s.id === entry.id);
+    if (at < 0) return setOpen({ type: "preview", entry });
+    const name = searching ? `search “${query}”` : starred ? "starred files" : `folder ${crumbs.at(-1)?.name ?? drive}`;
+    player.play(drive, list, at, name);
+  }
+
+  /** What clicking it does, without the click: folders open, songs play, files preview or download. */
   function openEntry(entry: Entry) {
     if (entry.kind === "dir") navigate(driveUrl(drive, entry.id));
+    else if (isAudio(entry)) void playFile(entry);
     else if (previewKind(entry.name, entry.size)) setOpen({ type: "preview", entry });
     else {
       const link = document.createElement("a");
@@ -549,14 +539,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   async function downloadZip(items: Entry[]) {
     setNotice(null);
     try {
-      const { url } = await api.createZip(
-        drive,
-        items.map((e) => e.id),
-        crumbs.length ? crumbs[crumbs.length - 1].name : drive,
-      );
-      const link = document.createElement("a");
-      link.href = url;
-      link.click();
+      await zip(drive, items, crumbs.length ? crumbs[crumbs.length - 1].name : drive);
     } catch (err) {
       setNotice(err instanceof ApiError ? err.message : "The zip couldn't be started.");
     }
@@ -891,8 +874,8 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   // Only the server's word since they were asked for counts, so a rewrite that
   // has just been started isn't taken for one that's over.
   const waitingVideos = useWaitingForRewrite(drive);
-  const rewriting = !!reformatJob && reformatJob.state !== "done";
-  const rewriteSettled = !reformat.isFetching && reformat.dataUpdatedAt > (waitingVideos?.since ?? 0);
+  const rewriting = older.unfinished;
+  const rewriteSettled = !older.fetching && older.updatedAt > (waitingVideos?.since ?? 0);
   const afterRewrite = useRef<{ run: AbortController; waiting: Waiting } | null>(null);
   useEffect(() => {
     if (!waitingVideos || rewriting || !rewriteSettled || making) return;
@@ -950,6 +933,13 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
           };
           return (
             <>
+              {isAudio(entry) && <SongFileItems drive={drive} id={entry.id} close={closeMenu} />}
+              {isAudio(entry) && (
+                <MenuItem onSelect={pick({ type: "preview", entry })}>
+                  <Eye size={16} />
+                  Open in viewer
+                </MenuItem>
+              )}
               {entry.kind === "file" && (
                 <a
                   role="menuitem"
@@ -984,6 +974,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                   Find duplicates here
                 </MenuItem>
               )}
+              {entry.kind === "dir" && <PhotosMenuItem drive={drive} folder={entry.id} close={closeMenu} />}
               {entry.kind === "dir" && people && (
                 <MenuItem onSelect={() => (closeMenu(), navigate(peopleUrl(drive, entry.id)))}>
                   <Users size={16} />
@@ -1120,7 +1111,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     cursor,
     claimClick,
     onToggle: toggle,
-    onPreview: (entry) => setOpen({ type: "preview", entry }),
+    onPreview: openEntry,
     locationOf: (entry) => (locations.has(entry.id) ? where(drive, locations.get(entry.id) ?? []) : null),
     menu: itemMenu,
     onStar: (entry, on) => void setStar([entry], on),
@@ -1133,7 +1124,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
 
   function driveMenu() {
     return (
-      <Menu label="Drive settings">
+      <Menu label="Drive menu">
         {(closeMenu) => {
           const pick = (next: Open) => () => {
             closeMenu();
@@ -1152,27 +1143,10 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                   Lock drive
                 </MenuItem>
               )}
-              <MenuItem onSelect={pick({ type: "renameDrive" })}>
-                <Pencil size={16} />
-                Rename drive
+              <MenuItem onSelect={() => (closeMenu(), navigate(settingsUrl(drive)))}>
+                <SlidersHorizontal size={16} />
+                Settings
               </MenuItem>
-              {info?.protected ? (
-                <>
-                  <MenuItem onSelect={pick({ type: "password", action: "change" })}>
-                    <KeyRound size={16} />
-                    Change password
-                  </MenuItem>
-                  <MenuItem onSelect={pick({ type: "password", action: "remove" })}>
-                    <LockOpen size={16} />
-                    Remove password
-                  </MenuItem>
-                </>
-              ) : (
-                <MenuItem onSelect={pick({ type: "password", action: "add" })}>
-                  <ShieldPlus size={16} />
-                  Add a password
-                </MenuItem>
-              )}
               <MenuItem
                 onSelect={() => {
                   closeMenu();
@@ -1182,16 +1156,6 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                 <Trash2 size={16} />
                 Trash
               </MenuItem>
-              <MenuItem onSelect={pick({ type: "webdav" })}>
-                <Network size={16} />
-                WebDAV access
-              </MenuItem>
-              {hasLegacy && (
-                <MenuItem onSelect={pick({ type: "reformat" })}>
-                  <Layers size={16} />
-                  Storage format
-                </MenuItem>
-              )}
               <MenuItem
                 onSelect={() => {
                   closeMenu();
@@ -1201,18 +1165,9 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                 <Copy size={16} />
                 Duplicate files
               </MenuItem>
-              <MenuItem onSelect={pick({ type: "hashes" })}>
-                <Fingerprint size={16} />
-                File hashes
-              </MenuItem>
               <MenuItem onSelect={pick({ type: "shortcuts" })}>
                 <CircleHelp size={16} />
                 Keyboard shortcuts
-              </MenuItem>
-              <MenuDivider />
-              <MenuItem danger onSelect={pick({ type: "deleteDrive" })}>
-                <Trash2 size={16} />
-                Delete drive
               </MenuItem>
             </>
           );
@@ -1226,7 +1181,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
       <Page>
         <Topbar>
           <div className={`flex min-w-0 flex-1 ${searchOpen || typed ? "@max-2xl:hidden" : ""}`}>
-            <Breadcrumbs drive={drive} path={crumbs} />
+            <Breadcrumbs drive={drive} path={crumbs} end={starred ? "Starred" : undefined} />
           </div>
           <SearchBox
             label={`Search ${searched}`}
@@ -1255,9 +1210,6 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
               <Lock size={17} aria-hidden="true" />
             </button>
           )}
-          <Link to={musicUrl(drive)} aria-label="Music" title="Music" className={`${ICON_BUTTON} @max-2xl:hidden`}>
-            <Music size={17} aria-hidden="true" />
-          </Link>
           <button
             type="button"
             aria-pressed={showDetails}
@@ -1300,8 +1252,10 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                       : search.error
                         ? ""
                         : search.data && search.data.total > search.data.results.length
-                          ? `The best ${search.data.results.length} of ${search.data.total} matches in ${searched}`
-                          : `${search.data?.total ?? 0} ${search.data?.total === 1 ? "match" : "matches"} in ${searched}`
+                          ? `The best ${search.data.results.length} of ${search.data.total} files and folders in ${searched}`
+                          : search.data?.total
+                            ? `${search.data.total} ${search.data.total === 1 ? "file or folder" : "files and folders"} in ${searched}`
+                            : `No files or folders by that name in ${searched}`
                     : (starred ? starredList.data : listing.data)
                       ? summary
                       : "Loading…"}
@@ -1351,6 +1305,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                     Read details of {unreadSongs.length.toLocaleString()} {unreadSongs.length === 1 ? "song" : "songs"}
                   </button>
                 )}
+                <WorkChip tasks={rewriteWork} onDetails={() => setOpen({ type: "reformat" })} />
                 {!gathered && (!making || parent !== null) && (
                   <Menu label="More for this folder" trigger={<MoreHorizontal size={16} />} buttonClass={`${ICON_BUTTON} !h-7 !w-7`} width="w-72">
                     {(close) => (
@@ -1361,6 +1316,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                               <Copy size={16} />
                               Find duplicates here
                             </MenuItem>
+                            <PhotosMenuItem drive={drive} folder={parent} close={close} />
                             {people && (
                               <MenuItem onSelect={() => (close(), navigate(peopleUrl(drive, parent)))}>
                                 <Users size={16} />
@@ -1449,6 +1405,10 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
 
           {(searching ? search.isPending : starred ? starredList.isPending : listing.isPending) && <ListingSkeleton />}
 
+          {library.error && !search.error && <ErrorNote>{library.error.message}</ErrorNote>}
+          {library.finds && <Finds drive={drive} q={query} fuzzy={fuzzy} finds={library.finds} />}
+          {library.any && everything.length > 0 && <h2 className="mt-6 text-[13px] font-semibold text-muted">Files and folders</h2>}
+
           {everything.length > 0 && (
             <div className="sticky top-14 z-20 -mx-4 mt-3 flex h-12 items-center gap-2 bg-paper px-4 @3xl:-mx-8 @3xl:px-8">
               <FilterTabs
@@ -1473,7 +1433,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
             </div>
           )}
 
-          {searching && search.data && !stale && entries.length === 0 && (
+          {searching && search.data && !stale && !library.stale && !library.any && entries.length === 0 && (
             <Empty icon={<SearchX size={20} aria-hidden="true" />} title="No matches">
               Nothing in {searched} has a name {fuzzy ? "close to" : "matching"} “{query}”.
               {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
@@ -1506,7 +1466,6 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
         </main>
 
         <Dock>
-          <RewriteToast drive={drive} onDetails={() => setOpen({ type: "reformat" })} />
           {notice && (
             <Toast>
               <span className="min-w-0">{notice}</span>
@@ -1552,15 +1511,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                 {making.total ? `${making.what}, ${making.done} of ${making.total}` : making.what}
               </span>
               {making.total > 0 && (
-                <span
-                  className="hidden h-1 w-28 shrink-0 overflow-hidden rounded-full bg-ink/10 @lg:block"
-                  aria-hidden="true"
-                >
-                  <span
-                    className="block h-full rounded-full bg-accent transition-[width]"
-                    style={{ width: `${(making.progress / making.total) * 100}%` }}
-                  />
-                </span>
+                <Progress done={making.progress} total={making.total} label={making.what} className="hidden w-28 shrink-0 @lg:block" />
               )}
               <Button size="sm" onClick={stopMakingThumbnails}>
                 Stop
@@ -1730,57 +1681,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
       {open?.type === "details" && (
         <DetailsDialog drive={drive} entry={open.entry} path={pathOf(open.entry)} onClose={close} />
       )}
-      {open?.type === "password" && (
-        <DrivePasswordDialog
-          drive={drive}
-          action={open.action}
-          onClose={close}
-          onDone={(recoveryKey) => {
-            void queryClient.invalidateQueries({ queryKey: ["drives"] });
-            if (recoveryKey) setOpen({ type: "recoveryKey", recoveryKey });
-            else close();
-          }}
-        />
-      )}
-      {open?.type === "recoveryKey" && (
-        <RecoveryKeyDialog
-          title={`Save the recovery key for ${drive}`}
-          recoveryKey={open.recoveryKey}
-          action="Done"
-          onDone={close}
-        >
-          If you forget this drive's password, this key is the only way back into it.
-        </RecoveryKeyDialog>
-      )}
-      {open?.type === "renameDrive" && (
-        <RenameDriveDialog
-          drive={drive}
-          onClose={close}
-          onRenamed={(name) => {
-            uploads.renameDrive(drive, name);
-            // The list shows the new name straight away; the old name's cache goes once the page has moved.
-            queryClient.setQueryData<DriveInfo[]>(["drives"], (list) =>
-              list?.map((d) => (d.name === drive ? { ...d, name } : d)),
-            );
-            renamedFrom.current = drive;
-            navigate(`${driveUrl(name, parent)}${location.search}`, { replace: true });
-            close();
-          }}
-        />
-      )}
-      {open?.type === "webdav" && (
-        <WebDavDialog
-          drive={drive}
-          isProtected={info?.protected ?? true}
-          onClose={close}
-          onChanged={() => void queryClient.invalidateQueries({ queryKey: ["drives"] })}
-        />
-      )}
-      {open?.type === "hashes" && <HashDialog drive={drive} onClose={close} />}
       {open?.type === "reformat" && <ReformatDialog drive={drive} onClose={close} />}
-      {open?.type === "deleteDrive" && (
-        <DeleteDriveDialog drive={drive} isProtected={info?.protected ?? true} onClose={close} onDeleted={leaveDrive} />
-      )}
       {open?.type === "shortcuts" && <ShortcutsDialog onClose={close} />}
     </>
   );

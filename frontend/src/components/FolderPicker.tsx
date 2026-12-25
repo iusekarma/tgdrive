@@ -1,9 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
-import { ChevronRight, Folder, FolderPlus } from "lucide-react";
+import { ChevronRight, Folder, FolderPlus, X } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { api } from "../api";
-import { arrowKeys, Button, useListFocus } from "./ui";
+import { arrowKeys, Button, ICON_BUTTON, useListFocus } from "./ui";
 
 /** The top of the drive, which has no id. */
 export const ROOT = "";
@@ -15,6 +15,26 @@ export function FolderName({ drive, id }: { drive: string; id: string }) {
   if (listing.error) return <span className="text-danger">A folder that no longer exists</span>;
   if (!listing.data) return <span className="text-muted">Loading…</span>;
   return <span>{listing.data.path.map((c) => c.name).join(" / ")}</span>;
+}
+
+/** The folders chosen, each with a button to take it out. */
+export function FolderList({ drive, folders, onChange }: { drive: string; folders: string[]; onChange: (folders: string[]) => void }) {
+  if (folders.length === 0) return null;
+  return (
+    <ul className="divide-y divide-line rounded-xl border border-line">
+      {folders.map((id) => (
+        <li key={id} className="flex items-center gap-2.5 py-1.5 pl-3 pr-1.5 text-sm">
+          <Folder size={16} className="shrink-0 fill-current text-muted" aria-hidden="true" />
+          <span className="min-w-0 flex-1 truncate">
+            <FolderName drive={drive} id={id} />
+          </span>
+          <button type="button" aria-label="Remove this folder" title="Remove" onClick={() => onChange(folders.filter((f) => f !== id))} className={ICON_BUTTON}>
+            <X size={15} aria-hidden="true" />
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 /** Walks the drive's folders to pick one that isn't `chosen`. `label`: what

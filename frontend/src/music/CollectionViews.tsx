@@ -9,7 +9,7 @@ import { Button, Dialog, DialogActions, ErrorNote, Field, ICON_BUTTON, useSubmit
 import { formatDate, formatDuration } from "../format";
 import { musicUrl, playlistUrl, queueUrl } from "./links";
 import { useRefreshMarks } from "./marks";
-import { AlbumTile, ArtistTile, Back, Empty, Grid, Heading, Hero, HERO_ART, More, Mosaic, PlayButtons, plural } from "./pieces";
+import { AlbumTile, ArtistTile, Empty, Grid, Heading, Hero, HERO_ART, More, Mosaic, PlayButtons, plural } from "./pieces";
 import { usePlayer } from "./player";
 import { describeRules, SmartPlaylistDialog } from "./SmartDialog";
 import { SongList } from "./SongList";
@@ -205,7 +205,6 @@ export function PlaylistView({ drive, id }: { drive: string; id: string }) {
 
   return (
     <>
-      <Back to={musicUrl(drive, "playlists")}>Playlists</Back>
       <Hero
         art={<Mosaic drive={drive} covers={p.covers} className={HERO_ART} rounded="rounded-2xl" />}
         eyebrow={isSmart ? "Smart playlist" : "Playlist"}
@@ -303,7 +302,6 @@ export function FavouritesView({ drive }: { drive: string }) {
   const duration = songs.reduce((n, s) => n + (s.duration ?? 0), 0);
   return (
     <>
-      <Back to={musicUrl(drive, "playlists")}>Playlists</Back>
       <Hero
         art={
           <span className={`flex items-center justify-center rounded-2xl bg-accent/12 ${HERO_ART}`}>
@@ -461,7 +459,6 @@ export function QueueView({ drive, id }: { drive: string; id: string }) {
   const q = queue.data;
   return (
     <>
-      <Back to={musicUrl(drive, "queues")}>Queues</Back>
       <Hero
         art={<Mosaic drive={drive} covers={q.covers} className={HERO_ART} rounded="rounded-2xl" />}
         eyebrow={q.current ? "Current queue" : "Queue"}

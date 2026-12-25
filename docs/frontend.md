@@ -51,6 +51,7 @@ invalidation refreshes everything affected:
 | `["vault"]` | `GET /vault` (set up? unlocked?) | Login, logout, and any response saying `locked: "vault"` |
 | `["drives"]` | `GET /drives` | Drives created, renamed, deleted, locked, password changed |
 | `["nodes", drive, parent]` | One folder listing | Any change in that drive (`["nodes", drive]` prefix) |
+| `["nodes", drive, "search-library", q, fuzzy, limit]` | `GET /search/library`: people, albums and music a search of the whole drive finds | As the results below |
 | `["nodes", drive, "search", q, scope, fuzzy]` | Search results | Same prefix, so results refresh with the folder |
 | `["nodes", drive, "gallery", kind, album, folder, person, starred, oldestFirst, q, fuzzy, byContent, like]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
 | `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
@@ -136,6 +137,63 @@ from `lg` up, fixed over the foot of the window below it. It sets
 `data-player` on `<html>`, which sets `--player` (its height, for what is
 fixed over the window's foot: the uploads panel, the queue) and, below
 `lg`, `--player-over` (the room the page and the dock leave for it).
+
+## components/pageBars.tsx
+
+What says where you are, the same on every page in a drive. `Trail` is the way to
+the page in the top bar (drive › Photos › People › Anna): the steps in
+between fold into a menu, and a narrow bar has only the last, with an arrow up.
+`Breadcrumbs` (files), `Bar` (photos) and the music page give it their steps.
+The page's own title is the `<h1>` below, never repeated in the bar. `TabRow` is
+the row of tabs under it, which sticks and holds the page's controls at its end;
+it stays on an album's, a person's or an artist's page too, with the tab they are
+under on. `ShowMenu` holds those controls where there is no room for them.
+
+Shared by them all too: `OrderMenu` (`components/SortMenu.tsx`), what a list is
+sorted by; `SelectionFrame` and `BarButton` (`components/browserBars.tsx`), the
+bar while something is selected, with `SelectionBar` in it for files, in Photos as
+well; and `DriveGate`, below.
+
+## activity.ts
+
+`away()`: no pointer, key or touch for a minute, and no song or upload going
+(`noteActivity`). `api.ts` then marks its requests `X-Tgdrive-Automatic`, so a tab
+left open doesn't put off the server's idle lock.
+
+## Links between Files, Photos and Music
+
+- A song in Files that is in the music library plays in the player, and the songs
+  after it in the list follow (`playFile`); any other audio opens in the viewer. Its menu has Play
+  next, Add to queue, Go to album, Go to its artists (`SongFileItems` in `music/files.tsx`)
+  and Open in viewer. `useSongsAmong` asks which files are songs (`POST /music/songs/among`).
+- A song's Details link its artists, album and genres to the music pages.
+- A folder with photos or videos right in it has **View in Photos** (`PhotosMenuItem`).
+
+## components/work.tsx
+
+What the server is working on, shown the same way everywhere. The shell asks for
+`GET /api/tasks` every 5 seconds, every 2 while something is going on
+(`useTasks("calm")`), and everything else reads that:
+
+- `TaskCount` in the sidebar: how many are going on, or in red how many failed or
+  stopped themselves (`taskCounts`; what waits to be sent on its own isn't counted).
+- `WorkChip`, in the line of a fixed height under a page's title, so it moves nothing:
+  what is being done for that page and how far it is. It opens to each task's row,
+  its buttons, the page's dialog about it (`onDetails`) and the Tasks page.
+  `useWork(drive, kinds, known)` picks a page's tasks: rewriting in Files, dates,
+  the look for searching by content and its model in Photos, faces in People, tags in
+  Music, hashes in Duplicates. It has the page's own query about the job asked
+  again when the task changes, and the other way round.
+- `TaskRow`, on the Tasks page and in the chip's menu; `Progress`, the bar;
+  `JobProgress`, how far a job is in the dialog that starts it; `waitText`, why it waits.
+- `Offer`: something about the page to know or start, like reading songs' tags.
+
+## components/DriveGate.tsx
+
+Around every route of a drive. When a request is refused because the drive is
+locked, `api.ts` has the list of drives fetched again; once that says so,
+`DriveGate` goes to the drives page with its password dialog open, and back to
+the same page (its search included) once unlocked.
 
 ## components/menu.tsx
 
@@ -385,20 +443,30 @@ server), and `driveUrl(drive, folderId)`.
 
 The home page: every drive as cards or a list, with a lock dial showing
 whether it is unlocked. Opening a locked drive shows `UnlockDialog`.
-A drive's menu offers lock, rename, add/change/remove password, WebDAV
-access, **Music apps** (while the drive is open: `MusicAppsDialog`), and
-delete; drives with WebDAV on carry a tag.
+An open drive's menu offers lock and its **Settings**; a locked one's, what
+can be done without opening it: change or remove its password, WebDAV access,
+and delete. Drives with WebDAV on carry a tag.
 
-If `BrowserPage` finds its drive locked (session idle, locked elsewhere), it
+When a drive turns out to be locked (session idle, locked elsewhere), `DriveGate`
 navigates here with `state: { unlock, from }`. The page opens the unlock
-dialog straight away and returns to the folder afterwards. The sidebar uses
+dialog straight away and returns to the page afterwards. The sidebar uses
 the same way in: `{ unlock }` for a locked drive, `{ create: true }` for its
 create button.
+
+## pages/SettingsPage.tsx
+
+`/d/:drive/settings`, **Settings** under the drive in the sidebar and in its menu:
+everything that can be set for a drive, in sections (Photos, Music, Files, Drive).
+Each `Setting` says how it is now and has the button that changes it, which opens
+the same dialog as the page it is about (`FacesDialog`, `ContentSearchDialog`,
+`LibraryDialog`, …), or goes there. It reads the same queries as those pages, so
+both stay right, and its `WorkChip` shows all the drive's jobs. Renaming the drive
+moves to its new address.
 
 ## pages/TasksPage.tsx
 
 `/tasks`, linked from the sidebar: every task in one list
-(`GET /api/tasks`, polled every second), those going on first, then those
+(`GET /api/tasks`, polled every second here; see `components/work.tsx`), those going on first, then those
 that stopped. Each row shows the task's kind, drive, state, progress and
 speed, and a button for each action the server says it takes
 (`POST /api/tasks/action`). **Pause background work** in the top bar
@@ -407,7 +475,7 @@ Tasks in locked drives are only counted.
 
 ## pages/DuplicatesPage.tsx
 
-`/d/:drive/duplicates`, from **Duplicate files** in the drive's menu: files
+`/d/:drive/duplicates`, from **Duplicate files** in the drive's menu and its settings: files
 with the same contents, in groups (`["nodes", drive, "duplicates", limit]`, so
 any change to the drive's files refreshes it). Copies are selected one by one,
 or all but the oldest or newest of each group shown, or only the extras in the
@@ -475,9 +543,11 @@ A click opens the viewer over everything loaded, with Star (`s`) and Move to
 trash (Delete) for the file on screen (`onStar`, `onTrash`, passed by the gallery
 and the file browser); trashing steps to the next file, and the Undo shows once the
 viewer closes; with something selected,
-or Ctrl or Shift held, it selects instead. The selection can go into an
-album, out of the open one, be starred, shown in its folder, made the
-album's cover, or moved to the trash. `AddToAlbumDialog` makes a new album
+or Ctrl or Shift held, it selects instead. The selection can be downloaded,
+renamed (F2), moved, moved to the trash (Delete) or deleted for good
+(Shift+Delete) as in the file browser, go into an album, out of the open one, be
+starred, shown in its folder, or made the album's cover. However narrow the page,
+a row holds at least 2 to 5 photos, by the tile size chosen, and 2 folders or albums. `AddToAlbumDialog` makes a new album
 or picks one; the file browser's selection menu offers it too, when
 anything selected is a photo or video.
 
@@ -516,7 +586,13 @@ The file browser for one drive and folder.
   each match's folder path. A search covers the open folder and everything
   below it (`scope`); the button beside the match count widens it to the
   whole drive (`?in=drive`), until the search is cleared or another folder
-  opened. `/` focuses the box. The ≈ button in `SearchBox` turns on fuzzy search
+  opened. `/` focuses the box. A search of the whole drive also shows, above the
+  files, the people, photo albums, artists, albums and songs it finds, and the
+  way to the same search in Photos (`Finds` in `components/finds.tsx`): a few of
+  each, then all of them, in Music for music. Photos and Music offer that search with
+  what was typed (`SearchAll`); pages without a search box (People, Duplicate files,
+  Trash, Settings) have a button to it in the top bar (`SearchDrive`, which sends
+  `{search: true}` as the location's state). The ≈ button in `SearchBox` turns on fuzzy search
   (`fuzzy=true`; matching is the server's, see `fuzzy.py`), one choice for the
   file, Photos and Music boxes, kept in `localStorage` (`tgdrive.fuzzySearch`, `useFuzzySearch`).
 - **Starred** (`/d/:drive/starred`, `<BrowserPage starred />`): what is
@@ -537,7 +613,7 @@ The file browser for one drive and folder.
   from the selection. Arrows move it (Up/Down by a whole row in the grid, to
   keeping to the column: `rowAway`), as do Home/End and
   PageUp/PageDown; Shift extends the selection from the anchor. Enter opens
-  the highlighted item (`openEntry`: folder, preview or download), Space
+  the highlighted item (`openEntry`: folder, song, preview or download), Space
   selects it, Backspace or Alt+↑ goes up a folder, and typing letters jumps
   to the next name starting with them (repeating one letter cycles). Delete
   and F2 act on the highlighted item when nothing is selected. Back in a
@@ -554,7 +630,7 @@ The file browser for one drive and folder.
   the folder being shown.
 - **Drag and drop**: files and folders dropped anywhere in the window go to
   `uploads.enqueue` for the current folder.
-- **Opening**: folders navigate; previewable files open the `Viewer`;
+- **Opening**: folders navigate; songs in the music library play; other previewable files open the `Viewer`;
   others download.
 - **Starring the folder**: the star beside the open folder's name, filled
   when it is starred (`starred` from `GET /nodes`).
@@ -583,14 +659,12 @@ The file browser for one drive and folder.
   ids]` as the menu opens, so a file rewritten since, by a rewrite or by
   being read, drops it), and only while the drive has old-format pieces or
   an unfinished rewrite (`["reformat", drive]`), as does **Storage format**
-  in the drive's menu: new uploads are all in the current format, so once
+  in the drive's settings: new uploads are all in the current format, so once
   the old ones are rewritten they go away.
-- **Rewrite in progress**: `RewriteToast` sits in the browser's dock while
-  the drive's rewrite runs or is paused, wherever it was started: pieces
-  done of the total, a progress bar, **Details** (opens `ReformatDialog`),
-  **Pause** / **Resume** and **Stop**. It reads `["reformat", drive]` when
-  the drive opens and on focus, every two seconds while the rewrite runs,
-  and refreshes the `["chunks", drive]` counts when it ends.
+- **Rewrite in progress**: the `WorkChip` under the title, wherever it was
+  started; **Details** opens `ReformatDialog`. `useRewrite` reads
+  `["reformat", drive]` when the drive opens and on focus, every two seconds
+  while the rewrite runs, and refreshes the `["chunks", drive]` counts when it ends.
 
 One person's photos (`/photos/people/:personId`) are this page too, with the
 person's actions, and **Not _name_** for the selection.
@@ -603,13 +677,18 @@ side); the choice is remembered in the browser. **People here** in a folder's
 menu, in the drive or in Photos, opens it for that folder and those in it
 (`/photos/folders/:folderId/people`, and `/:personId` for their photos there). Anyone without a name can be
 given one there. Several can be selected, as photos are, and given one name or
-merged into someone there is (**Same person…**). What it shares is in `components/people.tsx`:
+merged into someone there is (**Same person…**). With
+`?show=faces` it lists every face found instead, and with `?show=loose` those of
+no one yet (`useFoundFaces` in `components/foundFaces.tsx`), to open the photo or
+say whose they are. **Select all** there, and **Everyone here is…** on a
+folder's page, fetch every face rather than only those loaded, and leave out
+those already named or marked as no one; the selection bar can add them. What it shares is in `components/people.tsx`:
 `useFaces` (how far finding them is), `FacesDialog` (setting it up, for the
-whole drive or one folder, and later the progress), `WhoDialog` (a name, or someone there is, the closest match first by
+whole drive or some folders, and later the progress), `WhoDialog` (a name, or someone there is, the closest match first by
 `GET /people/likeness`; choosing
 someone for a whole person merges the two, after asking) and `FilePeople`, the
 faces in one file, which the details show for photos and videos. The tabs and
-title bar are in `components/galleryBars.tsx`. The **People** tab is left out
+top bar are in `components/galleryBars.tsx`. The **People** tab is left out
 where `TGDRIVE_VISION` is off.
 
 ## music/ and pages/MusicPage.tsx
@@ -723,14 +802,13 @@ A drive's music library (see [music.md](music.md) for the plan).
   from Telegram per song).
 - **`Cover.tsx`**: a song's thumbnail as a cover, through `thumbs.ts`.
 - **`pages/MusicPage.tsx`**: `/d/:drive/music` with tabs for home (the
-  default), albums, artists, songs, genres, playlists, queues, history and
-  stats (songs also sort by most played, last played and first played);
+  default), albums, artists, songs and playlists, and genres, queues, history and
+  stats under **More** (songs also sort by most played, last played and first played);
   `/albums/:id`, `/artists/:id`, `/genres/:name`, `/playlists/:id`,
   `/queues/:id`, `/mixes/:id`, `/year/:year`, `/favourites`; `?q=` searches. Albums and artists have a heart, albums a
   rating. Long lists page in 300 at a time as they
-  scroll. Without a library it offers to set one up; a locked drive asks to
-  be unlocked. A banner shows songs still without tags, or the reading in
-  progress, with pause and resume.
+  scroll. Without a library it offers to set one up. An `Offer` shows songs still without tags, to read them, and a
+  `WorkChip` how far the reading is.
 
 ## components/Sidebar.tsx
 
@@ -738,10 +816,15 @@ On every page, as part of `Shell`: every drive, with the folder tree of
 unlocked drives, then **Lock tgdrive** and the settings (appearance, master
 password) at the foot. It collapses to a rail of icons (`tgdrive.rail`). Folders load
 lazily (`["nodes", drive, id]`, only when expanded), sharing the cache with
-the main listing. Nothing opens on its own: only the arrows expand folders,
-and the locate button beside "Drives" (shown inside a folder) opens the tree down
-to the folder being viewed and scrolls it into view.
-An open drive's first row is **Music**, its music library.
+the main listing. Above its folders an open drive has its parts: **Files** (the
+top of the drive), **Photos**, **Music**, **Starred**, **Trash** and **Settings**; the rail shows
+their icons under the drive the page is in. That drive is open while the page is in
+it, unless closed by hand. Other drives, and folders, open only by their arrows,
+which is remembered in the browser (`tgdrive.expanded`: drive names and folder
+ids). What is highlighted is the part being viewed, or in Files the folder; if its row
+doesn't show, the closest folder above it that does. The locate button beside
+"Drives" (shown inside a folder) opens the tree down to the folder being viewed
+and scrolls it into view.
 Clicking a locked drive goes to the drives page to unlock it. An unlocked
 drive with its own password has a lock button on its row (on hover with a
 mouse), which leaves the drive first if it is being viewed.
@@ -759,13 +842,13 @@ mouse), which leaves the drive first if it is being viewed.
 | `MasterPasswordDialog` | Change the master password |
 | `DeleteDriveDialog` | Type the drive's password (or the master password) to delete it |
 | `WebDavDialog` | WebDAV on or off for a drive. Turning it on (or making a new password) asks for the drive's password, or the master password, and a read-only choice, then shows the address, user name and generated password once. Warns when the page is on plain HTTP away from localhost. Reads `["webdav", drive]` |
-| `HashDialog` | **File hashes** in the drive's menu, and from the duplicates page: how many files have no content hash and how many of those could be copies (same size as another file), and hashing either, with progress, pause, resume and stop. Polls `["hashes", drive]` every two seconds while it runs |
-| `ReformatDialog` | **Storage format** in the drive's menu: how many chunks are still in the old format, and rewriting them all, with progress, pause, resume and stop. The work runs on the server, so the dialog can be closed. Polls `["reformat", drive]` every second while it runs |
+| `HashDialog` | **File hashes** in the drive's settings, and from the duplicates page: how many files have no content hash and how many of those could be copies (same size as another file), and hashing either, with progress, pause, resume and stop. Polls `["hashes", drive]` every two seconds while it runs |
+| `ReformatDialog` | **Storage format** in the drive's settings: how many chunks are still in the old format, and rewriting them all, with progress, pause, resume and stop. The work runs on the server, so the dialog can be closed. Polls `["reformat", drive]` every second while it runs |
 | `CopyButton`, `CopyRow` | Copies text and says "Copied" for two seconds; `CopyRow` is a label, the value and its button. Used by the recovery key, WebDAV and music apps dialogs |
 
 ## components/MusicAppsDialog.tsx
 
-`MusicAppsDialog`, **Music apps** in a drive's menu: the sign-ins of music
+`MusicAppsDialog`, **Music apps** in a drive's settings: the sign-ins of music
 apps that use the drive through the Subsonic API. It shows the server's
 address, the API keys (each with when it was made and last used, by which
 app and from where, and first used), and the optional password for apps.

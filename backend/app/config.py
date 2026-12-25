@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 
 from dotenv import load_dotenv
+
+
+def _idle_seconds(minutes: str) -> float:
+    """0 means never."""
+    m = float(minutes)
+    return 60 * m if m > 0 else math.inf
 
 
 @dataclass
@@ -17,7 +24,7 @@ class Config:
     chunk_size: int = 16 * 1024 * 1024
     backup_debounce: float = 30.0
     music_backup_debounce: float = 900.0   # listening history waits longer: a snapshot per song is too many
-    session_idle: float = 1800.0
+    session_idle: float = 1800.0        # seconds; infinite: never locks on its own
     cookie_secure: bool = False
     admin_password: str | None = None
     thumb_dir: str | None = None
@@ -76,7 +83,7 @@ class Config:
             chunk_size=int(os.environ.get("TGDRIVE_CHUNK_SIZE", 16 * 1024 * 1024)),
             backup_debounce=float(os.environ.get("TGDRIVE_BACKUP_DEBOUNCE_SECONDS", "30")),
             music_backup_debounce=float(os.environ.get("TGDRIVE_MUSIC_BACKUP_DEBOUNCE_SECONDS", "900")),
-            session_idle=60 * float(os.environ.get("TGDRIVE_SESSION_IDLE_MINUTES", "30")),
+            session_idle=_idle_seconds(os.environ.get("TGDRIVE_SESSION_IDLE_MINUTES") or "30"),
             cookie_secure=os.environ.get("TGDRIVE_COOKIE_SECURE", "false").lower() in ("1", "true", "yes"),
             admin_password=os.environ.get("TGDRIVE_ADMIN_PASSWORD") or None,
             thumb_dir=os.path.join(os.environ.get("TGDRIVE_CACHE_DIR", "./cache"), "thumbs"),

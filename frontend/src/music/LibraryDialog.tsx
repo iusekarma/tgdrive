@@ -1,9 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Folder, FolderPlus, Plus, Upload, X } from "lucide-react";
+import { FolderPlus, Plus, Upload, X } from "lucide-react";
 import { useState, type KeyboardEvent } from "react";
 
 import { api, type MusicSettings } from "../api";
-import { FolderName, FolderPicker, ROOT } from "../components/FolderPicker";
+import { FolderList, FolderPicker, ROOT } from "../components/FolderPicker";
 import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, useSubmit } from "../components/ui";
 import { NamidaImportDialog } from "./NamidaImport";
 
@@ -108,21 +108,7 @@ export function LibraryDialog({ drive, settings, onClose }: { drive: string; set
           <p className="text-sm text-muted">
             Songs in these folders, and all the folders inside them, make up the library. Nothing is moved or copied.
           </p>
-          {form.folders.length > 0 && (
-            <ul className="divide-y divide-line rounded-xl border border-line">
-              {form.folders.map((id) => (
-                <li key={id} className="flex items-center gap-2.5 py-1.5 pl-3 pr-1.5 text-sm">
-                  <Folder size={16} className="shrink-0 fill-current text-muted" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate">
-                    <FolderName drive={drive} id={id} />
-                  </span>
-                  <button type="button" aria-label="Remove this folder" title="Remove" onClick={() => set({ folders: form.folders.filter((f) => f !== id) })} className={ICON_BUTTON}>
-                    <X size={15} aria-hidden="true" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
+          <FolderList drive={drive} folders={form.folders} onChange={(folders) => set({ folders })} />
           {picking ? (
             <FolderPicker
               drive={drive}

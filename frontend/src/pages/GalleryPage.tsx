@@ -1,7 +1,5 @@
 import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import {
-  ArrowDownWideNarrow,
-  ArrowUpNarrowWide,
   CalendarClock,
   Check,
   Eye,
@@ -9,6 +7,7 @@ import {
   Folder,
   FolderInput,
   Image as ImageIcon,
+  ImageMinus,
   ImagePlus,
   Images,
   Pencil,
@@ -17,7 +16,6 @@ import {
   RotateCcw,
   ScanSearch,
   Star,
-  StarOff,
   Trash2,
   UserRound,
   Users,
@@ -27,27 +25,41 @@ import {
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { api, ApiError, type PhotoAlbum, type Entry, type GalleryEntry, type GalleryFolder, type GalleryPage as GalleryResults } from "../api";
+import { api, ApiError, type PhotoAlbum, type Entry, type GalleryEntry, type GalleryFolder, type GalleryPage as GalleryResults, type Task } from "../api";
 import {
   AddToAlbumDialog, albumsKey, countText, DeleteAlbumDialog, foldersKey, hiddenKey, Picture, useHideFolder,
 } from "../components/albums";
-import { SearchBox } from "../components/browserBars";
+import { BarButton, downloadZip, SearchBox, SelectionBar } from "../components/browserBars";
+import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
+import { OrderMenu } from "../components/SortMenu";
 import { ContentSearchDialog, useContentSearch } from "../components/ContentSearch";
-import { NameDialog } from "../components/fileDialogs";
-import { Menu, MenuDivider, MenuItem } from "../components/menu";
+import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
+import { Menu, MENU_ROW, MenuChoice, MenuDivider, MenuHeading, MenuItem } from "../components/menu";
+import { ShowMenu } from "../components/pageBars";
 import { Bar, Empty, Tabs } from "../components/galleryBars";
 import { FolderName } from "../components/FolderPicker";
 import { FacePicture, usePeople, usePeopleHere, useFaces, useRefreshPeople, WhoDialog } from "../components/people";
 import { Dock, Page, Toast } from "../components/shell";
 import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, Segmented, TileSizeToggle, useSavedTileSize, type TileSize } from "../components/ui";
 import { Viewer } from "../components/viewer";
+import { useWork, WorkChip } from "../components/work";
+import { SearchAll } from "../components/finds";
 import { useFuzzySearch, useSavedFlag } from "../saved";
 import { compareNames } from "../sorting";
 import { albumsUrl, albumUrl, driveUrl, formatLength, photoFoldersUrl, photoFolderUrl, peopleUrl, personUrl } from "../format";
 
 /** How many are fetched at a time, as the page nears the end of what it has. */
 const PAGE = 300;
-const TILE_PX: Record<TileSize, number> = { small: 96, medium: 136, large: 184, xlarge: 260 };
+/** At least this wide, but no wider than leaves room for so many in a row (on phones). */
+const TILES: Record<TileSize, [px: number, row: number]> = { small: [96, 5], medium: [136, 4], large: [184, 3], xlarge: [260, 2] };
+const columnsOf = ([px, row]: [number, number], gap: string) => ({
+  gridTemplateColumns: `repeat(auto-fill, minmax(min(${px}px, calc((100% - ${row - 1} * ${gap}) / ${row})), 1fr))`,
+});
+/** For folders and albums. */
+const CARDS = columnsOf([180, 2], "1rem");
+const parentOf = (e: GalleryEntry) => e.path.at(-1)?.id ?? null;
+/** The other names in the folders of what is renamed aren't known here: the server checks. */
+const NO_OTHERS = new Map<string | null, Set<string>>();
 type Kind = "all" | "image" | "video";
 
 /** "December 2026", from "2026-12". */
@@ -122,9 +134,10 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<number | null>(null);
   const [viewing, setViewing] = useState<Entry | null>(null);
-  const [dialog, setDialog] = useState<"add" | "rename" | "delete" | "content" | "who" | "merge" | "regroup" | null>(null);
+  const [dialog, setDialog] = useState<"add" | "rename" | "delete" | "content" | "who" | "merge" | "regroup" | "renameFiles" | "bulkRename" | "move" | "deleteFiles" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [trashed, setTrashed] = useState<string[] | null>(null);
+  const [renamed, setRenamed] = useState<Renamed[] | null>(null);
   const end = useRef<HTMLDivElement>(null);
   const timeline = albumId === null && folderId === null && personId === null;
 
@@ -133,6 +146,9 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
   const hidden = useQuery({ queryKey: hiddenKey(drive), queryFn: () => api.galleryHidden(drive), enabled: folderId !== null });
   const hideFolder = useHideFolder(drive);
   const folderHidden = folderId !== null && (hidden.data?.folders.some((f) => f.id === folderId) ?? false);
+
+  const around = useQuery({ queryKey: ["nodes", drive, within], queryFn: () => api.list(drive, within), enabled: within !== null });
+  const withinName = around.data?.path.at(-1)?.name ?? "Folder";
 
   const people = usePeople(drive, personId !== null);
   const person = people.data?.people.find((p) => p.id === personId);
@@ -178,6 +194,8 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
   });
   const datesJob = dates.data?.job ?? null;
   const reading = datesJob !== null && ["running", "waiting"].includes(datesJob.state);
+  const work = useWork(drive, ["dates", "vision", "model"], `${datesJob?.state} ${vision.here?.job?.state}`);
+  const doing = (kind: Task["kind"]) => work.some((t) => t.kind === kind);
   const wasReading = useRef(false);
   // A short job can start and end between two polls: fewer undated files in the whole drive
   // than the timeline shows means what it shows is old. Looked at after each poll.
@@ -207,7 +225,8 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
     return out;
   }, [entries, ranked]);
 
-  const chosen = entries.filter((e) => selected.has(e.id));
+  const chosen = useMemo(() => entries.filter((e) => selected.has(e.id)), [entries, selected]);
+  const toRename = useMemo(() => chosen.map((entry) => ({ entry, parent: parentOf(entry), parentName: entry.path.at(-1)?.name ?? drive })), [chosen, drive]);
   const selecting = chosen.length > 0;
 
   useEffect(() => {
@@ -242,7 +261,15 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && entries.length > 0) {
         e.preventDefault();
         setSelected(new Set(entries.map((x) => x.id)));
-      } else if (e.key === "Delete" && selecting) void trash(chosen);
+        // Not silently: there are more than what the page has come to.
+        if (hasNextPage) setNotice(`Selected the ${entries.length.toLocaleString()} loaded so far, of ${total.toLocaleString()}. Scroll down for more.`);
+      } else if (e.key === "F2" && selecting) {
+        e.preventDefault();
+        setDialog(chosen.length === 1 ? "renameFiles" : "bulkRename");
+      } else if (e.key === "Delete" && selecting) {
+        if (e.shiftKey) setDialog("deleteFiles");
+        else void trash(chosen);
+      }
     }
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
@@ -350,14 +377,19 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
   const missing =
     (albumId !== null && album.error instanceof ApiError && album.error.status === 404) ||
     ((folderId !== null || personId !== null) && gallery.error instanceof ApiError && gallery.error.status === 404);
-  const px = TILE_PX[tileSize];
-  const back = personId
-    ? { to: peopleUrl(drive, within), label: "Back to people" }
-    : albumId
-    ? { to: albumsUrl(drive), label: "Back to albums" }
-    : folderId
-      ? { to: photoFoldersUrl(drive), label: "Back to folders" }
-      : undefined;
+  const columns = columnsOf(TILES[tileSize], "0.25rem");
+  const albumsStep = { name: "Albums", to: albumsUrl(drive) };
+  const foldersStep = { name: "Folders", to: photoFoldersUrl(drive) };
+  const steps =
+    personId && within
+      ? [foldersStep, { name: withinName, to: photoFolderUrl(drive, within) }, { name: "People", to: peopleUrl(drive, within) }, { name: title }]
+      : personId
+        ? [{ name: "People", to: peopleUrl(drive) }, { name: title }]
+        : albumId
+          ? [albumsStep, { name: title }]
+          : folderId
+            ? [foldersStep, { name: title }]
+            : [];
 
   function toggleContent() {
     if (!byContent && !vision.ready) {
@@ -387,7 +419,7 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
   return (
     <>
       <Page>
-        <Bar drive={drive} title={title} back={back} covered={searchOpen || typed !== ""}>
+        <Bar drive={drive} steps={steps} covered={searchOpen || typed !== ""}>
           <SearchBox
             label={byContent ? "Describe a photo" : timeline ? "Search photos" : `Search ${title}`}
             value={typed}
@@ -433,34 +465,19 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
                     Add a name
                   </button>
                 )}
+                {timeline && q && !byContent && <SearchAll drive={drive} q={q} />}
                 {like && (
                   <button type="button" onClick={() => setParams({})} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
                     Show all
                   </button>
                 )}
-                {(byContent || like) && vision.here?.enabled && vision.here.missing > 0 && (
+                {(byContent || like) && !doing("vision") && vision.here?.enabled && vision.here.missing > 0 && (
                   <button type="button" onClick={() => setDialog("content")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
                     {vision.here.missing.toLocaleString()} not searchable yet
                   </button>
                 )}
-                {reading && datesJob ? (
-                  <span className="inline-flex shrink-0 items-center gap-1.5 text-[13px] tabular-nums">
-                    <CalendarClock size={14} aria-hidden="true" />
-                    Reading dates, {(datesJob.done + datesJob.skipped + datesJob.failed).toLocaleString()} of{" "}
-                    {datesJob.total.toLocaleString()}
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void act(() => api.cancelDates(drive), "Couldn't stop it.").then(() =>
-                          queryClient.invalidateQueries({ queryKey: ["dates", drive] }),
-                        )
-                      }
-                      className="ml-1 text-accent underline underline-offset-2"
-                    >
-                      Stop
-                    </button>
-                  </span>
-                ) : (
+                {(timeline || byContent || like) && <WorkChip tasks={work} onDetails={work[0]?.kind === "dates" ? undefined : () => setDialog("content")} />}
+                {!reading && !doing("dates") && (
                   undated > 0 && (
                     <button
                       type="button"
@@ -521,7 +538,7 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
                       }}
                     >
                       <FolderInput size={16} />
-                      Open in drive
+                      Open in Files
                     </MenuItem>
                     {folderId !== "root" && peopleHere && (
                       <MenuItem onSelect={() => (close(), navigate(peopleUrl(drive, folderId)))}>
@@ -562,45 +579,69 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
             )}
           </div>
 
-          <div className="sticky top-14 z-20 -mx-4 mt-3 flex h-12 items-center gap-2 overflow-x-auto bg-paper px-4 [scrollbar-width:none] @3xl:-mx-8 @3xl:px-8">
-            {timeline ? (
-              <div className="flex-1 shrink-0">
-                <Tabs drive={drive} here="photos" />
-              </div>
-            ) : (
-              <span className="flex-1" />
-            )}
-            <button
-              type="button"
-              aria-pressed={starredOnly}
-              onClick={() => setStarredOnly(!starredOnly)}
-              title={starredOnly ? "Show everything" : "Only what is starred, or in a starred folder"}
-              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[13px] transition-colors ${
-                starredOnly ? "border-accent bg-accent/12 text-ink" : "border-line text-muted hover:text-ink"
-              }`}
-            >
-              <Star size={14} className={starredOnly ? "fill-current text-accent" : ""} aria-hidden="true" />
-              <span className="hidden @2xl:inline">Starred</span>
-            </button>
-            {!ranked && (
-              <OrderToggle
-                desc={!oldestFirst}
-                onChange={(desc) => setOldestFirst(!desc)}
-                labels={["Oldest first", "Newest first"]}
+          <Tabs drive={drive} here={personId ? "people" : albumId ? "albums" : folderId ? "folders" : "photos"}>
+            {/* All of it with room for it, else behind one button. */}
+            <span className="hidden shrink-0 items-center gap-2 @4xl:flex">
+              <button
+                type="button"
+                aria-pressed={starredOnly}
+                onClick={() => setStarredOnly(!starredOnly)}
+                title={starredOnly ? "Show everything" : "Only what is starred, or in a starred folder"}
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[13px] transition-colors ${
+                  starredOnly ? "border-accent bg-accent/12 text-ink" : "border-line text-muted hover:text-ink"
+                }`}
+              >
+                <Star size={14} className={starredOnly ? "fill-current text-accent" : ""} aria-hidden="true" />
+                <span className="hidden @2xl:inline">Starred</span>
+              </button>
+              {!ranked && (
+                <OrderMenu value={oldestFirst ? "oldest" : "newest"} options={[["newest", "Newest first"], ["oldest", "Oldest first"]]} onChange={(v) => setOldestFirst(v === "oldest")} />
+              )}
+              <Segmented
+                label="Show"
+                value={kind}
+                onChange={setKind}
+                options={[
+                  { value: "all", label: "All" },
+                  { value: "image", label: "Photos" },
+                  { value: "video", label: "Videos" },
+                ]}
               />
-            )}
-            <Segmented
-              label="Show"
-              value={kind}
-              onChange={setKind}
-              options={[
-                { value: "all", label: "All" },
-                { value: "image", label: "Photos" },
-                { value: "video", label: "Videos" },
-              ]}
-            />
-            <TileSizeToggle size={tileSize} onChange={setTileSize} />
-          </div>
+              <TileSizeToggle size={tileSize} onChange={setTileSize} />
+            </span>
+            <ShowMenu on={starredOnly || kind !== "all"} className="@4xl:hidden">
+              {(close) => (
+                <>
+                  <MenuHeading>Show</MenuHeading>
+                  {([["all", "Photos and videos"], ["image", "Only photos"], ["video", "Only videos"]] as const).map(([value, label]) => (
+                    <MenuChoice key={value} on={kind === value} onSelect={() => (close(), setKind(value))}>
+                      {label}
+                    </MenuChoice>
+                  ))}
+                  <MenuDivider />
+                  <button type="button" role="menuitemcheckbox" aria-checked={starredOnly} className={MENU_ROW} onClick={() => (close(), setStarredOnly(!starredOnly))}>
+                    <Check size={15} className={starredOnly ? "text-accent" : "invisible"} aria-hidden="true" />
+                    Only starred
+                  </button>
+                  {!ranked && (
+                    <>
+                      <MenuDivider />
+                      {([[false, "Newest first"], [true, "Oldest first"]] as const).map(([oldest, label]) => (
+                        <MenuChoice key={label} on={oldestFirst === oldest} onSelect={() => (close(), setOldestFirst(oldest))}>
+                          {label}
+                        </MenuChoice>
+                      ))}
+                    </>
+                  )}
+                  <MenuDivider />
+                  <MenuHeading>Tile size</MenuHeading>
+                  <div className="flex px-2 pb-1.5">
+                    <TileSizeToggle size={tileSize} onChange={setTileSize} />
+                  </div>
+                </>
+              )}
+            </ShowMenu>
+          </Tabs>
 
           {missing ? (
             <ErrorNote>{personId ? "This person is no longer here. Their photos may be with someone else now." : albumId ? "This album no longer exists." : "This folder no longer exists."}</ErrorNote>
@@ -651,7 +692,7 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
                   <span className="ml-2 font-normal text-muted">{(counts.get(month) ?? items.length).toLocaleString()}</span>
                 )}
               </h2>
-              <ul className="grid gap-1" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${px}px, 1fr))` }}>
+              <ul className="grid gap-1" style={columns}>
                 {items.map(({ entry, index }) => (
                   <Tile
                     key={entry.id}
@@ -680,6 +721,24 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
               </button>
             </Toast>
           )}
+          {renamed && (
+            <Toast>
+              <span className="min-w-0 truncate">
+                Renamed {renamed.length.toLocaleString()} {renamed.length === 1 ? "item" : "items"}
+              </span>
+              <Button
+                size="sm"
+                onClick={() =>
+                  void act(() => api.renameMany(drive, renamed.map((r) => ({ id: r.id, name: r.from }))), "Couldn't undo the rename.").then((ok) => ok && setRenamed(null))
+                }
+              >
+                Undo
+              </Button>
+              <button type="button" onClick={() => setRenamed(null)} aria-label="Dismiss" className={ICON_BUTTON}>
+                <X size={16} />
+              </button>
+            </Toast>
+          )}
           {trashed && (
             <Toast>
               <span className="min-w-0 truncate">
@@ -699,79 +758,59 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
             </Toast>
           )}
           {selecting && (
-            <div
-              role="toolbar"
-              aria-label="Selection"
-              className="flex max-w-full flex-wrap items-center gap-1 rounded-2xl border border-line bg-surface p-1.5 shadow-xl shadow-black/25"
-            >
-              <button type="button" onClick={() => setSelected(new Set())} aria-label="Clear selection" title="Clear selection (Esc)" className={ICON_BUTTON}>
-                <X size={17} />
-              </button>
-              <span className="pl-1 pr-2 text-sm tabular-nums" aria-live="polite">
-                {chosen.length.toLocaleString()} selected
-              </span>
-              <Button size="sm" onClick={() => setDialog("add")}>
-                <ImagePlus size={14} aria-hidden="true" />
-                Add to album
-              </Button>
-              {personId && (
-                <Button size="sm" onClick={() => void notThem(chosen)} className="max-w-48">
-                  <UserX size={14} aria-hidden="true" />
-                  <span className="truncate">Not {person?.name ?? "this person"}</span>
-                </Button>
-              )}
-              {albumId && (
-                <Button size="sm" onClick={() => void removeFromAlbum(chosen)}>
-                  <X size={14} aria-hidden="true" />
-                  Remove from album
-                </Button>
-              )}
-              <Menu label="More for the selection">
-                {(close) => (
-                  <>
-                    <MenuItem onSelect={() => (close(), void star(chosen))}>
-                      {chosen.every((e) => e.starred) ? <StarOff size={16} /> : <Star size={16} />}
-                      {chosen.every((e) => e.starred) ? "Remove from starred" : "Add to starred"}
+            <SelectionBar
+              drive={drive}
+              chosen={chosen}
+              onClear={() => setSelected(new Set())}
+              onDownloadZip={() => void act(() => downloadZip(drive, chosen, title), "The zip couldn't be started.")}
+              onRename={() => setDialog("renameFiles")}
+              onBulkRename={() => setDialog("bulkRename")}
+              onMove={() => setDialog("move")}
+              onTrash={() => void trash(chosen)}
+              onDelete={() => setDialog("deleteFiles")}
+              onStar={() => void star(chosen)}
+              extra={
+                <>
+                  <BarButton Icon={ImagePlus} label="Add to album" from="middle" onClick={() => setDialog("add")} />
+                  {personId && <BarButton Icon={UserX} label={`Not ${person?.name ?? "this person"}`} from="middle" onClick={() => void notThem(chosen)} />}
+                  {albumId && <BarButton Icon={ImageMinus} label="Remove from album" from="middle" onClick={() => void removeFromAlbum(chosen)} />}
+                </>
+              }
+              extraItems={(close) => (
+                <>
+                  {chosen.length === 1 && (
+                    <MenuItem
+                      onSelect={() => {
+                        close();
+                        const path = chosen[0].path;
+                        navigate(driveUrl(drive, path.length ? path[path.length - 1].id : null), { state: { show: chosen[0].id } });
+                      }}
+                    >
+                      <FolderInput size={16} />
+                      Show in folder
                     </MenuItem>
-                    {chosen.length === 1 && (
-                      <MenuItem
-                        onSelect={() => {
-                          close();
-                          const path = chosen[0].path;
-                          navigate(driveUrl(drive, path.length ? path[path.length - 1].id : null), { state: { show: chosen[0].id } });
-                        }}
-                      >
-                        <FolderInput size={16} />
-                        Show in folder
-                      </MenuItem>
-                    )}
-                    {vision.ready && chosen.length === 1 && (
-                      <MenuItem onSelect={() => (close(), similar(chosen[0]))}>
-                        <ScanSearch size={16} />
-                        Find similar
-                      </MenuItem>
-                    )}
-                    {personId && chosen.length === 1 && (
-                      <MenuItem onSelect={() => (close(), void showThemBy(chosen[0]))}>
-                        <UserRound size={16} />
-                        Use as their picture
-                      </MenuItem>
-                    )}
-                    {albumId && chosen.length === 1 && (
-                      <MenuItem onSelect={() => (close(), void setCover(chosen[0]))}>
-                        <ImageIcon size={16} />
-                        Use as album cover
-                      </MenuItem>
-                    )}
-                    <MenuDivider />
-                    <MenuItem danger onSelect={() => (close(), void trash(chosen))}>
-                      <Trash2 size={16} />
-                      Move to trash
+                  )}
+                  {vision.ready && chosen.length === 1 && (
+                    <MenuItem onSelect={() => (close(), similar(chosen[0]))}>
+                      <ScanSearch size={16} />
+                      Find similar
                     </MenuItem>
-                  </>
-                )}
-              </Menu>
-            </div>
+                  )}
+                  {personId && chosen.length === 1 && (
+                    <MenuItem onSelect={() => (close(), void showThemBy(chosen[0]))}>
+                      <UserRound size={16} />
+                      Use as their picture
+                    </MenuItem>
+                  )}
+                  {albumId && chosen.length === 1 && (
+                    <MenuItem onSelect={() => (close(), void setCover(chosen[0]))}>
+                      <ImageIcon size={16} />
+                      Use as album cover
+                    </MenuItem>
+                  )}
+                </>
+              )}
+            />
           )}
         </Dock>
       </Page>
@@ -857,6 +896,60 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
         </Dialog>
       )}
       {dialog === "content" && <ContentSearchDialog drive={drive} onClose={() => setDialog(null)} />}
+      {dialog === "renameFiles" && chosen[0] && (
+        <NameDialog
+          title={`Rename ${chosen[0].name}`}
+          label="New name"
+          initial={chosen[0].name}
+          action="Rename"
+          busyAction="Renaming…"
+          onClose={() => setDialog(null)}
+          onSubmit={async (name) => {
+            await api.rename(drive, chosen[0].id, name);
+            await refresh();
+            setDialog(null);
+          }}
+        />
+      )}
+      {dialog === "bulkRename" && chosen.length > 0 && (
+        <BulkRenameDialog
+          drive={drive}
+          items={toRename}
+          others={NO_OTHERS}
+          onClose={() => setDialog(null)}
+          onRenamed={(done) => {
+            setRenamed(done);
+            setDialog(null);
+            void refresh();
+          }}
+        />
+      )}
+      {dialog === "move" && chosen.length > 0 && (
+        <MoveDialog
+          drive={drive}
+          entries={chosen}
+          from={chosen.every((e) => parentOf(e) === parentOf(chosen[0])) ? parentOf(chosen[0]) : undefined}
+          onClose={() => setDialog(null)}
+          onMoved={() => {
+            setNotice(`Moved ${chosen.length === 1 ? "1 item" : `${chosen.length.toLocaleString()} items`}`);
+            setDialog(null);
+            setSelected(new Set());
+            void refresh();
+          }}
+        />
+      )}
+      {dialog === "deleteFiles" && chosen.length > 0 && (
+        <DeleteNodeDialog
+          entries={chosen}
+          onClose={() => setDialog(null)}
+          onConfirm={async () => {
+            await api.removeMany(drive, chosen.map((e) => e.id));
+            setSelected(new Set());
+            setDialog(null);
+            await refresh();
+          }}
+        />
+      )}
       {dialog === "add" && (
         <AddToAlbumDialog
           drive={drive}
@@ -988,24 +1081,6 @@ function FolderCard({ drive, folder }: { drive: string; folder: GalleryFolder })
   );
 }
 
-/** Which way round a sort goes: one button that flips it. `labels` are [ascending, descending]. */
-function OrderToggle({ desc, onChange, labels }: { desc: boolean; onChange: (desc: boolean) => void; labels: [string, string] }) {
-  const Icon = desc ? ArrowDownWideNarrow : ArrowUpNarrowWide;
-  const now = labels[desc ? 1 : 0];
-  return (
-    <button
-      type="button"
-      onClick={() => onChange(!desc)}
-      aria-label={`${now}; switch to ${labels[desc ? 0 : 1].toLowerCase()}`}
-      title={`${now} (click for ${labels[desc ? 0 : 1].toLowerCase()})`}
-      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[13px] text-muted transition-colors hover:text-ink"
-    >
-      <Icon size={14} aria-hidden="true" />
-      <span className="hidden @2xl:inline">{now}</span>
-    </button>
-  );
-}
-
 function FoldersView({ drive }: { drive: string }) {
   const folders = useQuery({ queryKey: foldersKey(drive), queryFn: () => api.galleryFolders(drive) });
   const hidden = useQuery({ queryKey: hiddenKey(drive), queryFn: () => api.galleryHidden(drive) });
@@ -1026,41 +1101,33 @@ function FoldersView({ drive }: { drive: string }) {
   const shown = all.filter((f) => !f.hidden);
   const hiddenOnes = all.filter((f) => f.hidden);
   const grid = "mt-5 grid gap-x-4 gap-y-6";
-  const columns = { gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))" };
 
   return (
     <Page>
-      <Bar drive={drive} title="Folders" />
+      <Bar drive={drive} steps={[{ name: "Folders" }]} />
       <main className="px-4 pb-32 pt-6 @3xl:px-8">
         <h1 className="text-2xl font-semibold tracking-tight">Folders</h1>
         <p className="mt-1 text-sm text-muted">
           {folders.isPending ? "Loading…" : `${shown.length} ${shown.length === 1 ? "folder" : "folders"} with photos or videos`}
         </p>
-        <div className="sticky top-14 z-20 -mx-4 mt-3 flex h-12 items-center gap-2 bg-paper px-4 @3xl:-mx-8 @3xl:px-8">
-          <div className="flex-1">
-            <Tabs drive={drive} here="folders" />
-          </div>
-          <Segmented
-            label="Sort folders"
+        <Tabs drive={drive} here="folders">
+          <OrderMenu
             value={byName ? "name" : "newest"}
+            options={[["newest", "Newest photo"], ["name", "Name"]]}
             onChange={(v) => setByName(v === "name")}
-            options={[
-              { value: "newest", label: "Newest" },
-              { value: "name", label: "Name" },
-            ]}
-          />
-          <OrderToggle
             // Newest first and A to Z are each sort's usual way round.
-            desc={byName ? reversed : !reversed}
-            onChange={(desc) => setReversed(byName ? desc : !desc)}
-            labels={byName ? ["A to Z", "Z to A"] : ["Oldest first", "Newest first"]}
+            way={{
+              desc: byName ? reversed : !reversed,
+              labels: byName ? ["A to Z", "Z to A"] : ["Oldest first", "Newest first"],
+              onChange: (desc) => setReversed(byName ? desc : !desc),
+            }}
           />
-        </div>
+        </Tabs>
         <ErrorNote>{error ?? (folders.error ? folders.error.message : null)}</ErrorNote>
         {folders.isSuccess && all.length === 0 && (
           <Empty title="No photos or videos yet">Folders with photos or videos in them show up here.</Empty>
         )}
-        <ul className={grid} style={columns}>
+        <ul className={grid} style={CARDS}>
           {shown.map((f) => (
             <li key={f.id}>
               <FolderCard drive={drive} folder={f} />
@@ -1093,7 +1160,7 @@ function FoldersView({ drive }: { drive: string }) {
               ))}
             </ul>
             {hiddenOnes.length > 0 && (
-              <ul className={grid} style={columns}>
+              <ul className={grid} style={CARDS}>
                 {hiddenOnes.map((f) => (
                   <li key={f.id}>
                     <FolderCard drive={drive} folder={f} />
@@ -1120,28 +1187,25 @@ function AlbumsView({ drive }: { drive: string }) {
   return (
     <>
       <Page>
-        <Bar drive={drive} title="Albums" />
+        <Bar drive={drive} steps={[{ name: "Albums" }]} />
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
           <h1 className="text-2xl font-semibold tracking-tight">Albums</h1>
           <p className="mt-1 text-sm text-muted">
             {albums.isPending ? "Loading…" : `${list.length} ${list.length === 1 ? "album" : "albums"}`}
           </p>
-          <div className="sticky top-14 z-20 -mx-4 mt-3 flex h-12 items-center gap-2 bg-paper px-4 @3xl:-mx-8 @3xl:px-8">
-            <div className="flex-1">
-              <Tabs drive={drive} here="albums" />
-            </div>
+          <Tabs drive={drive} here="albums">
             <Button size="sm" onClick={() => setCreating(true)}>
               <Plus size={14} aria-hidden="true" />
               New album
             </Button>
-          </div>
+          </Tabs>
           <ErrorNote>{albums.error ? albums.error.message : null}</ErrorNote>
           {albums.isSuccess && list.length === 0 && (
             <Empty title="No albums yet">
               Make one here, or select photos and videos in Photos or in a folder and choose Add to album.
             </Empty>
           )}
-          <ul className="mt-5 grid gap-x-4 gap-y-6" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))" }}>
+          <ul className="mt-5 grid gap-x-4 gap-y-6" style={CARDS}>
             {list.map((album) => (
               <li key={album.id}>
                 <Link to={albumUrl(drive, album.id)} className="group block rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-accent">

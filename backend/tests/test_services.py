@@ -1,11 +1,14 @@
 import asyncio
+import math
 import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from app import crypto, db
 from app.backup import BackupScheduler
+from app.config import Config
 from app.httprange import RangeNotSatisfiable, parse_range
 from app.sessions import LoginThrottle, Sessions
 from app.storage import (Conflict, Gone, NoSnapshot, NotFound, SnapshotConflict, Storage, StorageError,
@@ -496,6 +499,26 @@ class SessionsTest(unittest.TestCase):
         self.assertIsNone(s.get(token))
         self.assertIsNone(s.get(None))
         self.assertIsNone(s.get("bogus"))
+
+    def test_what_a_page_asks_on_its_own_is_not_use(self):
+        now = [0.0]
+        s = Sessions(idle_seconds=100, clock=lambda: now[0])
+        token, session = s.create()
+        now[0] = 60
+        self.assertIs(s.get(token, automatic=True), session)
+        now[0] = 101
+        self.assertIsNone(s.get(token, automatic=True))
+
+    def test_idle_minutes_of_none_never_lock(self):
+        with mock.patch.dict(os.environ, {"TGDRIVE_SESSION_IDLE_MINUTES": "0"}):
+            self.assertEqual(Config.from_env().session_idle, math.inf)
+        with mock.patch.dict(os.environ, {"TGDRIVE_SESSION_IDLE_MINUTES": "5"}):
+            self.assertEqual(Config.from_env().session_idle, 300)
+        now = [0.0]
+        s = Sessions(idle_seconds=math.inf, clock=lambda: now[0])
+        token, session = s.create()
+        now[0] = 1e9
+        self.assertIs(s.get(token), session)
 
     def test_devices_share_the_vault_not_drives(self):
         now = [0.0]

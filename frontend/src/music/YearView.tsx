@@ -9,8 +9,8 @@ import { formatDuration } from "../format";
 import { SaveAsPlaylist } from "./CollectionViews";
 import { Cover } from "./Cover";
 import { Figure, useTip } from "./HistoryViews";
-import { artistNames, genreUrl, musicUrl, yearUrl } from "./links";
-import { AlbumTile, ArtistTile, Back, Empty, Grid, Heading, PlayButtons, plural } from "./pieces";
+import { artistNames, genreUrl, yearUrl } from "./links";
+import { AlbumTile, ArtistTile, Empty, Grid, Heading, PlayButtons, plural } from "./pieces";
 import { usePlayer } from "./player";
 import { SongList } from "./SongList";
 
@@ -144,7 +144,6 @@ export function YearView({ drive, year }: { drive: string; year: number }) {
 
   return (
     <>
-      <Back to={musicUrl(drive, "stats")}>Stats</Back>
       <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-xs font-medium uppercase tracking-wide text-muted">Your year</p>

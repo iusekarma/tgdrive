@@ -87,7 +87,7 @@ Every device that unlocks joins the same session and shares the vault, but
 drives are unlocked per device: a drive with a password of its own asks for
 it again on each device that logs in, and locking it locks it only there.
 After 30 idle minutes (`TGDRIVE_SESSION_IDLE_MINUTES`)
-without a request from any device the session is forgotten; the next request gets `401 {locked: "vault"}` and the UI returns
+without use on any device the session is forgotten (what an open page asks for on its own while nobody is there, marked `X-Tgdrive-Automatic`, isn't use; `0` minutes: never); the next request gets `401 {locked: "vault"}` and the UI returns
 to the login screen.
 
 ## Resumable upload

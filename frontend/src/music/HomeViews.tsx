@@ -8,7 +8,7 @@ import { Button, ICON_BUTTON } from "../components/ui";
 import { formatDuration } from "../format";
 import { mixUrl, musicUrl, queueUrl } from "./links";
 import { NamidaImportDialog } from "./NamidaImport";
-import { AlbumTile, ArtistTile, Back, Empty, Grid, Heading, Hero, HERO_ART, Mosaic, PlayButtons, plural } from "./pieces";
+import { AlbumTile, ArtistTile, Empty, Grid, Heading, Hero, HERO_ART, Mosaic, PlayButtons, plural } from "./pieces";
 import { usePlayer } from "./player";
 import { SongList } from "./SongList";
 
@@ -135,13 +135,12 @@ export function MixView({ drive, id }: { drive: string; id: string }) {
     queryFn: () => api.mix(drive, id, { tz: tz(), playing: seed }),
     placeholderData: (prev) => prev,
   });
-  if (mix.error) return <><Back to={musicUrl(drive)}>Home</Back><Empty>{mix.error.message}</Empty></>;
+  if (mix.error) return <Empty>{mix.error.message}</Empty>;
   if (!mix.data) return <Empty>Loading…</Empty>;
   const m = mix.data;
   const source = `mix ${m.name}`;
   return (
     <>
-      <Back to={musicUrl(drive)}>Home</Back>
       <Hero
         art={<Mosaic drive={drive} covers={m.covers} className={HERO_ART} rounded="rounded-2xl" />}
         eyebrow="Mix"

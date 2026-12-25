@@ -244,13 +244,14 @@ CREATE TABLE IF NOT EXISTS vectors (
 );
 
 -- Drives whose photos are looked through for faces. full: the photos
--- themselves too, not only their thumbnails. folder_id: only what is in this
--- folder, at any depth. It doesn't reference it, as nothing is looked through
--- once the folder is gone, not the whole drive.
+-- themselves too, not only their thumbnails. folders: only what is in these,
+-- at any depth, as a JSON list of ids; null for the whole drive. Ids of folders
+-- that are gone stay in it, so that nothing is looked through once all are,
+-- not the whole drive.
 CREATE TABLE IF NOT EXISTS face_drives (
     drive_id   TEXT PRIMARY KEY REFERENCES drives(id) ON DELETE CASCADE,
     full       INTEGER NOT NULL DEFAULT 0,
-    folder_id  TEXT,
+    folders    TEXT,
     created_at INTEGER NOT NULL
 );
 
@@ -437,8 +438,11 @@ def connect(path: str) -> sqlite3.Connection:
     if "imported" not in [r["name"] for r in conn.execute("PRAGMA table_info(listen_days)")]:
         # Databases from before the Namida import.
         conn.execute("ALTER TABLE listen_days ADD COLUMN imported REAL NOT NULL DEFAULT 0")
-    if "folder_id" not in [r["name"] for r in conn.execute("PRAGMA table_info(face_drives)")]:
-        conn.execute("ALTER TABLE face_drives ADD COLUMN folder_id TEXT")   # from before looking in one folder
+    face_cols = [r["name"] for r in conn.execute("PRAGMA table_info(face_drives)")]
+    if "folders" not in face_cols:
+        conn.execute("ALTER TABLE face_drives ADD COLUMN folders TEXT")   # from before looking in some folders
+        if "folder_id" in face_cols:   # from when it could be only one
+            conn.execute("UPDATE face_drives SET folders = json_array(folder_id) WHERE folder_id IS NOT NULL")
     conn.commit()
     return conn
 

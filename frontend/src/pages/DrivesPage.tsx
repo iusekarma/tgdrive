@@ -5,11 +5,9 @@ import {
   KeyRound,
   Lock,
   LockOpen,
-  Music,
   Network,
-  Pencil,
   Plus,
-  ShieldPlus,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -21,18 +19,15 @@ import {
   DeleteDriveDialog,
   DrivePasswordDialog,
   RecoveryKeyDialog,
-  RenameDriveDialog,
   UnlockDialog,
   WebDavDialog,
   type PasswordAction,
 } from "../components/driveDialogs";
 import LockDial from "../components/LockDial";
-import { MusicAppsDialog } from "../components/MusicAppsDialog";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
 import { Page, Topbar } from "../components/shell";
 import { Button, ErrorNote, useSavedView, ViewToggle } from "../components/ui";
-import { useUploads } from "../components/uploads";
-import { driveUrl } from "../format";
+import { driveUrl, settingsUrl } from "../format";
 import { forgetThumbnails } from "../thumbs";
 
 /** What another page, or the sidebar, came here for. */
@@ -42,11 +37,9 @@ type Open =
   | { type: "unlock"; drive: string; returnTo: string | null }
   | { type: "create" }
   | { type: "password"; drive: string; action: PasswordAction }
-  | { type: "rename"; drive: string }
   | { type: "delete"; drive: DriveInfo }
   | { type: "recoveryKey"; drive: string; recoveryKey: string; open: boolean }
   | { type: "webdav"; drive: DriveInfo }
-  | { type: "musicApps"; drive: DriveInfo }
   | null;
 
 function status(d: DriveInfo): string {
@@ -78,7 +71,6 @@ export default function DrivesPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
-  const uploads = useUploads();
   const [view, changeView] = useSavedView("tgdrive.drivesView", "grid");
   const routeState = location.state as RouteState;
 
@@ -131,13 +123,12 @@ export default function DrivesPage() {
                   Lock drive
                 </MenuItem>
               )}
-              {d.unlocked && (
-                <MenuItem onSelect={pick({ type: "rename", drive: d.name })}>
-                  <Pencil size={16} />
-                  Rename drive
+              {d.unlocked ? (
+                <MenuItem onSelect={() => (closeMenu(), navigate(settingsUrl(d.name)))}>
+                  <SlidersHorizontal size={16} />
+                  Settings
                 </MenuItem>
-              )}
-              {d.protected ? (
+              ) : (
                 <>
                   <MenuItem onSelect={pick({ type: "password", drive: d.name, action: "change" })}>
                     <KeyRound size={16} />
@@ -147,28 +138,17 @@ export default function DrivesPage() {
                     <LockOpen size={16} />
                     Remove password
                   </MenuItem>
+                  <MenuItem onSelect={pick({ type: "webdav", drive: d })}>
+                    <Network size={16} />
+                    WebDAV access
+                  </MenuItem>
+                  <MenuDivider />
+                  <MenuItem danger onSelect={pick({ type: "delete", drive: d })}>
+                    <Trash2 size={16} />
+                    Delete drive
+                  </MenuItem>
                 </>
-              ) : (
-                <MenuItem onSelect={pick({ type: "password", drive: d.name, action: "add" })}>
-                  <ShieldPlus size={16} />
-                  Add a password
-                </MenuItem>
               )}
-              <MenuItem onSelect={pick({ type: "webdav", drive: d })}>
-                <Network size={16} />
-                WebDAV access
-              </MenuItem>
-              {d.unlocked && (
-                <MenuItem onSelect={pick({ type: "musicApps", drive: d })}>
-                  <Music size={16} />
-                  Music apps
-                </MenuItem>
-              )}
-              <MenuDivider />
-              <MenuItem danger onSelect={pick({ type: "delete", drive: d })}>
-                <Trash2 size={16} />
-                Delete drive
-              </MenuItem>
             </>
           );
         }}
@@ -290,8 +270,7 @@ export default function DrivesPage() {
             const target = open.returnTo ?? driveUrl(open.drive);
             // Drop the "locked" answers cached for this drive, or the page we return to would bounce straight back.
             queryClient.removeQueries({ queryKey: ["nodes", open.drive] });
-            void refreshDrives();
-            navigate(target);
+            void refreshDrives().then(() => navigate(target));
           }}
         />
       )}
@@ -314,19 +293,6 @@ export default function DrivesPage() {
             void refreshDrives();
             if (recoveryKey) setOpen({ type: "recoveryKey", drive: open.drive, recoveryKey, open: false });
             else close();
-          }}
-        />
-      )}
-      {open?.type === "rename" && (
-        <RenameDriveDialog
-          drive={open.drive}
-          onClose={close}
-          onRenamed={(name) => {
-            uploads.renameDrive(open.drive, name);
-            queryClient.removeQueries({ queryKey: ["nodes", open.drive] });
-            forgetThumbnails(open.drive);
-            void refreshDrives();
-            close();
           }}
         />
       )}
@@ -360,9 +326,6 @@ export default function DrivesPage() {
           onClose={close}
           onChanged={() => void refreshDrives()}
         />
-      )}
-      {open?.type === "musicApps" && (
-        <MusicAppsDialog drive={open.drive.name} isProtected={open.drive.protected} onClose={close} />
       )}
     </>
   );

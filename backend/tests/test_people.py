@@ -353,14 +353,21 @@ class PeopleTest(PeopleCase):
         self.assertEqual(older.execute("SELECT COUNT(*) FROM nodes").fetchone()[0], 2)
         self.assertEqual(older.execute("PRAGMA foreign_key_check").fetchall(), [])
         # One from before looking in one folder: it goes on with the whole drive.
-        older.executescript("ALTER TABLE face_drives DROP COLUMN folder_id;")
+        older.executescript("ALTER TABLE face_drives DROP COLUMN folders;")
         older.execute("INSERT INTO face_drives (drive_id, full, created_at) VALUES (?, 1, 0)", (self.drive.id,))
         older.commit()
         older.close()
         old = db.connect(path)
         self.addCleanup(old.close)
         people = People(Storage(old, self.transport, chunk_size=4096))
-        self.assertEqual((people.full(self.drive), people.folder(self.drive)), (True, None))
+        self.assertEqual((people.full(self.drive), people.folders(self.drive)), (True, None))
+        # One from when it could be only one folder, which stays chosen.
+        old.executescript("ALTER TABLE face_drives DROP COLUMN folders; ALTER TABLE face_drives ADD COLUMN folder_id TEXT; "
+                          "UPDATE face_drives SET folder_id = 'trip';")
+        old.close()
+        one = db.connect(path)
+        self.addCleanup(one.close)
+        self.assertEqual(People(Storage(one, self.transport, chunk_size=4096)).folders(self.drive), ["trip"])
 
 
 if __name__ == "__main__":

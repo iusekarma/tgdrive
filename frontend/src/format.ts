@@ -67,6 +67,7 @@ export const DRIVE_NAME = /^[A-Za-z0-9][A-Za-z0-9 _.-]*$/;
 
 export const driveUrl = (drive: string, folderId?: string | null) =>
   `/d/${encodeURIComponent(drive)}${folderId ? `/${folderId}` : ""}`;
+export const settingsUrl = (drive: string) => `${driveUrl(drive)}/settings`;
 export const trashUrl = (drive: string) => `${driveUrl(drive)}/trash`;
 /** `folderId`: only in that folder and those in it. */
 export const duplicatesUrl = (drive: string, folderId?: string) =>

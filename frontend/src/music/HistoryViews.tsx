@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 
 import { api, type ListenDay, type Play as PlayRow, type Song } from "../api";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
+import { OrderMenu } from "../components/SortMenu";
 import { Segmented } from "../components/ui";
 import { formatDuration } from "../format";
 import { Cover } from "./Cover";
@@ -218,7 +219,7 @@ export function HistoryView({ drive }: { drive: string }) {
         ) : (
           <span />
         )}
-        <Segmented label="Order" value={order} onChange={setOrder} options={[{ value: "newest", label: "Newest first" }, { value: "oldest", label: "Oldest first" }]} />
+        <OrderMenu value={order} onChange={setOrder} options={[["newest", "Newest first"], ["oldest", "Oldest first"]]} />
       </div>
       {history.data && plays.length === 0 && (
         <Empty>{day ? "Nothing was listened to that day." : "Nothing listened to yet. A song counts once enough of it has been heard: 40 seconds or 40 % unless the library settings say otherwise."}</Empty>

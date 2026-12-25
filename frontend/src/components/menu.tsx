@@ -1,4 +1,4 @@
-import { MoreVertical, Trash2 } from "lucide-react";
+import { Check, MoreVertical, Trash2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
 import { ICON_BUTTON, useShiftHeld } from "./ui";
@@ -178,6 +178,16 @@ export function MenuItem({
       onClick={onSelect}
       className={`${MENU_ROW} ${danger ? "text-danger" : "text-ink [&>svg]:text-muted"} ${className}`}
     >
+      {children}
+    </button>
+  );
+}
+
+/** One of several choices, ticked when it is `on`. */
+export function MenuChoice({ on, onSelect, children }: { on: boolean; onSelect: () => void; children: ReactNode }) {
+  return (
+    <button type="button" role="menuitemradio" aria-checked={on} className={MENU_ROW} onClick={onSelect}>
+      <Check size={15} className={on ? "text-accent" : "invisible"} aria-hidden="true" />
       {children}
     </button>
   );

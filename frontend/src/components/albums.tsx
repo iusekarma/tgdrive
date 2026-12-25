@@ -1,9 +1,12 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Images, Plus } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useNavigate } from "react-router-dom";
 
 import { api, type PhotoAlbum } from "../api";
+import { photoFolderUrl } from "../format";
 import { cachedThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
+import { MenuItem } from "./menu";
 import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 
 // Albums: a picture that loads once it nears the screen, and the dialogs for
@@ -182,3 +185,16 @@ export function DeleteAlbumDialog({ album, onClose, onConfirm }: { album: PhotoA
 
 /** "1 photo or video", "12 photos and videos". */
 export const countText = (n: number) => (n === 1 ? "1 photo or video" : `${n.toLocaleString()} photos and videos`);
+
+/** "View in Photos", once the server says the folder has photos or videos right in it. Asks as the menu opens. */
+export function PhotosMenuItem({ drive, folder, close }: { drive: string; folder: string; close: () => void }) {
+  const navigate = useNavigate();
+  const found = useQuery({ queryKey: foldersKey(drive), queryFn: () => api.galleryFolders(drive) });
+  if (!found.data?.folders.some((f) => f.id === folder)) return null;
+  return (
+    <MenuItem onSelect={() => (close(), navigate(photoFolderUrl(drive, folder)))}>
+      <Images size={16} />
+      View in Photos
+    </MenuItem>
+  );
+}

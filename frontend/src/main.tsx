@@ -6,7 +6,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 
-import { ApiError, setVaultLockedHandler } from "./api";
+import { ApiError, setDriveLockedHandler, setVaultLockedHandler } from "./api";
 import App from "./App";
 import { applySavedTheme } from "./theme";
 
@@ -22,6 +22,8 @@ const queryClient = new QueryClient({
 
 // An idle timeout or a server restart locks the vault: send the app back to the login screen.
 setVaultLockedHandler(() => void queryClient.invalidateQueries({ queryKey: ["vault"] }));
+// A drive was: DriveGate sees it in the list, and asks for its password.
+setDriveLockedHandler(() => void queryClient.invalidateQueries({ queryKey: ["drives"] }));
 
 applySavedTheme();
 

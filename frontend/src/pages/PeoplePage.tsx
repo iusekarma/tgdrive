@@ -1,16 +1,22 @@
 import { useQuery } from "@tanstack/react-query";
-import { ArrowDownWideNarrow, Check, Eye, EyeOff, ScanFace, UserRound, UserRoundPen, X } from "lucide-react";
+import { Check, Eye, EyeOff, FolderInput, ScanFace, UserRound, UserRoundPen, X } from "lucide-react";
 import { useEffect, useRef, useState, type MouseEvent } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { api, type Person } from "../api";
 import { countText } from "../components/albums";
 import { Bar, Empty, Tabs } from "../components/galleryBars";
-import { Menu, MENU_ROW, MenuHeading, MenuItem } from "../components/menu";
+import { Menu, MenuChoice, MenuItem } from "../components/menu";
+import { BarButton, SelectionFrame } from "../components/browserBars";
+import { OrderMenu } from "../components/SortMenu";
+import { ShowMenu } from "../components/pageBars";
+import { SearchDrive } from "../components/finds";
+import { useFoundFaces } from "../components/foundFaces";
 import { FacePicture, FacesDialog, useFaces, usePeople, useRefreshPeople, WhoDialog } from "../components/people";
 import { Dock, Page, Toast } from "../components/shell";
-import { Button, ErrorNote, ICON_BUTTON } from "../components/ui";
-import { driveUrl, peopleUrl, personUrl } from "../format";
+import { Button, ErrorNote, ICON_BUTTON, Segmented } from "../components/ui";
+import { useWork, WorkChip } from "../components/work";
+import { driveUrl, peopleUrl, personUrl, photoFolderUrl, photoFoldersUrl } from "../format";
 import { compareNames } from "../sorting";
 
 const ORDERS = { files: "Most photos", name: "Name", alike: "Similar faces" };
@@ -41,41 +47,6 @@ function useSavedOrder(): [Order, (order: Order) => void] {
 /** By name, those without one after the others, in the order they were. */
 const byName = (people: Person[]) =>
   [...people].sort((a, b) => (a.name && b.name ? compareNames(a.name, b.name) : a.name ? -1 : b.name ? 1 : 0));
-
-function OrderMenu({ order, onChange }: { order: Order; onChange: (order: Order) => void }) {
-  return (
-    <Menu
-      label={`Sorted by ${ORDERS[order].toLowerCase()}`}
-      width="w-52"
-      buttonClass="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2 text-[13px] text-muted transition-colors hover:text-ink"
-      trigger={
-        <>
-          <ArrowDownWideNarrow size={15} aria-hidden="true" />
-          <span className="hidden @2xl:inline">{ORDERS[order]}</span>
-        </>
-      }
-    >
-      {(close) => (
-        <>
-          <MenuHeading>Sort by</MenuHeading>
-          {(Object.keys(ORDERS) as Order[]).map((key) => (
-            <button
-              key={key}
-              type="button"
-              role="menuitemradio"
-              aria-checked={order === key}
-              className={MENU_ROW}
-              onClick={() => (close(), onChange(key))}
-            >
-              <Check size={15} className={order === key ? "text-accent" : "invisible"} aria-hidden="true" />
-              {ORDERS[key]}
-            </button>
-          ))}
-        </>
-      )}
-    </Menu>
-  );
-}
 
 function Card({ drive, person, folder, selected, selecting, onToggle, onName }: {
   drive: string;
@@ -131,10 +102,19 @@ function Card({ drive, person, folder, selected, selecting, onToggle, onName }: 
   );
 }
 
+type Shown = "people" | "faces" | "loose";
+const SHOWN: { value: Shown; label: string }[] = [
+  { value: "people", label: "People" },
+  { value: "faces", label: "All faces" },
+  { value: "loose", label: "Not grouped" },
+];
+
 /** Everyone found in a drive's photos: those in the most first, by name, or by who looks like whom.
- * Under a folder (:folderId), only who is in it, at any depth. */
+ * Under a folder (:folderId), only who is in it, at any depth. With ?show=faces,
+ * every face instead, or (loose) those of no one yet. */
 export default function PeoplePage() {
   const { drive = "", folderId: folder = null } = useParams();
+  const navigate = useNavigate();
   const listing = useQuery({ queryKey: ["nodes", drive, folder], queryFn: () => api.list(drive, folder), enabled: folder !== null });
   const path = listing.data?.path ?? [];
   const name = path[path.length - 1]?.name ?? "folder";
@@ -142,16 +122,22 @@ export default function PeoplePage() {
   const [order, setOrder] = useSavedOrder();
   const people = usePeople(drive, here?.enabled === true, { alike: order === "alike", folder });
   // Whether this folder is among what is looked through.
-  const covered = !here?.folder || path.some((c) => c.id === here.folder) || (folder !== null && !listing.data);
+  const covered = !here?.folders || path.some((c) => here.folders?.includes(c.id)) || (folder !== null && !listing.data);
   const refresh = useRefreshPeople(drive);
+  const [params, setParams] = useSearchParams();
+  const show = params.get("show");
+  const byFace = here?.enabled === true && (show === "faces" || show === "loose");
+  const shownAs: Shown = byFace ? (show as Shown) : "people";
+  const showAs = (next: Shown) => setParams(next === "people" ? {} : { show: next }, { replace: true });
+  const [notice, setNotice] = useState<string | null>(null);
+  const faces = useFoundFaces({ drive, folder, loose: show === "loose", enabled: byFace, onNotice: setNotice });
   const [setup, setSetup] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
   const [naming, setNaming] = useState<Person | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<string | null>(null);
   const [joining, setJoining] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
-  const found = here?.enabled ? (people.data?.people ?? []) : [];
+  const found = here?.enabled && !byFace ? (people.data?.people ?? []) : [];
   const all = order === "name" ? byName(found) : found;
   const shown = all.filter((p) => !p.hidden);
   const hidden = all.filter((p) => p.hidden);
@@ -163,11 +149,12 @@ export default function PeoplePage() {
   const into = [...chosen].sort((a, b) => Number(b.name !== null) - Number(a.name !== null) || b.files - a.files)[0];
   const rest = chosen.filter((p) => p !== into);
   const looking = here?.enabled && here.missing > 0;
+  const work = useWork(drive, ["faces", "fullfaces"], `${here?.job?.state} ${here?.full_job?.state}`);
 
   useEffect(() => {
     setSelected(new Set());
     anchor.current = null;
-  }, [drive, folder]);
+  }, [drive, folder, byFace]);
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (document.querySelector("dialog[open]") || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -215,28 +202,44 @@ export default function PeoplePage() {
   return (
     <>
       <Page>
-        <Bar drive={drive} title="People" back={folder ? { to: driveUrl(drive, folder), label: `Back to ${name}` } : undefined} />
+        <Bar
+          drive={drive}
+          steps={folder ? [{ name: "Folders", to: photoFoldersUrl(drive) }, { name, to: photoFolderUrl(drive, folder) }, { name: "People" }] : [{ name: "People" }]}
+        >
+          <SearchDrive drive={drive} />
+        </Bar>
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
-          <div className="flex items-end gap-4">
-            <div className="min-w-0 flex-1">
-              <h1 className="text-2xl font-semibold tracking-tight">{folder ? `People in ${name}` : "People"}</h1>
+          <div className="flex flex-wrap items-end gap-x-2 gap-y-3">
+            <div className="min-w-0 flex-1 basis-72">
+              <h1 className="text-2xl font-semibold tracking-tight">{folder ? `${byFace ? "Faces" : "People"} in ${name}` : byFace ? "Faces" : "People"}</h1>
               <p className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
                 {!here?.enabled
                   ? server?.available && !here ? "Loading…" : "Who is in your photos and videos"
-                  : people.isPending ? "Loading…" : `${shown.length.toLocaleString()} ${shown.length === 1 ? "person" : "people"}`}
+                  : byFace ? faces.text : people.isPending ? "Loading…" : `${shown.length.toLocaleString()} ${shown.length === 1 ? "person" : "people"}`}
                 {folder && (
                   <Link to={peopleUrl(drive)} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
                     Show all of {drive}
                   </Link>
                 )}
-                {here?.enabled && (server?.ready === false || looking) && (
+                <WorkChip tasks={work} onDetails={() => setSetup(true)} />
+                {here?.enabled && work.length === 0 && (server?.ready === false || looking) && (
                   <button type="button" onClick={() => setSetup(true)} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
                     {server?.ready === false ? "The model isn’t here yet" : `${here.missing.toLocaleString()} still to look at`}
                   </button>
                 )}
               </p>
             </div>
-            {all.length > 1 && <OrderMenu order={order} onChange={setOrder} />}
+            {byFace && faces.total > 0 && (
+              <Button size="sm" disabled={faces.gathering} title="Every face but those already named or marked as no one (Ctrl+A)" onClick={() => void faces.selectAll()}>
+                Select all
+              </Button>
+            )}
+            {folder && here?.enabled && here.with_faces > 0 && (
+              <Button size="sm" disabled={faces.gathering} title="Give every face in this folder that has no name yet the same one" onClick={() => void faces.nameAll()}>
+                <UserRoundPen size={14} aria-hidden="true" />
+                Everyone here is…
+              </Button>
+            )}
             {here?.enabled && (
               <Menu label="People settings">
                 {(close) => (
@@ -245,6 +248,12 @@ export default function PeoplePage() {
                       <ScanFace size={16} />
                       Find people…
                     </MenuItem>
+                    {folder && (
+                      <MenuItem onSelect={() => (close(), navigate(driveUrl(drive, folder)))}>
+                        <FolderInput size={16} />
+                        Open {name} in Files
+                      </MenuItem>
+                    )}
                     {hidden.length > 0 && (
                       <MenuItem onSelect={() => (close(), setShowHidden(!showHidden))}>
                         {showHidden ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -256,13 +265,29 @@ export default function PeoplePage() {
               </Menu>
             )}
           </div>
-          <div className="sticky top-14 z-20 -mx-4 mt-3 flex h-12 items-center bg-paper px-4 @3xl:-mx-8 @3xl:px-8">
-            <Tabs drive={drive} here="people" />
-          </div>
+          <Tabs drive={drive} here="people">
+            {here?.enabled && (
+              <>
+                <span className="hidden @3xl:block">
+                  <Segmented label="What to show" value={shownAs} onChange={showAs} options={SHOWN} />
+                </span>
+                <ShowMenu on={byFace} className="@3xl:hidden">
+                  {(close) =>
+                    SHOWN.map(({ value, label }) => (
+                      <MenuChoice key={value} on={shownAs === value} onSelect={() => (close(), showAs(value))}>
+                        {label}
+                      </MenuChoice>
+                    ))
+                  }
+                </ShowMenu>
+              </>
+            )}
+            {all.length > 1 && <OrderMenu value={order} options={Object.entries(ORDERS) as [Order, string][]} onChange={setOrder} />}
+          </Tabs>
           <ErrorNote>{(failed ?? listing.error ?? people.error)?.message}</ErrorNote>
           {folder && here?.enabled && !covered && (
             <p className="mt-4 flex flex-wrap items-center gap-3 text-sm text-muted">
-              New photos in this folder aren’t looked at: only another folder’s are.
+              New photos in this folder aren’t looked at, only those in the folders chosen.
               <Button size="sm" onClick={() => setSetup(true)}>
                 Change
               </Button>
@@ -279,15 +304,21 @@ export default function PeoplePage() {
               </span>
             </Empty>
           )}
-          {here?.enabled && people.isSuccess && all.length === 0 && (
+          {here?.enabled && !byFace && people.isSuccess && all.length === 0 && (
             <Empty title={looking || here.grouping || !server?.ready ? "No one yet" : "No one found"} Icon={UserRound}>
               {looking || here.grouping || !server?.ready
                 ? "People show up here as photos are looked at."
                 : folder
                   ? "No one is in this folder’s photos who is in at least three in the drive."
                   : "Someone shows up here once they are in at least three photos."}
+              {here.with_faces > 0 && (
+                <span className="mt-4 block">
+                  <Button onClick={() => setParams({ show: "faces" }, { replace: true })}>See every face</Button>
+                </span>
+              )}
             </Empty>
           )}
+          {faces.list}
           {shown.length > 0 && cards(shown)}
           {showHidden && hidden.length > 0 && (
             <section className="mt-12" aria-labelledby="hidden-people">
@@ -308,25 +339,14 @@ export default function PeoplePage() {
             </Toast>
           )}
           {selecting && (
-            <div
-              role="toolbar"
-              aria-label="Selection"
-              className="flex max-w-full flex-wrap items-center gap-1 rounded-2xl border border-line bg-surface p-1.5 shadow-xl shadow-black/25"
-            >
-              <button type="button" onClick={() => setSelected(new Set())} aria-label="Clear selection" title="Clear selection (Esc)" className={ICON_BUTTON}>
-                <X size={17} />
-              </button>
-              <span className="pl-1 pr-2 text-sm tabular-nums" aria-live="polite">
-                {chosen.length.toLocaleString()} selected
-              </span>
-              <Button size="sm" onClick={() => (setNotice(null), setJoining(true))}>
-                <UserRoundPen size={14} aria-hidden="true" />
-                {chosen.length === 1 ? "Name or merge…" : "Same person…"}
-              </Button>
-            </div>
+            <SelectionFrame count={chosen.length} onClear={() => setSelected(new Set())} wrap>
+              <BarButton Icon={UserRoundPen} label={chosen.length === 1 ? "Name or merge…" : "Same person…"} onClick={() => (setNotice(null), setJoining(true))} />
+            </SelectionFrame>
           )}
+          {faces.bar}
         </Dock>
       </Page>
+      {faces.over}
       {joining && into && (
         <WhoDialog
           drive={drive}

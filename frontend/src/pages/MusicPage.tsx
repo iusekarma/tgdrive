@@ -1,11 +1,10 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Lock, Music, Pause, Settings2 } from "lucide-react";
+import { Music, Settings2 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Link, NavLink, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
 
 import {
   api,
-  ApiError,
   type Album,
   type AlbumSort,
   type Artist,
@@ -16,8 +15,11 @@ import {
   type SongSort,
 } from "../api";
 import { SearchBox } from "../components/browserBars";
+import { TabRow, Trail, type Step } from "../components/pageBars";
+import { OrderMenu } from "../components/SortMenu";
 import { Page, Topbar } from "../components/shell";
-import { Button, ICON_BUTTON } from "../components/ui";
+import { Button, ErrorNote, ICON_BUTTON, useSubmit } from "../components/ui";
+import { Offer, useWork, WorkChip } from "../components/work";
 import { driveUrl, formatDuration } from "../format";
 import { Cover } from "../music/Cover";
 import { FavouritesView, PlaylistsView, PlaylistView, QueuesView, QueueView } from "../music/CollectionViews";
@@ -26,25 +28,24 @@ import { HomeView, MixView } from "../music/HomeViews";
 import { YearView } from "../music/YearView";
 import { LibraryDialog } from "../music/LibraryDialog";
 import { artistUrl, genreUrl, musicUrl } from "../music/links";
-import { AlbumTile, ArtistTile, Back, Empty, Grid, Heading, Hero, HERO_ART, More, PlayButtons, plural, Sort } from "../music/pieces";
+import { AlbumTile, ArtistTile, Empty, Grid, Heading, Hero, HERO_ART, More, NameShown, PlayButtons, plural } from "../music/pieces";
 import { Rating, StarButton } from "../music/marks";
 import { QUEUE_MAX, usePlayer } from "../music/player";
+import { SearchAll } from "../components/finds";
 import { useFuzzySearch } from "../saved";
 import { SongList } from "../music/SongList";
 
 const PAGE = 300;
-const VIEWS = [
-  { view: "home", label: "Home" },
-  { view: "albums", label: "Albums" },
-  { view: "artists", label: "Artists" },
-  { view: "songs", label: "Songs" },
-  { view: "genres", label: "Genres" },
-  { view: "playlists", label: "Playlists" },
-  { view: "queues", label: "Queues" },
-  { view: "history", label: "History" },
-  { view: "stats", label: "Stats" },
-] as const;
-type View = (typeof VIEWS)[number]["view"];
+type View = "home" | "albums" | "artists" | "songs" | "genres" | "playlists" | "queues" | "history" | "stats";
+const VIEWS: Record<View, string> = {
+  home: "Home", albums: "Albums", artists: "Artists", songs: "Songs", playlists: "Playlists",
+  genres: "Genres", queues: "Queues", history: "History", stats: "Stats",
+};
+/** Those with a tab of their own; the others are under More. */
+const TABS: View[] = ["home", "albums", "artists", "songs", "playlists"];
+const MORE: View[] = ["genres", "queues", "history", "stats"];
+/** Pages that belong to another's tab. */
+const UNDER: Record<string, View> = { favourites: "playlists", mixes: "home", year: "stats" };
 
 // --- the library's own views --------------------------------------------------------
 
@@ -61,7 +62,7 @@ function AlbumsView({ drive }: { drive: string }) {
     <>
       <div className="mb-5 flex items-center justify-between gap-3">
         <p className="text-sm text-muted">{albums.data && plural(albums.data.pages[0].total, "album")}</p>
-        <Sort value={sort} onChange={setSort} options={[["name", "Name"], ["artist", "Artist"], ["year", "Year"], ["added", "Recently added"]]} />
+        <OrderMenu value={sort} onChange={setSort} options={[["name", "Name"], ["artist", "Artist"], ["year", "Year"], ["added", "Recently added"]]} />
       </div>
       {albums.data && list.length === 0 && <Empty>No albums yet.</Empty>}
       <Grid>{list.map((a) => <AlbumTile key={a.id} drive={drive} album={a} />)}</Grid>
@@ -83,7 +84,7 @@ function ArtistsView({ drive }: { drive: string }) {
     <>
       <div className="mb-5 flex items-center justify-between gap-3">
         <p className="text-sm text-muted">{artists.data && plural(artists.data.pages[0].total, "artist")}</p>
-        <Sort value={sort} onChange={setSort} options={[["name", "Name"], ["songs", "Most songs"], ["albums", "Most albums"]]} />
+        <OrderMenu value={sort} onChange={setSort} options={[["name", "Name"], ["songs", "Most songs"], ["albums", "Most albums"]]} />
       </div>
       {artists.data && list.length === 0 && <Empty>No artists yet.</Empty>}
       <Grid>{list.map((a) => <ArtistTile key={a.id} drive={drive} artist={a} />)}</Grid>
@@ -112,7 +113,7 @@ function Songs({ drive, filter, source }: { drive: string; filter: { q?: string;
         <PlayButtons drive={drive} source={source} songs={all} />
         <div className="flex items-center gap-3">
           <p className="text-sm text-muted">{songs.data && plural(total, "song")}</p>
-          <Sort
+          <OrderMenu
             value={sort}
             onChange={setSort}
             options={[["album", "Album"], ["title", "Title"], ["artist", "Artist"], ["year", "Year"], ["added", "Recently added"], ["duration", "Length"], ["plays", "Most played"], ["last_played", "Last played"], ["first_played", "First played"]]}
@@ -154,7 +155,6 @@ function AlbumView({ drive, id }: { drive: string; id: string }) {
   const source = `album ${a.name}`;
   return (
     <>
-      <Back to={musicUrl(drive, "albums")}>Albums</Back>
       <Hero
         art={<Cover drive={drive} id={a.cover} kind="album" className={HERO_ART} rounded="rounded-2xl" />}
         eyebrow={a.from_folder ? "Folder" : "Album"}
@@ -200,7 +200,6 @@ function ArtistView({ drive, id }: { drive: string; id: string }) {
   const source = `artist ${a.name}`;
   return (
     <>
-      <Back to={musicUrl(drive, "artists")}>Artists</Back>
       <Hero
         art={<Cover drive={drive} id={a.cover} kind="artist" className={HERO_ART} rounded="rounded-full" />}
         eyebrow="Artist"
@@ -234,7 +233,6 @@ function GenreView({ drive, name }: { drive: string; name: string }) {
   const albums = useQuery({ queryKey: ["music", drive, "albums", "genre", name], queryFn: () => api.albums(drive, { genre: name, sort: "artist", limit: 2000 }) });
   return (
     <>
-      <Back to={musicUrl(drive, "genres")}>Genres</Back>
       <h1 className="mb-6 text-3xl font-semibold tracking-tight">{name}</h1>
       {albums.data && albums.data.albums.length > 0 && (
         <>
@@ -253,17 +251,20 @@ function SearchResults({ drive, q, fuzzy }: { drive: string; q: string; fuzzy: b
   const data = results.data;
   if (!data) return <Empty>Searching…</Empty>;
   const { totals } = data;
-  if (!totals.songs && !totals.albums && !totals.artists) {
-    return (
-      <Empty>
-        Nothing matches “{q}”.
-        {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
-      </Empty>
-    );
-  }
+  const none = !totals.songs && !totals.albums && !totals.artists;
   return (
     <>
-      <h1 className="mb-6 truncate text-2xl font-semibold tracking-tight">Results for “{q}”</h1>
+      <h1 className="truncate text-2xl font-semibold tracking-tight">Results for “{q}”</h1>
+      <div className="mb-6 mt-1 flex h-7 items-center gap-3 text-sm text-muted">
+        <p className="truncate">In Music</p>
+        <SearchAll drive={drive} q={q} />
+      </div>
+      {none && (
+        <Empty>
+          Nothing matches “{q}”.
+          {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
+        </Empty>
+      )}
       {data.artists.length > 0 && (
         <>
           <Heading>Artists</Heading>
@@ -288,67 +289,37 @@ function SearchResults({ drive, q, fuzzy }: { drive: string; q: string; fuzzy: b
 
 // --- the library as a whole ------------------------------------------------------------
 
-/** Reading songs' tags on the server: how far along, or that some still need reading. */
-function ScanBanner({ drive, overview }: { drive: string; overview: MusicOverview }) {
+/** That some songs' tags still have to be read, or couldn't be. While they are, the page's chip says how far. */
+function ScanOffer({ drive, overview }: { drive: string; overview: MusicOverview }) {
   const queryClient = useQueryClient();
-  const job: ScanJob | null = overview.scan;
+  const { busy, error, run } = useSubmit();
+  const job = overview.scan;
   const untagged = overview.counts?.untagged ?? 0;
-  const refresh = () => void queryClient.invalidateQueries({ queryKey: ["music", drive] });
-  const act = (fn: () => Promise<unknown>) => () => void fn().then(refresh, refresh);
-  const box = "mb-6 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-line bg-surface px-4 py-3 text-sm";
-
-  if (job && (job.state === "running" || job.state === "waiting")) {
-    const seen = job.done + job.skipped + job.failed;
-    const pct = job.total ? Math.floor((seen / job.total) * 100) : 0;
-    return (
-      <div className={box} role="status">
-        <div className="min-w-0 flex-1 space-y-1.5">
-          <p>
-            Reading song details… <span className="tabular-nums text-muted">{seen.toLocaleString()} of {job.total.toLocaleString()}</span>
-            {job.wait && <span className="text-muted"> · Telegram asked to wait; trying again in {Math.ceil(job.wait.retry_in)} s</span>}
-          </p>
-          <span className="block h-1 overflow-hidden rounded-full bg-ink/10">
-            <span className="block h-full rounded-full bg-accent transition-[width]" style={{ width: `${pct}%` }} />
-          </span>
-        </div>
-        <Button size="sm" onClick={act(() => api.pauseScan(drive))}>
-          <Pause size={14} aria-hidden="true" />
-          Pause
-        </Button>
-      </div>
-    );
-  }
-  if (job && job.state === "paused") {
-    return (
-      <div className={box}>
-        <p className="min-w-0 flex-1">
-          Reading song details is paused, {plural(job.left, "song")} to go.
-          {job.error && <span className="block text-xs text-danger">{job.error}</span>}
-        </p>
-        <Button size="sm" variant="primary" onClick={act(() => api.resumeScan(drive))}>Resume</Button>
-        <Button size="sm" onClick={act(() => api.cancelScan(drive))}>Stop</Button>
-      </div>
-    );
-  }
-  if (untagged > 0) {
-    return (
-      <div className={box}>
-        <p className="min-w-0 flex-1">
-          {plural(untagged, "song has", "songs have")} no details yet, so {untagged === 1 ? "it shows its" : "they show their"} file name.
-          <span className="block text-xs text-muted">Reading them fetches the start and end of each song from Telegram.</span>
-        </p>
-        <Button size="sm" variant="primary" onClick={act(() => api.startScan(drive, null))}>Read details</Button>
-      </div>
-    );
-  }
-  if (job && job.state === "done" && job.failed > 0) {
-    return (
-      <div className={box}>
-        <p className="min-w-0 flex-1 text-danger">{plural(job.failed, "song")} couldn't be read: {job.failed === 1 ? "its" : "their"} stored data failed its integrity check.</p>
-      </div>
-    );
-  }
-  return null;
+  const failed = job?.state === "done" ? job.failed : 0;
+  if ((job && job.state !== "done") || (untagged === 0 && failed === 0)) return null;
+  const start = () =>
+    run(async () => {
+      await api.startScan(drive, null);
+      await queryClient.invalidateQueries({ queryKey: ["music", drive] });
+    });
+  return (
+    <div className="mb-6">
+      <Offer>
+        {untagged > 0 ? (
+          <>
+            <p className="min-w-0 flex-1 basis-64">
+              {plural(untagged, "song has", "songs have")} no details yet, so {untagged === 1 ? "it shows its" : "they show their"} file name.
+              <span className="block text-xs text-muted">Reading them fetches the start and end of each song from Telegram.</span>
+            </p>
+            <Button size="sm" disabled={busy} onClick={() => void start()}>Read details</Button>
+          </>
+        ) : (
+          <p className="min-w-0 flex-1 text-danger">{plural(failed, "song")} couldn't be read: {failed === 1 ? "its" : "their"} stored data failed its integrity check.</p>
+        )}
+      </Offer>
+      <ErrorNote>{error}</ErrorNote>
+    </div>
+  );
 }
 
 /** While tags are being read, the lists catch up every few seconds. */
@@ -382,17 +353,6 @@ function Setup({ onSetUp }: { onSetUp: () => void }) {
   );
 }
 
-function Locked({ drive }: { drive: string }) {
-  const navigate = useNavigate();
-  return (
-    <div className="mx-auto max-w-md py-16 text-center">
-      <Lock size={28} className="mx-auto mb-4 text-brass" aria-hidden="true" />
-      <h1 className="text-xl font-semibold">{drive} is locked</h1>
-      <Button variant="primary" className="mt-5" onClick={() => navigate("/", { state: { unlock: drive } })}>Unlock</Button>
-    </div>
-  );
-}
-
 /** /d/:drive/music[/home|albums|artists|songs|genres|playlists|queues[/:id]|mixes/:id|year[/:year]|favourites|history|stats] */
 export default function MusicPage() {
   const { drive = "", "*": rest = "" } = useParams();
@@ -415,6 +375,7 @@ export default function MusicPage() {
     },
   });
   useRefreshWhileScanning(drive, overview.data?.scan);
+  const work = useWork(drive, ["tags"], overview.data?.scan?.state);
 
   // Another device may have played on since: carry on with its queue here,
   // unless something is playing.
@@ -433,15 +394,28 @@ export default function MusicPage() {
     return () => clearTimeout(timer);
   }, [typed, q, setParams]);
 
-  const locked = overview.error instanceof ApiError && overview.error.locked === "drive";
   const data = overview.data;
   const counts = data?.counts;
-  const tab: View = view === "favourites" ? "playlists" : ((VIEWS.find((v) => v.view === view)?.view ?? "home") as View);
+  const tab: View = view === undefined ? "home" : (UNDER[view] ?? (Object.hasOwn(VIEWS, view) ? (view as View) : "home"));
+  const [shown, setShown] = useState<string | null>(null);
   const detail = id !== undefined;
 
+  const viewUrl = (v: View) => musicUrl(drive, v === "home" ? undefined : v);
+  // What is open within a tab: named by its page once loaded.
+  const item = q ? null : view === "year" ? String(Number(id) || new Date().getFullYear()) : view === "genres" && detail ? id : detail || view === "favourites" ? (shown ?? "…") : null;
+  const steps: Step[] = [
+    { name: drive, to: driveUrl(drive) },
+    { name: "Music", to: musicUrl(drive) },
+    ...(q ? [{ name: "Search" }] : tab === "home" ? [] : [{ name: VIEWS[tab], to: viewUrl(tab) }]),
+    ...(item ? [{ name: item }] : []),
+  ];
+  const asTab = (v: View) => ({ key: v, label: VIEWS[v], to: viewUrl(v) });
+  const tabs = data?.settings && counts?.songs !== 0 && (
+    <TabRow label="Library" tabs={TABS.map(asTab)} more={MORE.map(asTab)} here={q ? null : tab} />
+  );
+
   let body: ReactNode;
-  if (locked) body = <Locked drive={drive} />;
-  else if (overview.error) body = <Empty>{overview.error.message}</Empty>;
+  if (overview.error) body = <Empty>{overview.error.message}</Empty>;
   else if (!data) body = <Empty>Loading…</Empty>;
   else if (!data.settings) body = <Setup onSetUp={() => setSetup(true)} />;
   else if (q) body = <SearchResults drive={drive} q={q} fuzzy={fuzzy} />;
@@ -456,36 +430,22 @@ export default function MusicPage() {
   else {
     body = (
       <>
-        <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight">Music</h1>
-            {counts && (
-              <p className="mt-1 text-sm text-muted">
-                {[plural(counts.songs, "song"), plural(counts.albums, "album"), plural(counts.artists, "artist"),
-                  counts.duration ? formatDuration(counts.duration) : null].filter(Boolean).join(" · ")}
-              </p>
-            )}
-          </div>
+        <h1 className="text-2xl font-semibold tracking-tight">{tab === "home" ? "Music" : VIEWS[tab]}</h1>
+        <div className="mt-1 flex h-7 items-center gap-3 text-sm text-muted">
+          <p className="truncate">
+            {counts &&
+              [plural(counts.songs, "song"), plural(counts.albums, "album"), plural(counts.artists, "artist"),
+                counts.duration ? formatDuration(counts.duration) : null].filter(Boolean).join(" · ")}
+          </p>
+          <WorkChip tasks={work} />
         </div>
-        <ScanBanner drive={drive} overview={data} />
+        {tabs}
+        <div className="h-5" />
+        <ScanOffer drive={drive} overview={data} />
         {counts && counts.songs === 0 ? (
           <Empty>No songs in the library's folders yet.</Empty>
         ) : (
           <>
-            <nav aria-label="Library" className="no-scrollbar -mx-1 mb-6 flex gap-1 overflow-x-auto border-b border-line">
-              {VIEWS.map((v) => (
-                <NavLink
-                  key={v.view}
-                  to={musicUrl(drive, v.view === "home" ? undefined : v.view)}
-                  end
-                  className={() =>
-                    `-mb-px shrink-0 border-b-2 px-3 pb-2.5 pt-1 text-sm transition-colors ${tab === v.view ? "border-ink font-medium text-ink" : "border-transparent text-muted hover:text-ink"}`
-                  }
-                >
-                  {v.label}
-                </NavLink>
-              ))}
-            </nav>
             {tab === "home" && <HomeView drive={drive} />}
             {tab === "albums" && <AlbumsView drive={drive} />}
             {tab === "artists" && <ArtistsView drive={drive} />}
@@ -504,11 +464,9 @@ export default function MusicPage() {
   return (
     <Page>
       <Topbar>
-        <nav aria-label="Location" className={`flex min-w-0 flex-1 items-center gap-1 text-sm ${searchOpen || typed ? "@max-2xl:hidden" : ""}`}>
-          <Link to={driveUrl(drive)} className="truncate rounded px-1.5 py-1 text-muted hover:bg-ink/5 hover:text-ink">{drive}</Link>
-          <span className="text-muted" aria-hidden="true">/</span>
-          <Link to={musicUrl(drive)} className="truncate rounded px-1.5 py-1 font-medium hover:bg-ink/5">Music</Link>
-        </nav>
+        <div className={`flex min-w-0 flex-1 ${searchOpen || typed ? "@max-2xl:hidden" : ""}`}>
+          <Trail most={4} steps={steps} />
+        </div>
         {data?.settings && (
           <>
             <SearchBox
@@ -528,7 +486,12 @@ export default function MusicPage() {
           </>
         )}
       </Topbar>
-      <main className="mx-auto w-full max-w-7xl shrink-0 px-4 pb-24 pt-6 @3xl:px-8 lg:pt-8">{body}</main>
+      <main className="mx-auto w-full max-w-7xl shrink-0 px-4 pb-24 pt-6 @3xl:px-8">
+        {/* A page within a tab, or a search, has its own title below the tabs. */}
+        {(q || item) && tabs}
+        {(q || item) && tabs && <div className="h-5" />}
+        <NameShown value={setShown}>{body}</NameShown>
+      </main>
       {setup && data && <LibraryDialog drive={drive} settings={data.settings} onClose={() => setSetup(false)} />}
     </Page>
   );

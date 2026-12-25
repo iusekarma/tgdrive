@@ -13,6 +13,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 
 import { api, type CacheState, type PlayReport, type QueueDetail, type QueueEdit, type QueueSummary, type Song } from "../api";
+import { noteActivity } from "../activity";
 import { loadThumbnail } from "../thumbs";
 import { artistNames } from "./links";
 
@@ -816,7 +817,7 @@ function playId(): string {
 
 const SOURCE_KINDS: Record<string, string> = {
   album: "album", artist: "artist", genre: "genre", search: "search", all: "songs", history: "history", stats: "stats",
-  playlist: "playlist", favourites: "favourites", queue: "queue", mix: "mix",
+  playlist: "playlist", favourites: "favourites", queue: "queue", mix: "mix", folder: "folder",
 };
 /** Only the kind of source goes to the server ("album"), not its name. */
 const sourceKind = (source: string | null) => (source ? SOURCE_KINDS[source.split(" ")[0]] ?? "other" : null);
@@ -839,6 +840,7 @@ function usePlayReports(
   const send = useCallback((exit = false) => {
     const p = live.current;
     if (!p || p.listened < REPORT_FROM || p.listened === p.sent) return;
+    noteActivity(); // someone is listening
     const report: PlayReport = {
       id: p.id,
       song: p.song.id,

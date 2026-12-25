@@ -24,6 +24,7 @@ import {
   type UploadStatus,
   type UploadWait,
 } from "../api";
+import { noteActivity } from "../activity";
 import { formatDuration, formatSize } from "../format";
 import { infoKey } from "../fileinfo";
 import { refreshSoon } from "../refresh";
@@ -705,8 +706,10 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       await syncNow();
       if (stopped) return;
       const going = (s: { status: string }) => ACTIVE.includes(s.status as Status);
+      const mine = itemsRef.current.some(going);
+      if (mine) noteActivity(); // even while it only waits for Telegram
       const busy =
-        itemsRef.current.some(going) ||
+        mine ||
         [...lineRef.current.others.values()].some(going) ||
         importsRef.current.some(going);
       timer = window.setTimeout(() => void tick(), busy ? SYNC_BUSY_MS : SYNC_IDLE_MS);

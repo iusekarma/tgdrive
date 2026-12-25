@@ -697,6 +697,44 @@ class MusicApiTest(unittest.TestCase):
 
 
 
+    def test_searching_the_whole_drive(self):
+        get = lambda **q: self.c.get("/api/drives/main/search/library", params=q)
+        music, trips = self.folder("Songs"), self.folder("Coast")
+        for i in range(3):
+            self.put(f"{i}.mp3", bytes([i]) * 50, music, title=f"Wave {i}", artist="Coast Band", album="Sea")
+        beach = self.put("beach.png", png(), trips)
+        self.c.post("/api/drives/main/albums", json={"name": "Coast days", "ids": [beach]})
+        found = get(q="coast").json()   # no music library yet
+        self.assertEqual(found["totals"], {"people": 0, "photo_albums": 1, "songs": 0, "albums": 0, "artists": 0})
+        self.assertEqual((found["photo_albums"][0]["name"], found["photo_albums"][0]["count"], found["songs"]), ("Coast days", 1, []))
+        self.assertTrue(found["photos"])
+        self.library([music])
+        found = get(q="COAST", limit=2).json()
+        self.assertEqual((found["totals"]["songs"], [s["title"] for s in found["songs"]]), (3, ["Wave 0", "Wave 1"]))
+        self.assertEqual((found["artists"][0]["name"], found["albums"][0]["name"]), ("Coast Band", "Sea"))
+        self.assertEqual(sum(get(q="caost").json()["totals"].values()), 0)
+        self.assertEqual(get(q="caost", fuzzy="true").json()["totals"], found["totals"])
+        self.assertEqual((get(q=" ").status_code, get(q="x", limit=0).status_code), (422, 422))
+
+    def test_which_files_are_songs(self):
+        among = lambda ids: [x["id"] for x in self.c.post("/api/drives/main/music/songs/among", json={"ids": ids}).json()["songs"]]
+        inside, outside = self.folder("Music"), self.folder("Voice notes")
+        a, b = self.put("a.mp3", b"a" * 50, inside, title="A"), self.put("b.mp3", b"b" * 50, inside)
+        c, text = self.put("c.mp3", b"c" * 50, outside), self.put("d.txt", b"d", inside)
+        self.assertEqual(among([a]), [])   # no library
+        self.library([inside])
+        self.assertEqual(among([b, c, text, "gone", a, b]), [b, a])
+
+    def test_automatic_requests_dont_put_off_the_idle_lock(self):
+        sessions = self._client.app.state.sessions
+        now = [sessions._clock()]
+        sessions._clock = lambda: now[0]
+        self.assertEqual(self.c.get("/api/drives").status_code, 200)
+        for headers, step, status in (({}, 1000, 200), ({"X-Tgdrive-Automatic": "1"}, 1000, 200),
+                                      ({"X-Tgdrive-Automatic": "1"}, 1000, 401)):
+            now[0] += step
+            self.assertEqual(self.c.get("/api/drives", headers=headers).status_code, status)
+
 class TagReaderTest(unittest.IsolatedAsyncioTestCase):
     async def read(self, data: bytes, name="x.mp3"):
         calls = []

@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { UserRound } from "lucide-react";
+import { FolderPlus, UserRound } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 
@@ -7,10 +7,10 @@ import { api, type DriveFaces, type Faces, type FileFace, type Person } from "..
 import { formatSize, personUrl } from "../format";
 import { compareNames } from "../sorting";
 import { countText } from "./albums";
-import { Progress } from "./ContentSearch";
-import { FolderName, FolderPicker, ROOT } from "./FolderPicker";
+import { FolderList, FolderPicker, ROOT } from "./FolderPicker";
 import { Menu, MENU_ROW, MenuDivider, MenuItem } from "./menu";
 import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
+import { Progress, waitText } from "./work";
 
 // People: who is in the photos. Setting it up, a face, saying who someone is,
 // and the people in one file. Shared by the gallery and the details.
@@ -118,10 +118,10 @@ function Look({ label, job, done, total, busy, onResume }: {
       <p className="mb-2">
         {label}, {done.toLocaleString()} of {total.toLocaleString()}
       </p>
-      <Progress done={done} total={total} label={label} />
+      <Progress done={done} total={total} label={label} paused={job?.state === "paused"} />
       {(job?.state === "paused" || job?.wait) && (
         <p className="mt-2 flex items-center gap-2 text-[13px] text-muted">
-          {job.state === "paused" ? "Paused." : "Waiting for Telegram."}
+          {job.state === "paused" ? "Paused." : job.wait && `${waitText(job.wait)}.`}
           {job.state === "paused" && (
             <Button size="sm" disabled={busy} onClick={onResume}>
               Resume
@@ -138,7 +138,7 @@ function Look({ label, job, done, total, busy, onResume }: {
  * turning it on in this drive. Later, how far it is, and changing it. */
 export function FacesDialog({ drive, folder: opened, onClose }: {
   drive: string;
-  /** Picked to begin with. */
+  /** Picked to begin with, besides those there are. */
   folder?: string;
   onClose: () => void;
 }) {
@@ -155,11 +155,18 @@ export function FacesDialog({ drive, folder: opened, onClose }: {
   const full = picked ?? here?.full ?? false;
   const model = server?.model;
   // undefined: as it is now.
-  const [pickedFolder, setPickedFolder] = useState<string | null | undefined>(opened);
+  const [pickedFolders, setPickedFolders] = useState<string[] | null | undefined>();
+  const [adding, setAdding] = useState(opened);
   const [choosing, setChoosing] = useState(false);
-  const folder = pickedFolder === undefined ? (here?.folder ?? null) : pickedFolder;
-  const elsewhere = here !== undefined && folder !== here.folder;
-  const there = useQuery({ queryKey: [...driveFacesKey(drive), "photos", folder], queryFn: () => api.photosForFaces(drive, folder), enabled: elsewhere });
+  const now = here?.folders ?? null;
+  const folders = pickedFolders !== undefined ? pickedFolders : adding ? [...new Set([...(now ?? []), adding])] : now;
+  const pickFolders = (next: string[] | null | undefined) => {
+    setPickedFolders(next);
+    setAdding(undefined);
+  };
+  const none = folders?.length === 0;
+  const elsewhere = here !== undefined && !none && [...(folders ?? [ROOT])].sort().join() !== [...(now ?? [ROOT])].sort().join();
+  const there = useQuery({ queryKey: [...driveFacesKey(drive), "photos", folders], queryFn: () => api.photosForFaces(drive, folders), enabled: elsewhere });
   const photos = elsewhere ? there.data : here?.photos;
   const toRead = photos && (photos.files > 0
     ? `Downloads what is left to read from Telegram: ${photos.files.toLocaleString()} ${photos.files === 1 ? "photo" : "photos"}, ${formatSize(photos.size)}.`
@@ -174,29 +181,27 @@ export function FacesDialog({ drive, folder: opened, onClose }: {
     <div className="space-y-4">
       <fieldset className="space-y-2">
         <legend className="mb-2 text-sm font-medium">Where to look</legend>
-        <Choice name="faces-where" chosen={folder === null && !choosing} onChoose={() => (setPickedFolder(null), setChoosing(false))} title={`All of ${drive}`} />
-        <Choice name="faces-where" chosen={folder !== null || choosing} onChoose={() => setChoosing(true)} title="One folder" about="With the folders in it." />
+        <Choice name="faces-where" chosen={folders === null && !choosing} onChoose={() => (pickFolders(null), setChoosing(false))} title={`All of ${drive}`} />
+        <Choice name="faces-where" chosen={folders !== null || choosing} onChoose={() => folders === null && setChoosing(true)} title="Only some folders" about="With the folders in them." />
+        {folders !== null && <FolderList drive={drive} folders={folders} onChange={(next) => (pickFolders(next), next.length === 0 && setChoosing(true))} />}
         {choosing ? (
           <FolderPicker
             drive={drive}
-            chosen={[ROOT]}
-            label={(name) => (name === null ? "Open a folder" : `Look in ${name}`)}
-            onPick={(id) => (setPickedFolder(id), setChoosing(false))}
-            onCancel={() => setChoosing(false)}
+            chosen={[ROOT, ...(folders ?? [])]}
+            label={(name, chosen) => (name === null ? "Open a folder" : chosen ? "Added already" : `Add ${name}`)}
+            onPick={(id) => (pickFolders([...(folders ?? []), id]), setChoosing(false))}
+            // With none left, back to how it is now.
+            onCancel={() => (none && pickFolders(undefined), setChoosing(false))}
           />
         ) : (
-          folder !== null && (
-            <p className="flex items-center gap-2 pl-3 text-sm">
-              <span className="min-w-0 break-words">
-                <FolderName drive={drive} id={folder} />
-              </span>
-              <Button size="sm" onClick={() => setChoosing(true)}>
-                Change
-              </Button>
-            </p>
+          folders !== null && (
+            <Button size="sm" onClick={() => setChoosing(true)}>
+              <FolderPlus size={15} aria-hidden="true" />
+              Add a folder
+            </Button>
           )
         )}
-        {here.enabled && elsewhere && folder !== null && (
+        {here.enabled && elsewhere && folders !== null && (
           <p className="text-[13px] text-muted">New photos elsewhere won’t be looked at. People already found there stay.</p>
         )}
       </fieldset>
@@ -214,9 +219,9 @@ export function FacesDialog({ drive, folder: opened, onClose }: {
     </div>
   );
   const save = async () => {
-    setHere(await api.setDriveFaces(drive, true, full, folder));
+    setHere(await api.setDriveFaces(drive, true, full, folders));
     setPicked(null);
-    setPickedFolder(undefined);
+    pickFolders(undefined);
   };
 
   return (
@@ -312,7 +317,7 @@ export function FacesDialog({ drive, folder: opened, onClose }: {
                 {here.grouping && " Those of the same person are being put together."}
                 {here.missing > 0 && " You can close this."}
               </p>
-              {here.folder !== null && here.total === 0 && <p>There are no photos or videos in the folder chosen, or it is in the trash.</p>}
+              {here.folders !== null && here.total === 0 && <p>There are no photos or videos in the folders chosen, or they are in the trash.</p>}
               {here.unframed > 0 && (
                 <div className="text-[13px] text-muted">
                   <p>
@@ -379,6 +384,7 @@ export function WhoDialog({
   title,
   face,
   others: also = [],
+  note = "Their photos are put together under one name. To undo it later, their faces have to be grouped from the start.",
   of,
   not,
   initial = "",
@@ -393,7 +399,9 @@ export function WhoDialog({
   /** Whom it is about. */
   face: string | null;
   /** More of them, if it is about several people who are one. */
-  others?: Person[];
+  others?: { id: string; cover: string | null }[];
+  /** What happens to several, if they aren't people but only faces. */
+  note?: string;
   /** The id of that face or person, for whoever is most like them to come first. */
   of: string;
   /** A person who can't be chosen: the one it is about. */
@@ -469,9 +477,7 @@ export function WhoDialog({
               ))}
               {also.length + 1 > FACES_SHOWN && <span className="pl-1 text-sm text-muted">+{(also.length + 1 - FACES_SHOWN).toLocaleString()}</span>}
             </div>
-            <p className="mt-3 text-pretty text-sm text-muted">
-              Their photos are put together under one name. To undo it later, their faces have to be grouped from the start.
-            </p>
+            <p className="mt-3 text-pretty text-sm text-muted">{note}</p>
           </div>
         )}
         <form onSubmit={submit} className="flex items-center gap-3">

@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes } from "react-router-dom";
 
+import DriveGate from "./components/DriveGate";
 import Shell from "./components/shell";
 import { UploadsProvider } from "./components/uploads";
 import VaultGate from "./components/VaultGate";
@@ -12,6 +13,7 @@ import DuplicatesPage from "./pages/DuplicatesPage";
 import GalleryPage from "./pages/GalleryPage";
 import PeoplePage from "./pages/PeoplePage";
 import MusicPage from "./pages/MusicPage";
+import SettingsPage from "./pages/SettingsPage";
 import TasksPage from "./pages/TasksPage";
 import TrashPage from "./pages/TrashPage";
 
@@ -26,23 +28,26 @@ export default function App() {
               <Route path="/" element={<DrivesPage />} />
               <Route path="/activity" element={<ActivityPage />} />
               <Route path="/tasks" element={<TasksPage />} />
-              <Route path="/d/:drive" element={<BrowserPage />} />
-              <Route path="/d/:drive/music/*" element={<MusicPage />} />
-              <Route path="/d/:drive/debug/:nodeId" element={<DebugPage />} />
-              <Route path="/d/:drive/trash" element={<TrashPage />} />
-              <Route path="/d/:drive/duplicates" element={<DuplicatesPage />} />
-              {/* Starred items stand in for a folder, as search results do. */}
-              <Route path="/d/:drive/starred" element={<BrowserPage starred />} />
-              <Route path="/d/:drive/photos" element={<GalleryPage key="photos" view="photos" />} />
-              <Route path="/d/:drive/photos/folders" element={<GalleryPage view="folders" />} />
-              <Route path="/d/:drive/photos/folders/:folderId" element={<GalleryPage view="folder" />} />
-              <Route path="/d/:drive/photos/people" element={<PeoplePage />} />
-              <Route path="/d/:drive/photos/folders/:folderId/people" element={<PeoplePage />} />
-              <Route path="/d/:drive/photos/people/:personId" element={<GalleryPage view="person" />} />
-              <Route path="/d/:drive/photos/folders/:folderId/people/:personId" element={<GalleryPage view="person" />} />
-              <Route path="/d/:drive/photos/albums" element={<GalleryPage view="albums" />} />
-              <Route path="/d/:drive/photos/albums/:albumId" element={<GalleryPage view="album" />} />
-              <Route path="/d/:drive/:folderId" element={<BrowserPage />} />
+              <Route element={<DriveGate />}>
+                <Route path="/d/:drive" element={<BrowserPage />} />
+                <Route path="/d/:drive/music/*" element={<MusicPage />} />
+                <Route path="/d/:drive/debug/:nodeId" element={<DebugPage />} />
+                <Route path="/d/:drive/trash" element={<TrashPage />} />
+                <Route path="/d/:drive/settings" element={<SettingsPage />} />
+                <Route path="/d/:drive/duplicates" element={<DuplicatesPage />} />
+                {/* Starred items stand in for a folder, as search results do. */}
+                <Route path="/d/:drive/starred" element={<BrowserPage starred />} />
+                <Route path="/d/:drive/photos" element={<GalleryPage key="photos" view="photos" />} />
+                <Route path="/d/:drive/photos/folders" element={<GalleryPage view="folders" />} />
+                <Route path="/d/:drive/photos/folders/:folderId" element={<GalleryPage view="folder" />} />
+                <Route path="/d/:drive/photos/people" element={<PeoplePage />} />
+                <Route path="/d/:drive/photos/folders/:folderId/people" element={<PeoplePage />} />
+                <Route path="/d/:drive/photos/people/:personId" element={<GalleryPage view="person" />} />
+                <Route path="/d/:drive/photos/folders/:folderId/people/:personId" element={<GalleryPage view="person" />} />
+                <Route path="/d/:drive/photos/albums" element={<GalleryPage view="albums" />} />
+                <Route path="/d/:drive/photos/albums/:albumId" element={<GalleryPage view="album" />} />
+                <Route path="/d/:drive/:folderId" element={<BrowserPage />} />
+              </Route>
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>

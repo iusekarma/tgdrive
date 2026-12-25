@@ -7,6 +7,7 @@ import { DRIVE_NAME, formatDate, formatSize, PASSWORD_MIN } from "../format";
 import { rewriteStatsText, useDebug } from "../debug";
 import { sheetsAfterRewrite } from "../sheets";
 import { Button, Dialog, DialogActions, ErrorNote, Field, useSubmit } from "./ui";
+import { JobProgress } from "./work";
 
 export function checkNewPassword(password: string, repeat: string): string | null {
   if (password.length < PASSWORD_MIN) return `Use at least ${PASSWORD_MIN} characters for the password.`;
@@ -726,8 +727,6 @@ export function WebDavDialog({
   );
 }
 
-const WAIT_REASONS = { rate_limited: "Telegram asked to slow down", unreachable: "Telegram can't be reached", server_error: "Telegram had an error" };
-
 const plural = (n: number, one: string) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
 
 /** Rewriting a drive's old-format chunks. Files uploaded before chunks were
@@ -757,8 +756,6 @@ export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () 
   const legacy = status.data?.legacy ?? 0;
   const active = job?.state === "running" || job?.state === "waiting";
   const debug = useDebug();
-  const handled = job ? job.done + job.skipped + job.failed : 0;
-  const percent = job && job.total ? Math.round((handled / job.total) * 100) : 0;
 
   return (
     <Dialog title={`Storage format of ${drive}`} onClose={onClose}>
@@ -776,23 +773,7 @@ export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () 
           </p>
 
           {job && job.state !== "done" && (
-            <div>
-              <div
-                className="h-1.5 overflow-hidden rounded-full bg-ink/10"
-                role="progressbar"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={percent}
-                aria-label="Rewritten"
-              >
-                <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${percent}%` }} />
-              </div>
-              <p className="mt-2 text-[13px] text-muted">
-                {handled.toLocaleString()} of {plural(job.total, "piece")}
-                {job.state === "paused" && " · paused"}
-                {job.state === "waiting" && job.wait && ` · ${WAIT_REASONS[job.wait.reason]}, trying again in ${Math.ceil(job.wait.retry_in)} s`}
-              </p>
-            </div>
+            <JobProgress job={job} label="Rewritten" count={(n) => plural(n, "piece")} />
           )}
           {job?.state === "done" && job.total > 0 && (
             <p className="text-[13px] text-muted">
@@ -875,8 +856,6 @@ export function HashDialog({ drive, onClose }: { drive: string; onClose: () => v
   const d = status.data;
   const job = d?.job ?? null;
   const unfinished = job !== null && job.state !== "done";
-  const handled = job ? job.done + job.skipped + job.failed : 0;
-  const percent = job && job.total ? Math.round((handled / job.total) * 100) : 0;
 
   return (
     <Dialog title={`File hashes of ${drive}`} onClose={onClose}>
@@ -899,23 +878,7 @@ export function HashDialog({ drive, onClose }: { drive: string; onClose: () => v
           </p>
 
           {job && unfinished && (
-            <div>
-              <div
-                className="h-1.5 overflow-hidden rounded-full bg-ink/10"
-                role="progressbar"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={percent}
-                aria-label="Hashed"
-              >
-                <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: `${percent}%` }} />
-              </div>
-              <p className="mt-2 text-[13px] text-muted">
-                {handled.toLocaleString()} of {plural(job.total, "file")}
-                {job.state === "paused" && " · paused"}
-                {job.state === "waiting" && job.wait && ` · ${WAIT_REASONS[job.wait.reason]}, trying again in ${Math.ceil(job.wait.retry_in)} s`}
-              </p>
-            </div>
+            <JobProgress job={job} label="Hashed" count={(n) => plural(n, "file")} />
           )}
           {job?.state === "done" && job.total > 0 && (
             <p className="text-[13px] text-muted">Last run: {plural(job.done, "file")} hashed.</p>
@@ -962,12 +925,9 @@ export function HashDialog({ drive, onClose }: { drive: string; onClose: () => v
   );
 }
 
-/** While a drive's old-format chunks are being rewritten (or the rewrite is
- * paused), a toast that says how far along it is, with Pause or Resume, Stop,
- * and Details for the full dialog. Checks once when the drive opens (and on
- * focus), then every two seconds while it runs; a rewrite started from this
- * page shows at once, since starting one sets the same query. */
-export function RewriteToast({ drive, onDetails }: { drive: string; onDetails: () => void }) {
+/** Rewriting a drive's old-format chunks, for the page that shows it: asked for when
+ * the drive opens (and on focus), then every two seconds while it runs. */
+export function useRewrite(drive: string) {
   const queryClient = useQueryClient();
   const status = useQuery({
     queryKey: ["reformat", drive],
@@ -978,78 +938,12 @@ export function RewriteToast({ drive, onDetails }: { drive: string; onDetails: (
     },
   });
   const job = status.data?.job ?? null;
-  const shown = job !== null && job.state !== "done";
-  const debug = useDebug();
-
+  const unfinished = job !== null && job.state !== "done";
   // When it finishes, the files' Storage rows catch up.
-  const wasShown = useRef(shown);
+  const was = useRef(unfinished);
   useEffect(() => {
-    if (wasShown.current && !shown) void queryClient.invalidateQueries({ queryKey: ["chunks", drive] });
-    wasShown.current = shown;
-  }, [shown, drive, queryClient]);
-
-  const { busy, error, run } = useSubmit();
-  const act = (call: () => Promise<ReformatStatus | void>) =>
-    void run(async () => {
-      const next = await call();
-      if (next) queryClient.setQueryData(["reformat", drive], next);
-      else await queryClient.invalidateQueries({ queryKey: ["reformat", drive] });
-      void queryClient.invalidateQueries({ queryKey: ["chunks", drive] });
-    });
-
-  if (!shown) return null;
-  const handled = job.done + job.skipped + job.failed;
-  const percent = job.total ? Math.round((handled / job.total) * 100) : 0;
-  const paused = job.state === "paused";
-
-  return (
-    <div
-      role="status"
-      className="flex w-[min(30rem,100%)] flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl border border-line bg-surface py-2 pl-4 pr-1.5 text-sm shadow-xl shadow-black/20"
-    >
-      <div className="min-w-0 flex-1 basis-48 space-y-1.5">
-        <p className="truncate">
-          {paused ? "Rewrite paused" : "Rewriting older files"}{" "}
-          <span className="tabular-nums text-muted">
-            {handled.toLocaleString()} of {plural(job.total, "piece")}
-          </span>
-          {job.state === "waiting" && job.wait && (
-            <span className="text-muted"> · {WAIT_REASONS[job.wait.reason]}, retrying in {Math.ceil(job.wait.retry_in)} s</span>
-          )}
-        </p>
-        <span
-          className="block h-1 overflow-hidden rounded-full bg-ink/10"
-          role="progressbar"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={percent}
-          aria-label="Rewritten"
-        >
-          <span
-            className={`block h-full rounded-full transition-[width] ${paused ? "bg-muted" : "bg-accent"}`}
-            style={{ width: `${percent}%` }}
-          />
-        </span>
-        {debug && job.stats && <span className="block text-xs tabular-nums text-muted">{rewriteStatsText(job.stats)}</span>}
-        {(job.error || error) && <span className="block text-xs text-danger">{job.error ?? error}</span>}
-      </div>
-      <span className="flex items-center">
-        <Button size="sm" onClick={onDetails}>
-          Details
-        </Button>
-        {paused ? (
-          <Button size="sm" disabled={busy} onClick={() => act(() => api.resumeReformat(drive))}>
-            Resume
-          </Button>
-        ) : (
-          <Button size="sm" disabled={busy} onClick={() => act(() => api.pauseReformat(drive))}>
-            Pause
-          </Button>
-        )}
-        <Button size="sm" variant="danger" disabled={busy} onClick={() => act(() => api.cancelReformat(drive))}>
-          Stop
-        </Button>
-      </span>
-    </div>
-  );
+    if (was.current && !unfinished) void queryClient.invalidateQueries({ queryKey: ["chunks", drive] });
+    was.current = unfinished;
+  }, [unfinished, drive, queryClient]);
+  return { legacy: status.data?.legacy ?? 0, job, unfinished, fetching: status.isFetching, updatedAt: status.dataUpdatedAt };
 }

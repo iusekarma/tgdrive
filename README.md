@@ -217,7 +217,7 @@ To reach tgdrive from your phone or other computers:
 Any drive can be opened as a network drive, so files can be copied in and
 out with your file manager or synced with tools like rclone.
 
-1. On the drives page, open a drive's menu and choose **WebDAV access** (or
+1. In the drive's **Settings** (in the sidebar), turn on **WebDAV access** (or
    run `python -m app.cli webdav DRIVE on`).
 2. Confirm with the drive's password (the master password for a drive
    without one) and choose whether it is read-only.
@@ -256,8 +256,7 @@ ratings, playlists and the play queue are the same ones the web player
 uses.
 
 1. Set up the drive's music library in the web UI first (its **Music** page).
-2. On the drives page, with the drive open, choose **Music apps** in its
-   menu, then **New key**. Name it after the app and device, and confirm
+2. In the drive's **Settings**, open **Music apps**, then **New key**. Name it after the app and device, and confirm
    with the drive's password (the master password for a drive without one).
 3. In the app, add a Subsonic server: the address is tgdrive's own (for
    example `https://drive.example.com`). Apps that take an API key need only
@@ -427,7 +426,7 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_BACKUP_PASSPHRASE` | unset | Encrypts the database backup in the channel. Needed to restore it |
 | `TGDRIVE_ADMIN_PASSWORD` | unset | If set, required for first-time setup in the web UI |
 | `TGDRIVE_COOKIE_SECURE` | `false` | Set to `true` when serving over HTTPS |
-| `TGDRIVE_SESSION_IDLE_MINUTES` | `30` | Idle time before a session's drives lock |
+| `TGDRIVE_SESSION_IDLE_MINUTES` | `30` | Lock everything after this many minutes with nobody using it; `0` never does. A tab left open doesn't count as use; playing music and uploading do |
 | `TGDRIVE_THUMB_CACHE_MB` | `512` | Size limit of the local thumbnail cache; `0` for no limit. Thumbnails are also kept in the channel, so evicted ones come back |
 | `TGDRIVE_MUSIC_CACHE_MB` | `2048` | Songs played are kept on disk in `TGDRIVE_CACHE_DIR/music`, still encrypted as they are in Telegram, so replaying or seeking needs no download. A hard limit: the least recently played go first. `0` turns it off |
 | `TGDRIVE_CHUNK_CACHE_MB` | `128` | Chunks read whole kept in memory, still encrypted, so many small range reads of one chunk fetch it from Telegram once; `0` turns it off. Less than 128 can make **Make thumbnails** fetch some chunks twice |
@@ -438,7 +437,7 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_PACK_MAX_FILE_MB` | `4` | Files up to this size are packed (at most the chunk size) |
 | `TGDRIVE_PACK_WAIT_SECONDS` | `5` | How long a pack that isn't full waits for more files before it is sent |
 | `TGDRIVE_THUMB_PACK_WAIT_SECONDS` | `60` | The same for thumbnails, which go to the channel in packs of their own |
-| `TGDRIVE_REFORMAT_ON_READ` | `true` | Files uploaded before chunks were sealed in segments are rewritten in the new format, chunk by chunk, as they are read. Costs one upload per chunk read; `false` leaves them until you choose **Storage format** in a drive's menu |
+| `TGDRIVE_REFORMAT_ON_READ` | `true` | Files uploaded before chunks were sealed in segments are rewritten in the new format, chunk by chunk, as they are read. Costs one upload per chunk read; `false` leaves them until you choose **Storage format** in a drive's settings |
 | `TGDRIVE_FFMPEG` | `auto` | Video previews (the frames shown when scrubbing a video's tile or seek bar) made on the server with ffmpeg, for any video, including those browsers can't play (HEVC, AVI, MPEG-TS...). `auto` turns it on when `ffmpeg` and `ffprobe` are installed. In Docker, set `TGDRIVE_FFMPEG=true` in the `.env` next to `compose.yaml` and rebuild, which puts ffmpeg in the image (a few hundred MB larger) |
 | `TGDRIVE_FFMPEG_AFTER_UPLOAD` | `true` | With server previews on, a new video that has no preview two minutes after its upload (no browser could make one, or it came over WebDAV; a browser still working on one is waited for) gets one from the server. One from a torrent, or a link downloaded to disk, gets its previews at once from the downloaded file, which is deleted afterwards |
 | `TGDRIVE_VISION` | `auto` | Searching photos and videos by what is in them, like "dog on a beach", and finding the people in them, with models that run on this server. `auto` allows it when `backend/requirements-search.txt` is installed (about 150 MB). In Docker, set `TGDRIVE_VISION=true` in the `.env` next to `compose.yaml` and rebuild. It then does nothing until it is turned on for a drive in **Photos**, where the model is chosen and downloaded (325 or 581 MB; for people 39 MB). The models' runtime reports its use to Microsoft unless told not to; tgdrive tells it not to |
@@ -469,7 +468,7 @@ the encrypted file names and wrapped keys. Within a chunk, every 64 KB is
 sealed on its own, so downloads and videos start streaming as soon as the
 first 64 KB has arrived and been checked, and a seek fetches only the part
 it needs. Files uploaded before this change are rewritten into this format
-as they are read, or all at once from **Storage format** in a drive's menu.
+as they are read, or all at once from **Storage format** in a drive's settings.
 
 **Passwords.** Nothing opens until the master password is entered. Drives
 without a password then open straight away. Drives with a password also need
@@ -512,7 +511,9 @@ one place: uploads from every device, downloads from links and torrents,
 rewriting old chunks, reading music tags, video previews, and what is
 waiting to be sent to Telegram. Each task has buttons for what it can do
 (cancel, pause, resume, retry, dismiss, or **Do next** to move it to the
-front of its line). **Pause background work** stops rewriting, tag reading
+front of its line). The sidebar shows how many are going on, in red if any
+failed, and the page a job is for shows how far it is under its title: click it to
+pause or stop it there. **Pause background work** stops rewriting, tag reading
 and video previews, so Telegram is left to what you are watching or
 uploading.
 
@@ -529,7 +530,9 @@ Telegram's rate limits, and cached on the server.
 
 **Search.** The search box (shortcut `/`) matches file and folder names
 in the folder you are in and everything below it; **Search whole drive**,
-next to the number of matches, widens it. Every word you type must appear in
+next to the number of matches, widens it. A search of the whole drive, as from its top, also finds
+people by name, photo albums, and artists, albums and songs in the music library, and leads to
+the same search in Photos. Every word you type must appear in
 the name. Names are decrypted in memory for each search, about half a second
 per 100,000 items. The **≈** button in the box turns on fuzzy search, there and in
 the Photos and Music search boxes: names with a typo's difference ("vaction") or letters left
@@ -562,6 +565,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · POST · DELETE | `/api/drives/{name}/webdav` | WebDAV status / turn on or make a new password (`{"password", "read_only"}`; returns it once) / turn off |
 | GET | `/api/drives/{name}/nodes?parent=ID` | List a folder (with breadcrumb path) |
 | GET | `/api/drives/{name}/search?q=X&parent=ID` | Search names across the whole drive, or with `parent` only under that folder; `fuzzy=true` finds close names too (also on `/gallery`, `/music/songs` and `/music/search`) |
+| GET | `/api/drives/{name}/search/library?q=X` | What else goes by those words: people, photo albums, artists, albums and songs, up to `limit` (4) of each, with `totals`; `fuzzy=true` as above |
 | POST | `/api/drives/{name}/folders` | Create a folder (`"exist_ok": true` returns one already there) |
 | PATCH | `/api/drives/{name}/nodes/{id}` | Rename and/or move |
 | DELETE | `/api/drives/{name}/nodes/{id}` | Delete a file or folder |
@@ -601,13 +605,14 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · PUT | `/api/vision` | Searching photos by content: whether it can be used here, what is `lacking`, the models and their downloads / choose the `model`, and download it |
 | DELETE | `/api/vision/models/{id}` | Delete a downloaded model |
 | GET · PUT · DELETE | `/api/faces` (DELETE: `/api/faces/model`) | Finding faces: whether it can be used here, what is `lacking`, and the model / download the model / delete it |
-| GET · PUT | `/api/drives/{name}/faces` | Whether the drive is looked through for faces, how far that is, the `photos` a full look has still to read, with their size, and how many `people` the faces were put together into / turn it on or off (`enabled`; off deletes every face and person), with `full` the photos themselves too, and with `folder` (an id) only in that folder and those in it |
-| GET | `/api/drives/{name}/faces/photos?folder=ID` | How many photos a full look would have to read there (without `folder`: in the whole drive), and their size |
+| GET · PUT | `/api/drives/{name}/faces` | Whether the drive is looked through for faces, how far that is, the `photos` a full look has still to read, with their size, and how many `people` the faces were put together into / turn it on or off (`enabled`; off deletes every face and person), with `full` the photos themselves too, and with `folders` (ids) only in those folders and what is in them |
+| GET | `/api/drives/{name}/faces/photos?folder=ID` | How many photos a full look would have to read there (`folder` can be repeated; without `folder`: in the whole drive), and their size |
 | POST | `/api/drives/{name}/faces/previews` | With `TGDRIVE_FFMPEG`: make previews of the videos without one, to look for faces in |
 | GET | `/api/drives/{name}/people` | Everyone found, those in the most photos first: `name`, `hidden`, `files`, and `cover`, a face's id. With `?order=alike`, each is followed by whoever left looks most like them; with `folder=ID`, only who is in it, at any depth |
 | GET | `/api/drives/{name}/people/likeness?of=ID` | How much each person looks like a face or person, up to 1, by their ids |
 | PATCH · DELETE | `/api/drives/{name}/people/{id}` | Change `name`, `hidden` or `cover` / forget them, and group their faces afresh |
 | POST | `/api/drives/{name}/people/{id}/merge` · `/remove` | `ids` are the same person / the person isn't in the files `ids` |
+| GET | `/api/drives/{name}/faces/found?folder=ID` | Every face found there (without `folder`: in the drive), in pages (`offset`, `limit`), with the file each is in; with `loose=true`, only those of no one yet |
 | GET | `/api/drives/{name}/files/{id}/faces` · `/faces/{face}/picture` | The faces in a file and whose they are / one face, a small WebP |
 | POST | `/api/drives/{name}/faces/assign` · `/faces/reject` | Say whose `faces` are (`person`, a new `name`, or neither: no one) / that they aren't of who they are with |
 | GET | `/api/drives/{name}/gallery?person=ID` | Photos and videos someone is in; with `within=ID`, only those in that folder, at any depth. `q` finds people's names too |
@@ -620,6 +625,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET | `/api/drives/{name}/music/lyrics/{id}` | A song's lyrics, from an .lrc file beside it or its tags, synced ones first |
 | GET | `/api/drives/{name}/music/year/{year}` | Your year: listens, time, months, hours, streak, busiest day, top songs, albums, artists and genres, songs new to you (`tz`) |
 | POST | `/api/drives/{name}/music/import/namida` | Import a Namida backup (the zip as the body): without `commit=true`, only a report of what would come in; `prefix` for folders the drive has above Namida's paths; `settings=false` to keep the library's settings |
+| POST | `/api/drives/{name}/music/songs/among` | Which of these files (`{"ids"}`) are songs in the library |
 | GET | `/api/drives/{name}/music/songs` · `/albums` · `/artists` | Songs, albums or artists, filtered (`q`, `artist`, `album`, `genre`), sorted (`sort`, `desc`) and paged (`offset`, `limit`) |
 | GET | `/api/drives/{name}/music/albums/{id}` · `/artists/{id}` | An album with its tracks / an artist with their albums and songs |
 | GET | `/api/drives/{name}/music/genres` · `/search?q=X` | Every genre / songs, albums and artists matching every word |

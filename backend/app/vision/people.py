@@ -182,24 +182,25 @@ class People:
         row = self.conn.execute("SELECT full FROM face_drives WHERE drive_id = ?", (drive.id,)).fetchone()
         return row is not None and bool(row["full"])
 
-    def folder(self, drive: Drive) -> str | None:
-        """The only folder looked through, with those in it; None: the whole drive."""
-        row = self.conn.execute("SELECT folder_id FROM face_drives WHERE drive_id = ?", (drive.id,)).fetchone()
-        return None if row is None else row["folder_id"]
+    def folders(self, drive: Drive) -> list[str] | None:
+        """The only folders looked through, with those in them; None: the whole drive."""
+        row = self.conn.execute("SELECT folders FROM face_drives WHERE drive_id = ?", (drive.id,)).fetchone()
+        return None if row is None or row["folders"] is None else json.loads(row["folders"])
 
     def looks_in(self, drive: Drive, node_id: str) -> bool:
-        """Whether the file is in the folder looked through, at any depth."""
-        folder = self.folder(drive)
-        return folder is None or self.conn.execute(
+        """Whether the file is in a folder looked through, at any depth."""
+        folders = self.folders(drive)
+        return folders is None or self.conn.execute(
             "WITH RECURSIVE up(id) AS (SELECT parent_id FROM nodes WHERE id = ? UNION "
-            "SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id) SELECT 1 FROM up WHERE id = ?",
-            (node_id, folder)).fetchone() is not None
+            "SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id) SELECT 1 FROM up "
+            "WHERE id IN (SELECT value FROM json_each(?))",
+            (node_id, json.dumps(folders))).fetchone() is not None
 
-    def enable(self, drive: Drive, full: bool = False, folder: str | None = None) -> None:
+    def enable(self, drive: Drive, full: bool = False, folders: list[str] | None = None) -> None:
         with self.conn:
-            self.conn.execute("INSERT INTO face_drives (drive_id, full, folder_id, created_at) VALUES (?, ?, ?, ?) "
-                              "ON CONFLICT (drive_id) DO UPDATE SET full = excluded.full, folder_id = excluded.folder_id",
-                              (drive.id, int(full), folder, int(time.time())))
+            self.conn.execute("INSERT INTO face_drives (drive_id, full, folders, created_at) VALUES (?, ?, ?, ?) "
+                              "ON CONFLICT (drive_id) DO UPDATE SET full = excluded.full, folders = excluded.folders",
+                              (drive.id, int(full), None if folders is None else json.dumps(folders), int(time.time())))
         self.store.on_change()
 
     async def disable(self, drive: Drive) -> None:
@@ -510,13 +511,33 @@ class People:
 
     def in_file(self, drive: Drive, node_id: str) -> list[dict]:
         """The faces in a file, for people to see: those of someone first, then the largest."""
-        people = {r["id"]: r for r in self.conn.execute("SELECT * FROM people WHERE drive_id = ?", (drive.id,))}
-        out = []
-        for f in self.of_file(drive, node_id):
-            row = people.get(f.person_id)
-            out.append({"id": f.id, "person": f.person_id, "name": self._name(drive, row) if row is not None else None,
-                        "nobody": f.by_hand and f.person_id is None, "known": f.vector is not None, "moment": f.moment})
+        out = self._told(drive, self.of_file(drive, node_id))
         return sorted(out, key=lambda f: (f["person"] is None, f["nobody"], not f["known"]))
+
+    def _told(self, drive: Drive, faces: Iterable[KnownFace]) -> list[dict]:
+        """What people are told of these faces: whose they are, above all."""
+        names = {r["id"]: self._name(drive, r)
+                 for r in self.conn.execute("SELECT * FROM people WHERE drive_id = ?", (drive.id,))}
+        return [{"id": f.id, "person": f.person_id, "name": names.get(f.person_id),
+                 "nobody": f.by_hand and f.person_id is None, "known": f.vector is not None, "moment": f.moment}
+                for f in faces]
+
+    def listed(self, drive: Drive, files: list[str], loose: bool, offset: int, limit: int) -> tuple[int, list[dict]]:
+        """How many faces were found in these files, and some of them, in the
+        files' order, each with its `file`. `loose`: only those that are of
+        no one yet, and weren't said to be of nobody."""
+        place = {node_id: i for i, node_id in enumerate(files)}
+        found = [r for r in self.conn.execute(
+            "SELECT f.id, f.node_id, f.person_id, f.by_hand FROM faces f JOIN nodes n ON n.id = f.node_id "
+            "WHERE n.drive_id = ?", (drive.id,))
+            if r["node_id"] in place and not (loose and (r["person_id"] is not None or r["by_hand"]))]
+        found.sort(key=lambda r: (place[r["node_id"]], r["id"]))
+        ids = [r["id"] for r in found[offset:offset + limit]]
+        rows = self.conn.execute(f"{self._FACES} AND f.id IN (SELECT value FROM json_each(?))",
+                                 (drive.id, json.dumps(ids))).fetchall()
+        faces = {f.id: f for f in self._open(drive, rows)}
+        faces = [faces[i] for i in ids if i in faces]
+        return len(found), [{**told, "file": f.node_id} for f, told in zip(faces, self._told(drive, faces))]
 
     def create(self, drive: Drive, name: str | None = None) -> str:
         """Someone new, with no faces yet. Their id."""

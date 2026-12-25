@@ -1,0 +1,349 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CalendarClock,
+  ChevronsUp,
+  Database,
+  Download,
+  Film,
+  Fingerprint,
+  Image,
+  Info,
+  Link as LinkIcon,
+  ListChecks,
+  Magnet,
+  Package,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCw,
+  ScanFace,
+  ScanSearch,
+  Tag,
+  Upload,
+  X,
+  type LucideIcon,
+} from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
+
+import { api, type ScanJob, type Task, type TaskActionName, type TaskList } from "../api";
+import { formatSize } from "../format";
+import { Menu, MenuDivider, MenuItem } from "./menu";
+import { Button, ErrorNote } from "./ui";
+
+// What the server is working on, shown the same way everywhere: a chip under a
+// page's title (WorkChip), a row in a list (TaskRow), how many (taskCounts), and
+// the bar (Progress).
+
+/** `short` is what a chip says while it runs. */
+const KINDS: Record<Task["kind"], { icon: LucideIcon; label: string; short: string }> = {
+  upload: { icon: Upload, label: "Upload", short: "Uploading" },
+  import: { icon: LinkIcon, label: "Download from a link", short: "Downloading" },
+  torrent: { icon: Magnet, label: "Torrent", short: "Downloading" },
+  reformat: { icon: RefreshCw, label: "Rewrite", short: "Rewriting older files" },
+  tags: { icon: Tag, label: "Music tags", short: "Reading songs" },
+  dates: { icon: CalendarClock, label: "Photo dates", short: "Reading dates" },
+  hashes: { icon: Fingerprint, label: "File hashes", short: "Hashing files" },
+  vision: { icon: ScanSearch, label: "Photo search", short: "Looking at photos" },
+  faces: { icon: ScanFace, label: "Faces", short: "Looking for faces" },
+  fullfaces: { icon: ScanFace, label: "Faces", short: "Looking for faces" },
+  model: { icon: Download, label: "Model", short: "Downloading the model" },
+  preview: { icon: Film, label: "Video preview", short: "Making a preview" },
+  pack: { icon: Package, label: "Waiting to send", short: "Waiting to send" },
+  thumbs: { icon: Image, label: "Waiting to send", short: "Waiting to send" },
+  backup: { icon: Database, label: "Snapshot", short: "Saving the database" },
+};
+
+const STATES: Record<Task["state"], string> = {
+  running: "Running",
+  waiting: "Trying again soon",
+  queued: "Waiting",
+  held: "Held",
+  paused: "Paused",
+  error: "Failed",
+  done: "Done",
+  cancelled: "Cancelled",
+};
+
+const ACTIONS: Record<TaskActionName, { icon: LucideIcon; label: string }> = {
+  first: { icon: ChevronsUp, label: "Do next" },
+  pause: { icon: Pause, label: "Pause" },
+  resume: { icon: Play, label: "Resume" },
+  retry: { icon: RotateCw, label: "Retry" },
+  cancel: { icon: X, label: "Cancel" },
+  dismiss: { icon: X, label: "Dismiss" },
+};
+
+const STOPPED: Task["state"][] = ["error", "done", "cancelled"];
+export const isStopped = (t: Task) => STOPPED.includes(t.state);
+
+const WAIT_REASONS: Record<string, string> = {
+  rate_limited: "Telegram asked to slow down",
+  unreachable: "Telegram can't be reached",
+  server_error: "Telegram had an error",
+};
+export const waitText = (wait: { reason: string; retry_in: number }) =>
+  `${WAIT_REASONS[wait.reason] ?? "Waiting for Telegram"}, trying again in ${Math.ceil(wait.retry_in)} s`;
+
+// --- the list, shared by all that shows it ------------------------------------------
+
+const tasksKey = ["tasks"];
+
+/** Always going on by itself: not what someone would look for in a count. */
+const ITS_OWN: Task["kind"][] = ["pack", "thumbs", "backup"];
+
+export function taskCounts(list: TaskList | undefined): { going: number; failed: number } {
+  const tasks = list?.tasks.filter((t) => !ITS_OWN.includes(t.kind)) ?? [];
+  return {
+    going: tasks.filter((t) => ["running", "waiting", "queued"].includes(t.state)).length,
+    // One that stopped itself is paused, with why.
+    failed: tasks.filter((t) => t.state === "error" || (t.state === "paused" && t.error !== null)).length,
+  };
+}
+
+/** Every task, as last asked for. `poll` asks again and again: the shell does, for
+ * every page, so nothing else has to (the Tasks page does it faster). */
+export const useTasks = (poll?: number | "calm") =>
+  useQuery({
+    queryKey: tasksKey,
+    queryFn: api.tasks,
+    enabled: poll !== undefined,
+    staleTime: poll === "calm" ? 1000 : 0,
+    refetchInterval: (q) => (poll === "calm" ? (taskCounts(q.state.data).going > 0 ? 2000 : 5000) : (poll ?? false)),
+  });
+
+/** What a page itself knows of a kind of task: asked for again when the task changes. */
+const PAGES: Partial<Record<Task["kind"], (drive: string) => string[]>> = {
+  reformat: (drive) => ["reformat", drive],
+  tags: (drive) => ["music", drive, "overview"],
+  dates: (drive) => ["dates", drive],
+  hashes: (drive) => ["hashes", drive],
+  vision: (drive) => ["vision", drive],
+  faces: (drive) => ["faces", drive],
+  fullfaces: (drive) => ["faces", drive],
+};
+
+/** `run` does something to the tasks; `act`, one of a task's own actions. */
+export function useTaskActions() {
+  const queryClient = useQueryClient();
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const run = async (what: () => Promise<unknown>) => {
+    setError(null);
+    setBusy(true);
+    try {
+      await what();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      void queryClient.invalidateQueries({ queryKey: tasksKey });
+    }
+  };
+  const act = (t: Task, action: TaskActionName) =>
+    run(async () => {
+      await api.taskAction(t.id, action);
+      if (t.kind === "model") {
+        void queryClient.invalidateQueries({ queryKey: ["vision"] });
+        void queryClient.invalidateQueries({ queryKey: ["faces"] });
+      }
+    });
+  return { error, busy, run, act };
+}
+
+// --- one task -----------------------------------------------------------------------
+
+export function Progress({ done, total, label, paused = false, className = "" }: {
+  done: number;
+  total: number;
+  label: string;
+  paused?: boolean;
+  className?: string;
+}) {
+  const percent = total ? Math.min(100, (done / total) * 100) : 0;
+  return (
+    <span
+      className={`block h-1 overflow-hidden rounded-full bg-ink/10 ${className}`}
+      role="progressbar"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(percent)}
+      aria-label={label}
+    >
+      <span className={`block h-full rounded-full transition-[width] ${paused ? "bg-muted" : "bg-accent"}`} style={{ width: `${percent}%` }} />
+    </span>
+  );
+}
+
+/** How far a drive's job is, in the dialog that starts and stops it. `count` says "12 pieces". */
+export function JobProgress({ job, label, count }: { job: ScanJob; label: string; count: (n: number) => string }) {
+  const done = job.done + job.skipped + job.failed;
+  return (
+    <div>
+      <Progress done={done} total={job.total} label={label} paused={job.state === "paused"} />
+      <p className="mt-2 text-[13px] tabular-nums text-muted">
+        {done.toLocaleString()} of {count(job.total)}
+        {job.state === "paused" && " · paused"}
+        {job.state === "waiting" && job.wait && ` · ${waitText(job.wait)}`}
+      </p>
+    </div>
+  );
+}
+
+function progressText(t: Task): string | null {
+  const p = t.progress;
+  if (!p) return null;
+  if (p.unit === "bytes") return p.total !== null ? `${formatSize(p.done)} of ${formatSize(p.total)}` : formatSize(p.done);
+  if (p.unit === "%") return t.state === "running" ? `${p.done}%` : null;
+  const total = p.total?.toLocaleString();
+  if (p.done === 0) return `${total} ${p.unit}`;
+  return `${p.done.toLocaleString()} of ${total} ${p.unit}`;
+}
+
+/** A task, and a button for each action it takes. `inMenu`: in a chip's menu, where
+ * the page already says which drive and what kind. */
+export function TaskRow({ task: t, busy, inMenu = false, onAct }: {
+  task: Task;
+  busy: boolean;
+  inMenu?: boolean;
+  onAct: (action: TaskActionName) => void;
+}) {
+  const kind = KINDS[t.kind];
+  const Icon = kind.icon;
+  const p = t.progress;
+  const facts = [
+    inMenu ? null : t.drive,
+    inMenu ? null : kind.label,
+    STATES[t.state],
+    progressText(t),
+    t.speed && t.state === "running" ? `${formatSize(t.speed)}/s` : null,
+  ].filter(Boolean);
+  const buttons = t.actions.length > 0 && (
+    <div className={`flex shrink-0 items-center gap-1 ${inMenu ? "mt-2" : ""}`}>
+      {t.actions.map((a) => {
+        const { icon: ActionIcon, label } = ACTIONS[a];
+        return (
+          <Button
+            key={a}
+            size="sm"
+            role={inMenu ? "menuitem" : undefined}
+            disabled={busy}
+            aria-label={`${label} ${t.name}`}
+            title={label}
+            onClick={() => onAct(a)}
+          >
+            <ActionIcon size={14} aria-hidden="true" />
+            <span className={inMenu ? "" : "hidden @2xl:inline"}>{label}</span>
+          </Button>
+        );
+      })}
+    </div>
+  );
+  return (
+    <li className="flex items-start gap-3 px-3 py-2.5">
+      <Icon size={16} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" />
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-sm font-medium" title={t.name}>
+          {t.name}
+        </div>
+        <div className={`text-[12px] tabular-nums text-muted ${inMenu ? "" : "truncate"}`}>{facts.join(" · ")}</div>
+        {!!p?.total && !isStopped(t) && (
+          <Progress done={p.done} total={p.total} label={t.name} paused={t.state === "paused" || t.state === "held"} className="mt-1.5" />
+        )}
+        {(t.error || t.note) && (
+          <div className={`mt-1 text-[12px] ${t.error ? "text-danger" : "text-muted"}`}>
+            {t.error ?? WAIT_REASONS[t.note ?? ""] ?? t.note}
+          </div>
+        )}
+        {inMenu && buttons}
+      </div>
+      {!inMenu && buttons}
+    </li>
+  );
+}
+
+// --- on a page ----------------------------------------------------------------------
+
+/** The tasks of these kinds in a drive, for a page's WorkChip. `known` is what the
+ * page itself knows of its jobs (their states). When that changes the list is asked
+ * for, and the other way round: a task may be started or stopped on another device. */
+export function useWork(drive: string, kinds: Task["kind"][], known?: string | null): Task[] {
+  const queryClient = useQueryClient();
+  const list = useTasks().data;
+  const tasks =
+    list?.tasks.filter((t) => kinds.includes(t.kind) && (t.drive === null || t.drive === drive) && (!isStopped(t) || t.state === "error")) ?? [];
+  useEffect(() => {
+    void queryClient.invalidateQueries({ queryKey: tasksKey });
+  }, [known, queryClient]);
+  const states = list && tasks.map((t) => `${t.kind}:${t.state}`).join();
+  const last = useRef({ drive, states });
+  const mine = kinds.join();
+  useEffect(() => {
+    const was = last.current;
+    last.current = { drive, states };
+    if (was.drive !== drive || was.states === undefined || was.states === states) return;
+    for (const kind of mine.split(",") as Task["kind"][]) {
+      const key = PAGES[kind]?.(drive);
+      if (key) void queryClient.invalidateQueries({ queryKey: key });
+    }
+  }, [drive, states, mine, queryClient]);
+  return tasks;
+}
+
+/** What is being worked on for this page, in the line of a fixed height under its
+ * title: it comes and goes without moving anything. Opens to how far each task is,
+ * and what can be done about it. */
+export function WorkChip({ tasks, details = "Details", onDetails }: { tasks: Task[]; details?: string; onDetails?: () => void }) {
+  const navigate = useNavigate();
+  const { busy, error, act } = useTaskActions();
+  const t = tasks[0];
+  if (!t) return null;
+  const { icon: Icon, short } = KINDS[t.kind];
+  const p = t.progress;
+  const failed = t.error !== null;
+  const how = failed ? (t.state === "error" ? "failed" : "stopped") : t.state === "paused" || t.state === "held" ? "paused" : p?.total ? `${Math.floor((p.done / p.total) * 100)}%` : "";
+  const label = `${short}${how ? `, ${how}` : ""}${tasks.length > 1 ? `, and ${tasks.length - 1} more` : ""}`;
+  return (
+    <Menu
+      label={label}
+      align="start"
+      width="w-80 max-w-[calc(100vw-1rem)]"
+      buttonClass={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-ink/6 px-2.5 text-[13px] tabular-nums transition-colors hover:bg-ink/10 ${failed ? "text-danger" : "text-ink"}`}
+      trigger={
+        <>
+          <Icon size={14} className="shrink-0" aria-hidden="true" />
+          <span className="hidden @lg:inline">{short}</span>
+          {how && <span className={failed ? "" : "text-muted"}>{how}</span>}
+          {tasks.length > 1 && <span className="text-muted">+{tasks.length - 1}</span>}
+        </>
+      }
+    >
+      {(close) => (
+        <>
+          <ul className="divide-y divide-line">
+            {tasks.map((task) => (
+              <TaskRow key={task.id} task={task} busy={busy} inMenu onAct={(a) => void act(task, a)} />
+            ))}
+          </ul>
+          <ErrorNote>{error}</ErrorNote>
+          <MenuDivider />
+          {onDetails && (
+            <MenuItem onSelect={() => (close(), onDetails())}>
+              <Info size={16} />
+              {details}
+            </MenuItem>
+          )}
+          <MenuItem onSelect={() => (close(), navigate("/tasks"))}>
+            <ListChecks size={16} />
+            All tasks
+          </MenuItem>
+        </>
+      )}
+    </Menu>
+  );
+}
+
+/** Something about the whole page to know or to start, above what it lists. */
+export function Offer({ children }: { children: ReactNode }) {
+  return <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-line bg-ink/4 px-3 py-2 text-sm">{children}</div>;
+}

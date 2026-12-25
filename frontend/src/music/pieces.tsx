@@ -1,5 +1,5 @@
-import { ChevronLeft, ListEnd, ListStart, Play, Shuffle } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ListEnd, ListStart, Play, Shuffle } from "lucide-react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 
 import type { Album, Artist, Song } from "../api";
@@ -77,23 +77,6 @@ export function PlayButtons({ drive, source, songs }: { drive: string; source: s
   );
 }
 
-export function Sort<T extends string>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
-  return (
-    <label className="flex items-center gap-2 text-sm text-muted">
-      Sort by
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value as T)}
-        className="h-8 rounded-lg border border-line bg-surface px-2 text-sm text-ink hover:border-ink/25"
-      >
-        {options.map(([v, label]) => (
-          <option key={v} value={v}>{label}</option>
-        ))}
-      </select>
-    </label>
-  );
-}
-
 /** Asks for the next page once the end of the list scrolls into view. */
 export function More({ hasMore, loading, onMore }: { hasMore: boolean; loading: boolean; onMore: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -127,14 +110,8 @@ export function Heading({ children, action }: { children: ReactNode; action?: Re
   );
 }
 
-export function Back({ to, children }: { to: string; children: ReactNode }) {
-  return (
-    <Link to={to} className="mb-5 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-      <ChevronLeft size={15} aria-hidden="true" />
-      {children}
-    </Link>
-  );
-}
+/** Tells the page what is shown, for the way to it in the top bar. */
+export const NameShown = createContext<(name: string | null) => void>(() => undefined);
 
 /** The size of a Hero's cover. */
 export const HERO_ART = "aspect-square w-44 shadow-lg @2xl:w-52";
@@ -143,6 +120,11 @@ export const HERO_ART = "aspect-square w-44 shadow-lg @2xl:w-52";
 export function Hero({ art, eyebrow, title, facts, children }: {
   art: ReactNode; eyebrow: string; title: string; facts: ReactNode; children: ReactNode;
 }) {
+  const say = useContext(NameShown);
+  useEffect(() => {
+    say(title);
+    return () => say(null);
+  }, [say, title]);
   return (
     <div className="mb-8 flex flex-col gap-5 @2xl:flex-row @2xl:items-end">
       {art}

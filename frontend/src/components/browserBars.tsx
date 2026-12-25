@@ -1,6 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
 import {
-  ChevronRight,
   Download,
   FolderInput,
   FolderPlus,
@@ -23,75 +22,18 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { Link, useNavigate } from "react-router-dom";
 
 import { api, type Crumb, type Entry } from "../api";
 import { CATEGORY_LABELS, type Category } from "../filters";
 import { driveUrl } from "../format";
 import { Menu, MenuItem } from "./menu";
+import { Trail } from "./pageBars";
 import { Dialog, ICON_BUTTON, useShiftHeld } from "./ui";
 
-/** The way to this folder, on one line: the folders in the middle fold into a menu. */
-export function Breadcrumbs({ drive, path }: { drive: string; path: Crumb[] }) {
-  const navigate = useNavigate();
-  const all: { id: string | null; name: string }[] = [{ id: null, name: drive }, ...path];
-  const hidden = all.length > 3 ? all.slice(1, -2) : [];
-  const shown = hidden.length ? [all[0], ...all.slice(-2)] : all;
-  return (
-    <nav aria-label="Folder path" className="flex min-w-0 items-center text-sm">
-      {shown.map((c, i) => {
-        const last = i === shown.length - 1;
-        return (
-          <span
-            key={c.id ?? ""}
-            // On a narrow bar only where you are, and what it's in.
-            className={`flex items-center ${last ? "min-w-12" : i < shown.length - 2 ? "max-w-40 shrink-0 @max-xl:hidden" : `@max-md:hidden ${i === 0 ? "max-w-40 shrink-0" : "min-w-16 shrink-2"}`}`}
-          >
-            {i > 0 && (
-              <ChevronRight
-                size={15}
-                className={`shrink-0 text-muted/70 ${i === shown.length - 1 ? "@max-md:hidden" : "@max-xl:hidden"}`}
-                aria-hidden="true"
-              />
-            )}
-            <Link
-              to={driveUrl(drive, c.id)}
-              aria-current={last ? "page" : undefined}
-              title={c.name}
-              className={`truncate rounded-md px-1.5 py-1 transition-colors hover:bg-ink/6 ${last ? "" : "text-muted hover:text-ink"}`}
-            >
-              {c.name}
-            </Link>
-            {i === 0 && hidden.length > 0 && (
-              <span className="flex items-center @max-xl:hidden">
-                <ChevronRight size={15} className="shrink-0 text-muted/70" aria-hidden="true" />
-                <Menu
-                  label="Folders in between"
-                  align="start"
-                  trigger="…"
-                  buttonClass="rounded-md px-1.5 py-1 text-muted hover:bg-ink/6 hover:text-ink"
-                >
-                  {(close) =>
-                    hidden.map((h) => (
-                      <MenuItem
-                        key={h.id}
-                        onSelect={() => {
-                          close();
-                          navigate(driveUrl(drive, h.id));
-                        }}
-                      >
-                        <span className="truncate">{h.name}</span>
-                      </MenuItem>
-                    ))
-                  }
-                </Menu>
-              </span>
-            )}
-          </span>
-        );
-      })}
-    </nav>
-  );
+/** The way to a folder; `end` is what the page shows instead of the folder's contents. */
+export function Breadcrumbs({ drive, path, end }: { drive: string; path: Crumb[]; end?: string }) {
+  const steps = [{ name: drive, to: driveUrl(drive) }, ...path.map((c) => ({ name: c.name, to: driveUrl(drive, c.id) }))];
+  return <Trail label="Folder path" steps={end ? [...steps, { name: end }] : steps} />;
 }
 
 /**
@@ -336,14 +278,59 @@ export function FilterTabs({
   );
 }
 
+/** From which width of the page a button in the selection bar shows its label. */
+const LABEL = { always: "", early: "hidden @2xl:inline", middle: "hidden @3xl:inline", late: "hidden @5xl:inline" };
+type LabelFrom = keyof typeof LABEL;
 const BAR_BUTTON =
-  "inline-flex h-9 shrink-0 items-center gap-2 rounded-lg px-2.5 text-sm transition-colors hover:bg-ink/7 @max-sm:px-1.5";
+  "inline-flex h-9 shrink-0 items-center gap-2 rounded-lg px-2.5 text-sm transition-colors hover:bg-ink/7 disabled:opacity-45 @max-sm:px-1.5";
 
-function BarLabel({ children }: { children: ReactNode }) {
-  return <span className="hidden @2xl:inline">{children}</span>;
+/** One thing to do with the selection. */
+export function BarButton({ Icon, label, title = label, from = "always", danger = false, onClick }: {
+  Icon: LucideIcon;
+  label: string;
+  title?: string;
+  from?: LabelFrom;
+  danger?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button type="button" onClick={onClick} aria-label={label} title={title} className={`${BAR_BUTTON} ${danger ? "text-danger hover:bg-danger/12" : ""}`}>
+      <Icon size={16} className="shrink-0" aria-hidden="true" />
+      <span className={`max-w-56 truncate ${LABEL[from]}`}>{label}</span>
+    </button>
+  );
 }
 
-/** What can be done with the selection. Its labels go when there's no room for them, and it never wraps. */
+/** The bar in the dock while something is selected: how many, and what is in it.
+ * One row, unless it may `wrap`. */
+export function SelectionFrame({ count, onClear, wrap = false, children }: { count: number; onClear: () => void; wrap?: boolean; children: ReactNode }) {
+  return (
+    <div
+      role="toolbar"
+      aria-label="Selection"
+      className={`flex max-w-full items-center rounded-2xl border border-line bg-surface p-1.5 shadow-xl shadow-black/25 ${wrap ? "flex-wrap" : ""}`}
+    >
+      <button type="button" onClick={onClear} aria-label="Clear selection" title="Clear selection (Esc)" className={`${ICON_BUTTON} !h-9 !w-9`}>
+        <X size={17} />
+      </button>
+      <span className="whitespace-nowrap pl-1 pr-3 text-sm tabular-nums @max-sm:pl-0 @max-sm:pr-2" aria-live="polite">
+        {count.toLocaleString()}
+        <span className={wrap ? "" : "@max-md:sr-only"}> selected</span>
+      </span>
+      <span className="mr-1 h-5 w-px shrink-0 bg-line" aria-hidden="true" />
+      {children}
+    </div>
+  );
+}
+
+/** Has the server make a zip of the items and hands it to the browser. */
+export async function downloadZip(drive: string, items: Entry[], name: string) {
+  const { url } = await api.createZip(drive, items.map((e) => e.id), name);
+  const link = document.createElement("a");
+  link.href = url;
+  link.click();
+}
+
 /** "Rewrite in new format", shown only once the server says these items (folders'
  * contents included) still have pieces in the old format. Asks when the menu
  * opens, so a file rewritten since (by a rewrite, or by being read) drops it. */
@@ -364,6 +351,7 @@ export function RewriteMenuItem({ drive, entries, onSelect }: { drive: string; e
   );
 }
 
+/** What can be done with the files selected. Its labels go when there's no room for them, and it never wraps. */
 export function SelectionBar({
   drive,
   chosen,
@@ -380,12 +368,15 @@ export function SelectionBar({
   onStar,
   onAddToAlbum,
   onRewrite,
+  extra,
+  extraItems,
 }: {
   drive: string;
   chosen: Entry[];
-  allSelected: boolean;
-  onSelectAll: () => void;
-  onInvert: () => void;
+  /** With `onSelectAll`, which goes once all are. */
+  allSelected?: boolean;
+  onSelectAll?: () => void;
+  onInvert?: () => void;
   onClear: () => void;
   onDownloadZip: () => void;
   onRename: () => void;
@@ -401,59 +392,42 @@ export function SelectionBar({
   /** Rewrite the selection's old-format chunks (folders' contents included);
    * left out when the drive has none. */
   onRewrite?: () => void;
+  /** The page's own buttons (`BarButton`s from "middle"), after Move; the others then lose their labels sooner. */
+  extra?: ReactNode;
+  /** The page's own rows, first in the menu. */
+  extraItems?: (close: () => void) => ReactNode;
 }) {
+  const from = extra ? "late" : "early";
   const one = chosen.length === 1 ? chosen[0] : null;
   const allStarred = chosen.every((e) => e.starred);
   const shift = useShiftHeld();
   return (
-    <div
-      role="toolbar"
-      aria-label="Selection"
-      className="flex max-w-full items-center rounded-2xl border border-line bg-surface p-1.5 shadow-xl shadow-black/25"
-    >
-      <button type="button" onClick={onClear} aria-label="Clear selection" title="Clear selection (Esc)" className={`${ICON_BUTTON} !h-9 !w-9`}>
-        <X size={17} />
-      </button>
-      <span className="whitespace-nowrap pl-1 pr-3 text-sm tabular-nums @max-sm:pl-0 @max-sm:pr-2" aria-live="polite">
-        {chosen.length.toLocaleString()}
-        <span className="@max-md:sr-only"> selected</span>
-      </span>
-      <span className="mr-1 h-5 w-px shrink-0 bg-line" aria-hidden="true" />
+    <SelectionFrame count={chosen.length} onClear={onClear}>
       {one?.kind === "file" ? (
         <a href={api.fileUrl(drive, one.id)} download={one.name} aria-label="Download" title="Download" className={BAR_BUTTON}>
           <Download size={16} aria-hidden="true" />
-          <BarLabel>Download</BarLabel>
+          <span className={LABEL[from]}>Download</span>
         </a>
       ) : (
-        <button type="button" onClick={onDownloadZip} aria-label="Download zip" title="Download as one zip" className={BAR_BUTTON}>
-          <Download size={16} aria-hidden="true" />
-          <BarLabel>Download zip</BarLabel>
-        </button>
+        <BarButton Icon={Download} label="Download zip" title="Download as one zip" from={from} onClick={onDownloadZip} />
       )}
-      <button
-        type="button"
-        onClick={one ? onRename : onBulkRename}
-        aria-label={one ? "Rename" : "Rename all"}
+      <BarButton
+        Icon={Pencil}
+        label={one ? "Rename" : "Rename all"}
         title={one ? "Rename (F2)" : "Rename them all at once: find and replace, numbering, patterns (F2)"}
-        className={BAR_BUTTON}
-      >
-        <Pencil size={16} aria-hidden="true" />
-        <BarLabel>{one ? "Rename" : "Rename all"}</BarLabel>
-      </button>
-      <button type="button" onClick={onMove} aria-label="Move" title="Move" className={BAR_BUTTON}>
-        <FolderInput size={16} aria-hidden="true" />
-        <BarLabel>Move</BarLabel>
-      </button>
-      <button
-        type="button"
-        onClick={shift ? onDelete : onTrash}
-        aria-label={shift ? "Delete permanently" : "Move to trash"}
+        from={from}
+        onClick={one ? onRename : onBulkRename}
+      />
+      <BarButton Icon={FolderInput} label="Move" from={from} onClick={onMove} />
+      {extra}
+      <BarButton
+        Icon={Trash2}
+        label={shift ? "Delete permanently" : "Trash"}
         title={shift ? "Delete permanently (Shift+Del)" : "Move to trash (Del); hold Shift to delete permanently"}
-        className={`${BAR_BUTTON} text-danger hover:bg-danger/12`}
-      >
-        <Trash2 size={16} aria-hidden="true" />
-        <BarLabel>{shift ? "Delete permanently" : "Trash"}</BarLabel>
-      </button>
+        from={from}
+        danger
+        onClick={shift ? onDelete : onTrash}
+      />
       <Menu label="More for the selection" buttonClass={`${ICON_BUTTON} !h-9 !w-9`}>
         {(close) => {
           const pick = (action: () => void) => () => {
@@ -462,16 +436,19 @@ export function SelectionBar({
           };
           return (
             <>
-              {!allSelected && (
+              {extraItems?.(close)}
+              {onSelectAll && !allSelected && (
                 <MenuItem onSelect={pick(onSelectAll)}>
                   <SquareCheck size={16} />
                   Select all
                 </MenuItem>
               )}
-              <MenuItem onSelect={pick(onInvert)}>
-                <SquareDashed size={16} />
-                Invert selection
-              </MenuItem>
+              {onInvert && (
+                <MenuItem onSelect={pick(onInvert)}>
+                  <SquareDashed size={16} />
+                  Invert selection
+                </MenuItem>
+              )}
               {onAddToAlbum && (
                 <MenuItem onSelect={pick(onAddToAlbum)}>
                   <ImagePlus size={16} />
@@ -493,7 +470,7 @@ export function SelectionBar({
           );
         }}
       </Menu>
-    </div>
+    </SelectionFrame>
   );
 }
 

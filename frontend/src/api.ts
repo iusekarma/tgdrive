@@ -1,3 +1,5 @@
+import { away } from "./activity";
+
 export type VaultStatus = { initialized: boolean; unlocked: boolean; setup_needs_admin: boolean };
 export type DriveInfo = { name: string; protected: boolean; unlocked: boolean; webdav: boolean };
 /** Whether a drive can be mounted over WebDAV, at `path` on this server. */
@@ -390,8 +392,8 @@ export type Faces = { available: boolean; lacking: string[]; ready: boolean; mod
  * look, at the photos themselves, has still to read, on or not. `grouping`: `people` is about to change. */
 export type DriveFaces = DriveVision & {
   full: boolean;
-  /** The only folder looked in, at any depth; null: the whole drive. */
-  folder: string | null;
+  /** The only folders looked in, at any depth; null: the whole drive. */
+  folders: string[] | null;
   with_faces: number;
   /** Videos without preview frames to look at. */
   unframed: number;
@@ -405,6 +407,8 @@ export type DriveFaces = DriveVision & {
 export type Person = { id: string; name: string | null; hidden: boolean; files: number; cover: string | null };
 /** A face in a file. `known`: large enough to be told from others; `nobody`: someone said it is no one to know. */
 export type FileFace = { id: string; person: string | null; name: string | null; nobody: boolean; known: boolean; moment: number | null };
+/** One in a list of many: `file` is the id of the photo or video it is in. */
+export type FoundFace = FileFace & { file: string };
 export type MusicCounts = {
   songs: number;
   albums: number;
@@ -651,6 +655,13 @@ export type MusicSearch = {
   albums: Album[];
   artists: Artist[];
 };
+/** What a search of a whole drive finds besides files and folders. `photos`: whether the drive has any to search. */
+export type LibraryFinds = MusicSearch & {
+  totals: MusicSearch["totals"] & { people: number; photo_albums: number };
+  photos: boolean;
+  people: Person[];
+  photo_albums: PhotoAlbum[];
+};
 /** `stored` bytes are safe in Telegram; an interrupted upload resumes from there. */
 export type UploadStatus =
   | {
@@ -789,6 +800,13 @@ export function setVaultLockedHandler(handler: () => void) {
   onVaultLocked = handler;
 }
 
+let onDriveLocked = () => {};
+
+/** Called whenever the server says a drive is locked (locked elsewhere, or timed out). */
+export function setDriveLockedHandler(handler: () => void) {
+  onDriveLocked = handler;
+}
+
 function sentence(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
@@ -805,13 +823,19 @@ function detailOf(body: unknown, fallback: string): string {
   return fallback;
 }
 
+/** Asked for by the page itself with nobody there: it doesn't put off the server's idle lock. */
+const AUTOMATIC = "X-Tgdrive-Automatic";
+
 /** `keepalive` lets the request finish after the page closes. */
 async function request<T>(method: string, path: string, body?: unknown, keepalive = false): Promise<T> {
   let res: Response;
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["Content-Type"] = body instanceof Blob ? "application/octet-stream" : "application/json";
+  if (away()) headers[AUTOMATIC] = "1";
   try {
     res = await fetch(`/api${path}`, {
       method,
-      headers: body === undefined ? undefined : { "Content-Type": body instanceof Blob ? "application/octet-stream" : "application/json" },
+      headers,
       body: body === undefined ? undefined : body instanceof Blob ? body : JSON.stringify(body),
       keepalive,
     });
@@ -823,6 +847,7 @@ async function request<T>(method: string, path: string, body?: unknown, keepaliv
   if (!res.ok) {
     const locked = lockedOf(data);
     if (locked === "vault") onVaultLocked();
+    if (locked === "drive") onDriveLocked();
     throw new ApiError(res.status, detailOf(data, `Request failed (${res.status}).`), locked);
   }
   return data as T;
@@ -884,6 +909,8 @@ export const api = {
       read_only: readOnly,
     }),
   disableWebdav: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/webdav`),
+  /** Which of these files are songs in the music library. */
+  songsAmong: (drive: string, ids: string[]) => request<{ songs: Song[] }>("POST", `${drivePath(drive)}/music/songs/among`, { ids }),
   musicAccess: (drive: string) => request<MusicAccessList>("GET", `${drivePath(drive)}/music/access`),
   /** A new API key for music apps. `password` confirms: the drive's own, or the master password. */
   createMusicKey: (drive: string, name: string, password: string) =>
@@ -906,6 +933,8 @@ export const api = {
   tree: (drive: string, parent: string | null) =>
     request<{ entries: Entry[] }>("GET", `${drivePath(drive)}/tree${parent ? `?parent=${encodeURIComponent(parent)}` : ""}`),
   /** Everything under the folder `parent`, or the whole drive; with `fuzzy`, names close to `q` too. */
+  searchLibrary: (drive: string, q: string, fuzzy: boolean, limit: number) =>
+    request<LibraryFinds>("GET", `${drivePath(drive)}/search/library${query({ q, fuzzy: fuzzy || null, limit })}`),
   search: (drive: string, q: string, parent: string | null, fuzzy: boolean) =>
     request<SearchResults>("GET", `${drivePath(drive)}/search${query({ q, parent, fuzzy: fuzzy || null })}`),
   /** With `existOk`, a folder already of that name is returned instead of an error. */
@@ -989,11 +1018,11 @@ export const api = {
   downloadFacesModel: () => request<Faces>("PUT", "/faces"),
   driveFaces: (drive: string) => request<DriveFaces>("GET", `${drivePath(drive)}/faces`),
   /** Turning it off deletes every face and person found. */
-  setDriveFaces: (drive: string, enabled: boolean, full = false, folder: string | null = null) =>
-    request<DriveFaces>("PUT", `${drivePath(drive)}/faces`, { enabled, full, folder }),
-  /** What a `full` look in the folder (null: the whole drive) would have to read. */
-  photosForFaces: (drive: string, folder: string | null) =>
-    request<DriveFaces["photos"]>("GET", `${drivePath(drive)}/faces/photos${query({ folder })}`),
+  setDriveFaces: (drive: string, enabled: boolean, full = false, folders: string[] | null = null) =>
+    request<DriveFaces>("PUT", `${drivePath(drive)}/faces`, { enabled, full, folders }),
+  /** What a `full` look in the folders (null: the whole drive) would have to read. */
+  photosForFaces: (drive: string, folders: string[] | null) =>
+    request<DriveFaces["photos"]>("GET", `${drivePath(drive)}/faces/photos?${new URLSearchParams((folders ?? []).map((id) => ["folder", id]))}`),
   makeFacePreviews: (drive: string) => request<{ queued: number }>("POST", `${drivePath(drive)}/faces/previews`),
   /** Those in the most files first; `alike`: each followed by whoever left looks most like them.
    * `folder`: only who is in it, at any depth. */
@@ -1013,6 +1042,12 @@ export const api = {
   removeFromPerson: (drive: string, id: string, ids: string[]) =>
     request<{ removed: number }>("POST", `${drivePath(drive)}/people/${id}/remove`, { ids }),
   fileFaces: (drive: string, id: string) => request<{ faces: FileFace[] }>("GET", `${drivePath(drive)}/files/${id}/faces`),
+  /** Every face found, or those in a folder, at any depth; `loose`: only those of no one yet. */
+  foundFaces: (drive: string, folder: string | null, loose: boolean, offset: number, limit: number) =>
+    request<{ total: number; faces: FoundFace[]; files: (Entry & { path: Crumb[] })[] }>(
+      "GET",
+      `${drivePath(drive)}/faces/found${query({ folder, loose: loose || null, offset, limit })}`,
+    ),
   /** Whose the faces are: a person, someone new by name, or no one to know. */
   assignFaces: (drive: string, faces: string[], whose: { person: string } | { name: string } | null) =>
     request<{ person: string | null }>("POST", `${drivePath(drive)}/faces/assign`, { faces, ...whose }),

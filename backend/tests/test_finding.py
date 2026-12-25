@@ -249,7 +249,7 @@ class FindingTest(unittest.TestCase):
         self.assertAlmostEqual(r[people()[0]["id"]], 1, places=3)
         did(self.c.get(f"{DRIVE}/people/likeness", params={"of": "nope"}), 404)
 
-    def test_one_folder(self):
+    def test_some_folders(self):
         def folder(name, parent=None):
             r = self.c.post(f"{DRIVE}/folders", json={"name": name, "parent_id": parent})
             self.assertEqual(r.status_code, 201, r.text)
@@ -262,10 +262,12 @@ class FindingTest(unittest.TestCase):
         put = lambda **body: self.c.put(f"{DRIVE}/faces", json={"enabled": True, **body})
         read = lambda **q: self.c.get(f"{DRIVE}/faces/photos", params=q).json()["files"]
         self.assertEqual((read(), read(folder=trip), read(folder=day)), (3, 2, 1))
-        self.assertEqual((put(folder="nope").status_code, put(folder=out).status_code), (404, 409))
+        self.assertEqual((put(folders=["nope"]).status_code, put(folders=[out]).status_code), (404, 409))
+        self.assertEqual((put(folders=[]).status_code, put(folder=trip).status_code), (422, 422))
+        self.assertEqual(read(folder=[day, trip]), 2)
         self.assertFalse(self.status()["enabled"])
 
-        self.assertEqual(put(folder=trip).json()["folder"], trip)
+        self.assertEqual(put(folders=[trip, trip]).json()["folders"], [trip])
         self.settled()
         s = self.status()
         self.assertEqual((s["total"], s["with_faces"], s["photos"]["files"], looked(out, in_, deep)), (2, 2, 2, [False, True, True]))
@@ -289,25 +291,61 @@ class FindingTest(unittest.TestCase):
         self.assertEqual((theirs(within=trip), theirs(within=day), theirs(within=empty)), ({in_, deep, new_in, new}, {deep, new_in, new}, set()))
         self.assertEqual(self.c.get(f"{DRIVE}/people", params={"folder": day, "order": "alike"}).json()["people"][0]["files"], 3)
         self.assertEqual(self.c.get(f"{DRIVE}/people").json()["people"][0]["cover"], who["cover"])   # not a folder's
+        library = lambda **q: self.c.get(f"{DRIVE}/search/library", params=q).json()
+        self.assertEqual(library(q="ann")["totals"]["people"], 0)   # no name yet
         self.c.patch(f"{DRIVE}/people/{who['id']}", json={"name": "Ann"})
+        got = library(q="ANN")
+        self.assertEqual([(p["id"], p["name"], p["cover"]) for p in got["people"]], [(who["id"], "Ann", who["cover"])])
+        self.assertEqual((got["totals"]["people"], got["photos"]), (1, True))
+        self.c.patch(f"{DRIVE}/people/{who['id']}", json={"hidden": True})
+        self.assertEqual(library(q="ann")["people"], [])
+        self.c.patch(f"{DRIVE}/people/{who['id']}", json={"hidden": False})
+        # Every face there, of someone or not, a page at a time.
+        green = self.upload("green.png", picture("green", (400, 300)), trip)
+        self.wait(lambda: self.rows(green)[1] == 1)
+        found = lambda **q: self.c.get(f"{DRIVE}/faces/found", params=q).json()
+        got = found(folder=trip)
+        self.assertEqual((got["total"], {f["file"] for f in got["faces"]}), (5, {in_, deep, new_in, new, green}))
+        self.assertEqual(({f["id"] for f in got["files"]}, got["files"][0]["path"][0]["name"]), ({in_, deep, new_in, new, green}, "trip"))
+        self.assertEqual({(f["name"], f["person"]) for f in got["faces"] if f["file"] != green}, {("Ann", who["id"])})
+        pages = [found(folder=trip, offset=i, limit=2) for i in (0, 2, 4)]
+        self.assertEqual([f for p in pages for f in p["faces"]], got["faces"])
+        self.assertEqual((found(folder=day)["total"], found(folder=empty), found()["total"]), (3, {"total": 0, "faces": [], "files": []}, 5))
+        [face] = found(folder=trip, loose=True)["faces"]
+        self.assertEqual((face["file"], face["person"], face["nobody"]), (green, None, False))
+        self.c.post(f"{DRIVE}/faces/assign", json={"faces": [face["id"]]})   # no one
+        self.assertEqual((found(loose=True)["total"], found(folder=trip)["total"]), (0, 5))
+        self.assertEqual(self.c.get(f"{DRIVE}/faces/found?folder=nope").status_code, 404)
+        self.c.post(f"{DRIVE}/nodes/delete", json={"ids": [green]})
+        self.assertEqual(found(folder=trip)["total"], 4)
         self.assertEqual(people(folder=empty), [])
         self.assertEqual([self.c.get(f"{DRIVE}/{u}").status_code for u in ("people?folder=nope", "gallery?within=nope")], [404, 404])
         self.assertEqual(self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [day]}).status_code, 200)
         self.assertEqual((people(), people(folder=day), theirs(within=day)), ([(1, True)], [(3, True)], {deep, new_in, new}))
         self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": []})
         # Another folder keeps what was found; the whole drive looks at the rest; the folder gone, nothing is.
-        put(folder=day, full=True)
+        put(folders=[day], full=True)
         self.settled()
         self.assertEqual((looked(out, in_), self.rows(in_)[0][0], self.rows(deep)[0][0]), ([False, True], 0, 1))
-        put(folder=day)
+        put(folders=[day])
         self.assertEqual(self.c.post(f"{DRIVE}/nodes/delete", json={"ids": [day]}).status_code, 204)
-        self.assertEqual((self.status()["total"], self.status()["folder"]), (0, day))
-        self.assertEqual(put(folder=day, full=True).status_code, 200)
+        self.assertEqual((self.status()["total"], self.status()["folders"]), (0, [day]))
+        self.assertEqual(put(folders=[day], full=True).status_code, 200)
+        self.settled()
+        self.assertEqual(looked(out), [False])
+        # Another beside it, and what is moved there; not the rest of the drive.
+        second, away = folder("second"), self.upload("away.png", red(6))
+        other = self.upload("other.png", red(5), second)
+        self.assertEqual(put(folders=[day, second]).json()["folders"], [day, second])
+        self.settled()
+        self.assertEqual(looked(other, away, out), [True, False, False])
+        self.c.post(f"{DRIVE}/nodes/move", json={"ids": [away], "parent_id": second})
+        self.wait(lambda: looked(away) == [True])
         self.settled()
         self.assertEqual(looked(out), [False])
         put()
         self.settled()
-        self.assertEqual((looked(out), self.status()["folder"]), ([True], None))
+        self.assertEqual((looked(out), self.status()["folders"]), ([True], None))
 
     def test_the_full_look(self):
         """Photos with a face go first, each is fetched once, and that teaches the rest too."""

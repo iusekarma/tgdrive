@@ -64,14 +64,17 @@ class Sessions:
         session = self._devices[token] = Session(shared)
         return token, session
 
-    def get(self, token: str | None) -> Session | None:
+    def get(self, token: str | None, automatic: bool = False) -> Session | None:
+        """The device's session, if it is still live. Asking for it counts as
+        use, unless the request is `automatic`: made by a page nobody is at."""
         session = self._devices.get(token) if token else None
         if session is None:
             return None
         shared = self._live()
         if shared is None:
             return None
-        shared.last_seen = self._clock()
+        if not automatic:
+            shared.last_seen = self._clock()
         return session
 
     def end(self) -> None:

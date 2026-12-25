@@ -21,7 +21,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 
 from . import crypto, db, passing, thumbs
@@ -67,6 +67,8 @@ from .zipstream import Member, ZipStream
 log = logging.getLogger("tgdrive")
 
 COOKIE = "tgdrive_session"
+#: Set by the web UI on what it asks for on its own while nobody is there, which doesn't put off the idle lock.
+AUTOMATIC = "X-Tgdrive-Automatic"
 
 #: An unfinished upload nobody has sent to for this long is discarded.
 UPLOAD_IDLE_SECONDS = 3600
@@ -334,11 +336,17 @@ class VisionModel(BaseModel):
     model: str = Field(max_length=64)
 
 
+#: How many folders finding faces can be limited to.
+MAX_FACE_FOLDERS = 100
+
+
 class DriveFaces(BaseModel):
-    """`folder`: only what is in this folder, at any depth; null: the whole drive."""
+    """`folders`: only what is in these, at any depth; null: the whole drive."""
+    # A page from before there could be several sends `folder`, which mustn't pass for the whole drive.
+    model_config = ConfigDict(extra="forbid")
     enabled: bool
     full: bool = False
-    folder: str | None = None
+    folders: list[str] | None = Field(None, min_length=1, max_length=MAX_FACE_FOLDERS)
 
 
 class PersonUpdate(BaseModel):
@@ -422,6 +430,10 @@ class MusicSettings(BaseModel):
     listen_percent: int = Field(default=music.DEFAULTS["listen_percent"], ge=1, le=100)
     top_recents_days: int = Field(default=music.DEFAULTS["top_recents_days"], ge=1, le=60)
     mix_length: int = Field(default=music.DEFAULTS["mix_length"], ge=10, le=500)
+
+
+class SongsAmong(BaseModel):
+    ids: list[str] = Field(max_length=100_000)
 
 
 class ScanStart(BaseModel):
@@ -585,7 +597,7 @@ async def get_store(request: Request) -> Storage:
 
 
 async def get_session(request: Request) -> Session | None:
-    return request.app.state.sessions.get(request.cookies.get(COOKIE))
+    return request.app.state.sessions.get(request.cookies.get(COOKIE), automatic=AUTOMATIC in request.headers)
 
 
 async def unlocked_vault(session: Session | None = Depends(get_session)) -> Session:
@@ -969,6 +981,57 @@ async def search(q: Annotated[str, Query(max_length=200)], parent: str | None = 
     }
 
 
+async def get_gallery(request: Request) -> Gallery:
+    return request.app.state.gallery
+
+
+async def get_faces(request: Request) -> FaceFinder:
+    return request.app.state.faces
+
+
+@router.get("/drives/{name}/search/library")
+async def search_library(request: Request, q: Annotated[str, Query(max_length=200)], fuzzy: bool = False,
+                         limit: Annotated[int, Query(ge=1, le=200)] = 4,
+                         drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery),
+                         faces: FaceFinder = Depends(get_faces)):
+    """What else in the drive goes by the words of `q`, besides files and
+    folders: people (named, not hidden, and in some photo), photo albums, and
+    the music library's artists, albums and songs. Up to `limit` of each;
+    `totals` counts them all. `photos`: whether there are any to search in
+    the gallery; counting those that match would mean opening every name in
+    the drive again. `fuzzy` as in /search."""
+    if not q.strip():
+        raise HTTPException(422, "nothing to search for")
+    among = _shown(gallery, drive)
+    named = music.search([p for p in faces.people.people(drive, among) if p.name and p.files and not p.hidden],
+                         q, lambda p: (p.name,), fuzzy)
+    # Picking a face to show someone by can mean opening several, so only for those shown.
+    covers = {}
+    if named:
+        theirs = set().union(*(faces.people.files_of(drive, p.id) for p in named[:limit]))
+        covers = await faces.people.covers(drive, among & theirs)
+    photo_albums = music.search(gallery.albums(drive), q, lambda a: (a["name"],), fuzzy)
+    index = request.app.state.library.index(drive)
+    songs = albums = artists = []
+    if index is not None:
+        songs = music.find_songs(index, q, fuzzy=fuzzy, order=music.SONG_SORTS["title"])
+        albums = music.find_albums(index, q, fuzzy=fuzzy, order=music.ALBUM_SORTS["name"])
+        artists = music.find_artists(index, q, fuzzy=fuzzy, order=music.ARTIST_SORTS["name"])
+    return {
+        "totals": {
+            "people": len(named), "photo_albums": len(photo_albums),
+            "songs": len(songs), "albums": len(albums), "artists": len(artists),
+        },
+        "photos": bool(among),
+        "people": [{"id": p.id, "name": p.name, "hidden": p.hidden, "files": p.files, "cover": covers.get(p.id)}
+                   for p in named[:limit]],
+        "photo_albums": photo_albums[:limit],
+        "songs": _songs_json(request, drive, index, songs[:limit]) if index is not None else [],
+        "albums": [music.album_json(a) for a in albums[:limit]],
+        "artists": [music.artist_json(index, a) for a in artists[:limit]],
+    }
+
+
 @router.post("/drives/{name}/folders", status_code=201)
 async def create_folder(body: FolderCreate, request: Request, drive: Drive = Depends(unlocked_drive),
                         store: Storage = Depends(get_store)):
@@ -1055,16 +1118,8 @@ async def list_starred(drive: Drive = Depends(unlocked_drive), store: Storage = 
     }
 
 
-async def get_gallery(request: Request) -> Gallery:
-    return request.app.state.gallery
-
-
 async def get_vision(request: Request) -> VisionSearch:
     return request.app.state.vision
-
-
-async def get_faces(request: Request) -> FaceFinder:
-    return request.app.state.faces
 
 
 @router.get("/drives/{name}/gallery")
@@ -1169,7 +1224,7 @@ async def remove_faces_model(faces: FaceFinder = Depends(get_faces), _: Session 
 async def drive_faces(drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
     """Whether the drive's photos and videos are looked through for faces
     (`enabled`), and the photos themselves too, not only thumbnails (`full`),
-    and the only `folder` looked in, if not the whole drive.
+    and the only `folders` looked in, null for the whole drive.
     Of `total` files, how many are still to be looked at (`missing`), have no
     picture to look at (`blank`), are videos without preview frames (`unframed`) and have faces (`with_faces`); the `photos` a
     full look has still to read, and their size, on or not; how many `people`
@@ -1182,21 +1237,39 @@ async def drive_faces(drive: Drive = Depends(unlocked_drive), faces: FaceFinder 
 async def set_drive_faces(body: DriveFaces, drive: Drive = Depends(unlocked_drive),
                           faces: FaceFinder = Depends(get_faces)):
     """Turns it on in the drive, which looks through every photo and video in
-    it (or in one `folder`) and each new one, or off, which deletes every face
-    and person found. Choosing a folder later keeps those found elsewhere."""
+    it (or in some `folders`) and each new one, or off, which deletes every face
+    and person found. Choosing folders later keeps those found elsewhere."""
     if body.enabled:
-        faces.enable(drive, body.full, body.folder)
+        faces.enable(drive, body.full, body.folders)
     else:
         await faces.disable(drive)
     return faces.status(drive)
 
 
 @router.get("/drives/{name}/faces/photos")
-async def photos_for_faces(folder: str | None = None, drive: Drive = Depends(unlocked_drive),
+async def photos_for_faces(folder: Annotated[list[str] | None, Query(max_length=MAX_FACE_FOLDERS)] = None, drive: Drive = Depends(unlocked_drive),
                            faces: FaceFinder = Depends(get_faces)):
     """How many photos (`files`) a full look would have to read in the folder,
     or the whole drive, and their `size`: what choosing it would download."""
     return faces.photos(drive, folder)
+
+
+@router.get("/drives/{name}/faces/found")
+async def found_faces(folder: str | None = None, loose: bool = False, offset: Annotated[int, Query(ge=0)] = 0,
+                      limit: Annotated[int, Query(ge=1, le=1000)] = 200, drive: Drive = Depends(unlocked_drive),
+                      faces: FaceFinder = Depends(get_faces), gallery: Gallery = Depends(get_gallery)):
+    """Every face found in the photos and videos people are shown of (see
+    /people), or in a `folder`, at any depth: as in /files/{id}/faces, each
+    with the `file` it is in, those of the newest file first. With `loose`,
+    only those of no one yet. `total` counts them all; `files` are the entries
+    of the files these are in, as in /gallery."""
+    items = gallery.select(drive, within=folder)
+    total, some = faces.people.listed(drive, [i.id for i in items], loose, offset, limit)
+    theirs = {f["file"] for f in some}
+    shown = [i for i in items if i.id in theirs]
+    return {"total": total, "faces": some, "files": [
+        {**asdict(e), "media": item.kind, "path": [{"id": p.id, "name": p.name} for p in path]}
+        for e, item, path in gallery.page(drive, shown, 0, len(shown))]}
 
 
 @router.post("/drives/{name}/faces/previews", status_code=202)
@@ -2466,6 +2539,15 @@ async def music_songs(request: Request, q: Text = None, artist: str | None = Non
         songs = sorted(found, key=music.song_order(index, sort), reverse=desc)
     total, page = _page(songs, offset, limit)
     return {"total": total, "songs": _songs_json(request, drive, index, page)}
+
+
+@router.post("/drives/{name}/music/songs/among")
+async def songs_among(body: SongsAmong, request: Request, drive: Drive = Depends(unlocked_drive)):
+    """Which of these files are songs in the library, in the order asked for;
+    none when the drive has no library."""
+    index = request.app.state.library.index(drive)
+    found = [] if index is None else [index.songs[i] for i in dict.fromkeys(body.ids) if i in index.songs]
+    return {"songs": _songs_json(request, drive, index, found)}
 
 
 @router.get("/drives/{name}/music/albums")

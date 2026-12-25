@@ -16,6 +16,49 @@ type Columns = { cover?: boolean; track?: boolean; album?: boolean; artist?: boo
 /** What else a list offers for its songs (taking one out of a playlist): menu items, given the menu's `close`. */
 export type MenuExtra = (song: Song, i: number, close: () => void) => ReactNode;
 
+type ItemsProps = { drive: string; song: Song; close: () => void };
+
+/** Play next, and add to queue. */
+export function QueueItems({ drive, song, close }: ItemsProps) {
+  const player = usePlayer();
+  const pick = (action: () => void) => () => (close(), action());
+  return (
+    <>
+      <MenuItem onSelect={pick(() => player.playNext(drive, [song]))}>
+        <ListStart size={16} />
+        Play next
+      </MenuItem>
+      <MenuItem onSelect={pick(() => player.addToQueue(drive, [song]))}>
+        <ListEnd size={16} />
+        Add to queue
+      </MenuItem>
+    </>
+  );
+}
+
+/** To its album, and each of its artists. */
+export function GoItems({ drive, song, hide = {}, close }: ItemsProps & { hide?: { album?: boolean; artist?: boolean } }) {
+  const navigate = useNavigate();
+  const pick = (action: () => void) => () => (close(), action());
+  return (
+    <>
+      {!hide.album && (
+        <MenuItem onSelect={pick(() => navigate(albumUrl(drive, song.album_id)))}>
+          <Disc3 size={16} />
+          Go to album
+        </MenuItem>
+      )}
+      {!hide.artist &&
+        song.artists.map((a) => (
+          <MenuItem key={a.id} onSelect={pick(() => navigate(artistUrl(drive, a.id)))}>
+            <User size={16} />
+            <span className="truncate">Go to {a.name}</span>
+          </MenuItem>
+        ))}
+    </>
+  );
+}
+
 /** Play next, add to queue, favourite, rate, add to a playlist, and where the song is. */
 export function SongMenu({ drive, song, hide = {}, extra }: {
   drive: string;
@@ -37,14 +80,7 @@ export function SongMenu({ drive, song, hide = {}, extra }: {
         };
         return (
           <>
-            <MenuItem onSelect={pick(() => player.playNext(drive, [song]))}>
-              <ListStart size={16} />
-              Play next
-            </MenuItem>
-            <MenuItem onSelect={pick(() => player.addToQueue(drive, [song]))}>
-              <ListEnd size={16} />
-              Add to queue
-            </MenuItem>
+            <QueueItems drive={drive} song={song} close={close} />
             <MenuItem onSelect={pick(() => setAdding(true))}>
               <ListPlus size={16} />
               Add to playlist…
@@ -66,19 +102,7 @@ export function SongMenu({ drive, song, hide = {}, extra }: {
             </MenuItem>
             {extra?.(close)}
             <MenuDivider />
-            {!hide.album && (
-              <MenuItem onSelect={pick(() => navigate(albumUrl(drive, song.album_id)))}>
-                <Disc3 size={16} />
-                Go to album
-              </MenuItem>
-            )}
-            {!hide.artist &&
-              song.artists.map((a) => (
-                <MenuItem key={a.id} onSelect={pick(() => navigate(artistUrl(drive, a.id)))}>
-                  <User size={16} />
-                  <span className="truncate">Go to {a.name}</span>
-                </MenuItem>
-              ))}
+            <GoItems drive={drive} song={song} hide={hide} close={close} />
             <MenuItem onSelect={pick(() => navigate(driveUrl(drive, song.parent_id)))}>
               <FolderOpen size={16} />
               Show in folder

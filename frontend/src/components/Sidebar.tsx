@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   ChevronRight,
+  Files,
   Folder,
   HardDrive,
   Image as ImageIcon,
@@ -14,16 +15,18 @@ import {
   PanelLeft,
   Plus,
   Settings,
+  SlidersHorizontal,
   Star,
   Trash2,
   X,
+  type LucideIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link, useMatch, useNavigate } from "react-router-dom";
 
 import { api, type DriveInfo } from "../api";
 import { useDebug } from "../debug";
-import { driveUrl, photosUrl, starredUrl, trashUrl } from "../format";
+import { driveUrl, photosUrl, settingsUrl, starredUrl, trashUrl } from "../format";
 import { musicUrl } from "../music/links";
 import { forgetThumbnails } from "../thumbs";
 import { useTheme } from "../theme";
@@ -31,6 +34,20 @@ import { Mark } from "./LockDial";
 import { Menu, MenuDivider, MenuHeading, MenuItem } from "./menu";
 import { ICON_BUTTON, Segmented } from "./ui";
 import { useLockEverything } from "./VaultGate";
+import { taskCounts, useTasks } from "./work";
+
+/** How many tasks are going on, or have failed. Small enough for the rail's icon. */
+function TaskCount({ className = "" }: { className?: string }) {
+  const { going, failed } = taskCounts(useTasks().data);
+  const n = failed || going;
+  if (n === 0) return null;
+  return (
+    <span className={`rounded-full px-1.5 text-center text-[11px] font-medium leading-[18px] tabular-nums ${failed ? "bg-danger text-white" : "bg-accent text-accent-ink"} ${className}`}>
+      {n > 99 ? "99+" : n}
+      <span className="sr-only">{failed ? " failed" : " going on"}</span>
+    </span>
+  );
+}
 
 /** Tree rows are keyed by drive and folder; a drive's own row uses an empty folder id. */
 const key = (drive: string, id: string | null) => `${drive}\n${id ?? ""}`;
@@ -38,9 +55,45 @@ const key = (drive: string, id: string | null) => `${drive}\n${id ?? ""}`;
 const ROW = "flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-lg pr-2 text-sm transition-colors";
 const state = (here: boolean) => (here ? "bg-ink/9 text-ink" : "text-ink/75 hover:bg-ink/5 hover:text-ink");
 
-/** The folder being viewed (no drive on the drives page), whether it is the
- * drive's music instead, and a count bumped each time it is asked to be shown. */
-type Current = { drive: string | null; folder: string | null; music: boolean; trash: boolean; starred: boolean; photos: boolean; reveal: number };
+/** The parts of a drive, above its folders. */
+type Section = "files" | "photos" | "music" | "starred" | "trash" | "settings";
+const SECTIONS: { section: Section; label: string; Icon: LucideIcon; to: (drive: string) => string }[] = [
+  { section: "files", label: "Files", Icon: Files, to: driveUrl },
+  { section: "photos", label: "Photos", Icon: ImageIcon, to: photosUrl },
+  { section: "music", label: "Music", Icon: Music, to: (drive) => musicUrl(drive) },
+  { section: "starred", label: "Starred", Icon: Star, to: starredUrl },
+  { section: "trash", label: "Trash", Icon: Trash2, to: trashUrl },
+  { section: "settings", label: "Settings", Icon: SlidersHorizontal, to: settingsUrl },
+];
+
+/** Where the page is: in which drive (none on the drives page), and which part
+ * of it. `folder` is the one being viewed. */
+function usePlace(): { drive: string | null; section: Section; folder: string | null } {
+  const match = useMatch("/d/:drive/*");
+  const drive = match?.params.drive ?? null;
+  const [first = "", ...rest] = (match?.params["*"] ?? "").split("/");
+  const part = SECTIONS.find((s) => s.section === first);
+  if (part) return { drive, section: part.section, folder: null };
+  // Duplicates and a file's technical details are about the files, but in no folder.
+  const folder = first === "" || first === "duplicates" || (first === "debug" && rest.length > 0) ? null : first;
+  return { drive, section: "files", folder };
+}
+
+/** What is highlighted: a part of a drive, or, in Files, the row of a folder. That
+ * is the one being viewed, or the closest above it that the tree shows. A count is
+ * bumped each time it is asked to be shown. */
+type Current = { drive: string | null; section: Section; row: string | null; exact: boolean; reveal: number };
+
+const EXPANDED_KEY = "tgdrive.expanded";
+/** The rows opened by hand, remembered in this browser: drives by name, folders by id. */
+function savedExpanded(): Set<string> {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(EXPANDED_KEY) ?? "[]");
+    return new Set(Array.isArray(saved) ? saved.filter((k) => typeof k === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
 
 /** Scrolls the current row into view once it is asked to be shown. The row may
  * only appear after its parents load, so this also runs when it mounts. */
@@ -144,7 +197,7 @@ function FolderRow({
   // Known to be empty only once looked inside; until then it gets an arrow.
   const children = useQuery({ queryKey: ["nodes", drive, id], queryFn: () => api.list(drive, id), enabled: open });
   const empty = !!children.data && !children.data.entries.some((e) => e.kind === "dir");
-  const here = current.drive === drive && current.folder === id;
+  const here = current.drive === drive && current.row === id;
   const ref = useReveal<HTMLDivElement>(here, current.reveal);
   return (
     <li>
@@ -152,7 +205,7 @@ function FolderRow({
         <Toggle expanded={open} empty={empty} label={name} onToggle={() => onToggle(k)} />
         <Link
           to={driveUrl(drive, id)}
-          aria-current={here ? "page" : undefined}
+          aria-current={here ? (current.exact ? "page" : "true") : undefined}
           title={name}
           className={`${ROW} pl-1.5 ${state(here)}`}
         >
@@ -187,25 +240,23 @@ const unlockState = (drive: string) => ({ state: { unlock: drive } });
 
 function DriveRow({
   drive,
+  open,
   current,
   expanded,
   onToggle,
+  onToggleDrive,
 }: {
   drive: DriveInfo;
+  open: boolean;
   current: Current;
   expanded: Set<string>;
   onToggle: (k: string) => void;
+  onToggleDrive: () => void;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const k = key(drive.name, null);
-  const open = drive.unlocked && expanded.has(k);
-  const here = current.drive === drive.name && current.folder === null && !current.music && !current.trash && !current.starred && !current.photos;
-  const inMusic = current.drive === drive.name && current.music;
-  const inTrash = current.drive === drive.name && current.trash;
-  const inStarred = current.drive === drive.name && current.starred;
-  const inPhotos = current.drive === drive.name && current.photos;
-  const ref = useReveal<HTMLDivElement>(here, current.reveal);
+  // Its parts tell where in it the page is, while they show.
+  const here = current.drive === drive.name && !open;
   const label = (
     <>
       <DriveIcon drive={drive} />
@@ -225,13 +276,13 @@ function DriveRow({
 
   return (
     <li>
-      <div ref={ref} className="group/drive relative flex items-center">
+      <div className="group/drive relative flex items-center">
         {drive.unlocked ? (
           <>
-            <Toggle expanded={open} empty={false} label={drive.name} onToggle={() => onToggle(k)} />
+            <Toggle expanded={open} empty={false} label={drive.name} onToggle={onToggleDrive} />
             <Link
               to={driveUrl(drive.name)}
-              aria-current={here ? "page" : undefined}
+              aria-current={here ? "true" : undefined}
               title={drive.name}
               className={`${style} ${drive.protected ? "pr-8" : ""}`}
             >
@@ -265,50 +316,19 @@ function DriveRow({
       </div>
       {open && (
         <>
-          <div className="flex items-center pt-px" style={{ paddingLeft: 14 }}>
-            <span className="w-6 shrink-0" aria-hidden="true" />
-            <Link
-              to={musicUrl(drive.name)}
-              aria-current={inMusic ? "page" : undefined}
-              className={`${ROW} pl-1.5 ${state(inMusic)}`}
-            >
-              <Music size={15} className="shrink-0 opacity-60" aria-hidden="true" />
-              <span className="truncate">Music</span>
-            </Link>
-          </div>
-          <div className="flex items-center pt-px" style={{ paddingLeft: 14 }}>
-            <span className="w-6 shrink-0" aria-hidden="true" />
-            <Link
-              to={photosUrl(drive.name)}
-              aria-current={inPhotos ? "page" : undefined}
-              className={`${ROW} pl-1.5 ${state(inPhotos)}`}
-            >
-              <ImageIcon size={15} className="shrink-0 opacity-60" aria-hidden="true" />
-              <span className="truncate">Photos</span>
-            </Link>
-          </div>
-          <div className="flex items-center pt-px" style={{ paddingLeft: 14 }}>
-            <span className="w-6 shrink-0" aria-hidden="true" />
-            <Link
-              to={starredUrl(drive.name)}
-              aria-current={inStarred ? "page" : undefined}
-              className={`${ROW} pl-1.5 ${state(inStarred)}`}
-            >
-              <Star size={15} className="shrink-0 opacity-60" aria-hidden="true" />
-              <span className="truncate">Starred</span>
-            </Link>
-          </div>
-          <div className="flex items-center pt-px" style={{ paddingLeft: 14 }}>
-            <span className="w-6 shrink-0" aria-hidden="true" />
-            <Link
-              to={trashUrl(drive.name)}
-              aria-current={inTrash ? "page" : undefined}
-              className={`${ROW} pl-1.5 ${state(inTrash)}`}
-            >
-              <Trash2 size={15} className="shrink-0 opacity-60" aria-hidden="true" />
-              <span className="truncate">Trash</span>
-            </Link>
-          </div>
+          <ul className="mb-1.5 space-y-px pt-px">
+            {SECTIONS.map(({ section, label, Icon, to }) => {
+              const on = current.drive === drive.name && current.section === section && current.row === null;
+              return (
+                <li key={section} style={{ paddingLeft: 38 }}>
+                  <Link to={to(drive.name)} aria-current={on ? "page" : undefined} className={`${ROW} pl-1.5 ${state(on)}`}>
+                    <Icon size={15} className="shrink-0 opacity-60" aria-hidden="true" />
+                    <span className="truncate">{label}</span>
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
           <Folders drive={drive.name} parent={null} depth={1} current={current} expanded={expanded} onToggle={onToggle} />
         </>
       )}
@@ -316,20 +336,27 @@ function DriveRow({
   );
 }
 
-/** One drive in the rail: its icon, with its name as a tooltip. */
-function RailDrive({ drive, here }: { drive: DriveInfo; here: boolean }) {
+/** One drive in the rail: its icon, with its name as a tooltip. Under the one
+ * the page is in, those of its parts, `section` being the one shown. */
+function RailDrive({ drive, section }: { drive: DriveInfo; section: Section | null }) {
   const navigate = useNavigate();
-  const style = `flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${state(here)}`;
+  const item = (here: boolean) => `flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-colors ${state(here)}`;
+  const style = item(false);
   return drive.unlocked ? (
-    <Link
-      to={driveUrl(drive.name)}
-      title={drive.name}
-      aria-label={drive.name}
-      aria-current={here ? "page" : undefined}
-      className={style}
-    >
-      <DriveIcon drive={drive} />
-    </Link>
+    <>
+      <Link to={driveUrl(drive.name)} title={drive.name} aria-label={drive.name} className={style}>
+        <DriveIcon drive={drive} />
+      </Link>
+      {section !== null && (
+        <span role="group" aria-label={drive.name} className="flex shrink-0 flex-col gap-1 rounded-xl bg-ink/4">
+          {SECTIONS.map(({ section: s, label, Icon, to }) => (
+            <Link key={s} to={to(drive.name)} title={label} aria-label={label} aria-current={s === section ? "page" : undefined} className={item(s === section)}>
+              <Icon size={16} className="opacity-70" aria-hidden="true" />
+            </Link>
+          ))}
+        </span>
+      )}
+    </>
   ) : (
     <button
       type="button"
@@ -379,9 +406,10 @@ function SettingsMenu({ onMasterPassword }: { onMasterPassword: () => void }) {
 
 /**
  * On every page: all drives, the folder tree of the unlocked ones, and, at the
- * foot, locking everything and the settings. Folders open only when their
- * arrow is pressed; "Show current folder" opens the tree down to the folder
- * being viewed. As a rail (`rail`) it shows only icons; in a drawer (`onClose`), all of it.
+ * foot, locking everything and the settings. The drive the page is in is open
+ * while it is; other drives, and folders, only when their arrow is pressed.
+ * "Show current folder" opens the tree down to the folder being viewed. As a
+ * rail (`rail`) it shows only icons; in a drawer (`onClose`), all of it.
  */
 export default function Sidebar({
   rail = false,
@@ -399,16 +427,7 @@ export default function Sidebar({
   const debug = useDebug();
   const inActivity = useMatch("/activity") !== null;
   const inTasks = useMatch("/tasks") !== null;
-  // The music pages sit under the drive too; "music" there isn't a folder.
-  const inMusic = useMatch("/d/:drive/music/*");
-  const inTrash = useMatch("/d/:drive/trash");
-  const inStarred = useMatch("/d/:drive/starred");
-  // The gallery sits under the drive too; "photos" there isn't a folder.
-  const inPhotos = useMatch("/d/:drive/photos/*");
-  const inFolder = useMatch("/d/:drive/:folderId");
-  const inDrive = useMatch("/d/:drive");
-  const drive = (inMusic ?? inTrash ?? inStarred ?? inPhotos ?? inFolder ?? inDrive)?.params.drive ?? null;
-  const folder = inMusic || inTrash || inStarred || inPhotos ? null : inFolder?.params.folderId ?? null;
+  const { drive, section, folder } = usePlace();
   // The page's own listing, shared through the cache: the folders above the one being viewed.
   const listing = useQuery({
     queryKey: ["nodes", drive, folder],
@@ -416,15 +435,34 @@ export default function Sidebar({
     enabled: drive !== null,
   });
   const drives = useQuery({ queryKey: ["drives"], queryFn: api.drives });
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [expanded, setExpanded] = useState(savedExpanded);
+  useEffect(() => {
+    try {
+      localStorage.setItem(EXPANDED_KEY, JSON.stringify([...expanded]));
+    } catch {
+      /* private mode: just not remembered */
+    }
+  }, [expanded]);
+  // The drive the page is in, if it was closed by hand: until another is gone to.
+  const [closed, setClosed] = useState<string | null>(null);
+  useEffect(() => setClosed(null), [drive]);
+  const isOpen = (d: DriveInfo) => d.unlocked && (expanded.has(key(d.name, null)) || (d.name === drive && closed !== drive));
   const [reveal, setReveal] = useState(0);
+
+  // The folder being viewed, or the closest one above it whose row shows.
+  let row = folder;
+  for (const c of (folder !== null && listing.data?.path) || []) {
+    row = c.id;
+    if (drive === null || !expanded.has(key(drive, c.id))) break;
+  }
 
   // Opens the drive and every folder above the one being viewed; the viewed
   // folder itself stays as it was.
   function showCurrent() {
     if (drive === null) return;
     const above = (listing.data?.path ?? []).slice(0, -1);
-    const wanted = folder === null ? [] : [key(drive, null), ...above.map((c) => key(drive, c.id))];
+    const wanted = above.map((c) => key(drive, c.id));
+    setClosed(null);
     setExpanded((prev) => (wanted.every((k) => prev.has(k)) ? prev : new Set([...prev, ...wanted])));
     setReveal((n) => n + 1);
   }
@@ -437,8 +475,20 @@ export default function Sidebar({
     });
   }
 
+  function toggleDrive(d: DriveInfo) {
+    const k = key(d.name, null);
+    const open = isOpen(d);
+    setClosed((was) => (d.name !== drive ? was : open ? drive : null));
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (open) next.delete(k);
+      else next.add(k);
+      return next;
+    });
+  }
+
   const createDrive = () => navigate("/", { state: { create: true } });
-  const home = drive === null;
+  const home = drive === null && !inTasks && !inActivity;
 
   if (rail) {
     return (
@@ -466,16 +516,17 @@ export default function Sidebar({
         </Link>
         <span className="my-2 h-px w-6 bg-line" />
         <div className="no-scrollbar flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto">
-          {drives.data?.map((d) => <RailDrive key={d.name} drive={d} here={drive === d.name} />)}
+          {drives.data?.map((d) => <RailDrive key={d.name} drive={d} section={drive === d.name ? section : null} />)}
         </div>
         <Link
           to="/tasks"
           title="Tasks"
-          aria-label="Tasks"
           aria-current={inTasks ? "page" : undefined}
-          className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${state(inTasks)}`}
+          className={`relative flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${state(inTasks)}`}
         >
           <ListChecks size={16} className="opacity-70" aria-hidden="true" />
+          <span className="sr-only">Tasks </span>
+          <TaskCount className="absolute -right-1 -top-0.5 min-w-[18px] !px-1" />
         </Link>
         {debug && (
           <Link
@@ -567,9 +618,11 @@ export default function Sidebar({
             <DriveRow
               key={d.name}
               drive={d}
-              current={{ drive, folder, music: inMusic !== null, trash: inTrash !== null, starred: inStarred !== null, photos: inPhotos !== null, reveal }}
+              open={isOpen(d)}
+              current={{ drive, section, row, exact: row === folder, reveal }}
               expanded={expanded}
               onToggle={toggle}
+              onToggleDrive={() => toggleDrive(d)}
             />
           ))}
         </ul>
@@ -583,7 +636,8 @@ export default function Sidebar({
           title="Everything being uploaded, downloaded or worked on"
         >
           <ListChecks size={16} className="shrink-0 opacity-70" aria-hidden="true" />
-          Tasks
+          <span className="flex-1">Tasks</span>
+          <TaskCount />
         </Link>
       </div>
       {debug && (

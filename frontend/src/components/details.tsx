@@ -19,6 +19,8 @@ import { api, type ChunkFormats, type ChunkTotals, type Crumb, type Entry, type 
 import { debugPath, useDebug, VISION_STATES } from "../debug";
 import { useFileInfo } from "../fileinfo";
 import { driveUrl, formatDateTime, formatLength, formatSize, previewKind, typeName, type PreviewKind } from "../format";
+import { useSongsAmong } from "../music/files";
+import { albumUrl, artistUrl, genreUrl } from "../music/links";
 import { sheetsAfterRewrite } from "../sheets";
 import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
 import { FilePeople } from "./people";
@@ -336,6 +338,14 @@ function PathLinks({ drive, path, entry, onLeave }: { drive: string; path: Crumb
   );
 }
 
+function MusicLink({ to, onClick, children }: { to: string; onClick?: () => void; children: ReactNode }) {
+  return (
+    <Link to={to} onClick={onClick} className="underline decoration-ink/25 underline-offset-2 hover:decoration-current">
+      {children}
+    </Link>
+  );
+}
+
 /** Everything known about one file or folder. Details are read from the server's
  * database; the file itself is never fetched to fill them in. */
 export function EntryDetails({ drive, entry, path, onLeave }: {
@@ -349,6 +359,8 @@ export function EntryDetails({ drive, entry, path, onLeave }: {
   const info = useFileInfo(drive, entry).data;
   const debug = useDebug();
   const kind = entry.kind === "file" ? previewKind(entry.name, entry.size) : null;
+  // In the music library, its tags link to the pages there.
+  const song = useSongsAmong(drive, kind === "audio" ? [entry.id] : []).data?.get(entry.id);
   const media = kind === "image" || kind === "video" || kind === "audio";
   const shape = kind === "audio" ? info?.duration : kind === "image" ? info?.width : info?.width && info.duration;
   return (
@@ -365,15 +377,37 @@ export function EntryDetails({ drive, entry, path, onLeave }: {
           <FolderRows drive={drive} entry={entry} />
         )}
         {info?.title && <Row label="Title">{info.title}</Row>}
-        {info?.artist && <Row label="Artist">{info.artist}</Row>}
-        {info?.album && <Row label="Album">{info.album}</Row>}
+        {info?.artist && (
+          <Row label="Artist">
+            {song?.artists.length
+              ? song.artists.map((a, i) => (
+                  <Fragment key={a.id}>
+                    {i > 0 && ", "}
+                    <MusicLink to={artistUrl(drive, a.id)} onClick={onLeave}>{a.name}</MusicLink>
+                  </Fragment>
+                ))
+              : info.artist}
+          </Row>
+        )}
+        {info?.album && <Row label="Album">{song ? <MusicLink to={albumUrl(drive, song.album_id)} onClick={onLeave}>{info.album}</MusicLink> : info.album}</Row>}
         {info?.album_artist && info.album_artist !== info.artist && (
           <Row label="Album artist">{info.album_artist}</Row>
         )}
         {info?.track && <Row label="Track">{info.track.replace("/", " of ")}</Row>}
         {info?.disc && <Row label="Disc">{info.disc.replace("/", " of ")}</Row>}
         {info?.year && <Row label="Year">{info.year}</Row>}
-        {info?.genre && <Row label="Genre">{info.genre}</Row>}
+        {info?.genre && (
+          <Row label="Genre">
+            {song?.genres.length
+              ? song.genres.map((g, i) => (
+                  <Fragment key={g}>
+                    {i > 0 && ", "}
+                    <MusicLink to={genreUrl(drive, g)} onClick={onLeave}>{g}</MusicLink>
+                  </Fragment>
+                ))
+              : info.genre}
+          </Row>
+        )}
         {info?.width && info.height && (
           <Row label="Dimensions">
             {info.width} × {info.height}
