@@ -14,6 +14,7 @@ from app import crypto, db
 from app.chunkcache import DiskCache
 from app import reformat, storage
 from app.reformat import Reformatter
+from app.sendfile import file_response
 from app.storage import Storage, StorageError
 from app.transport import BlobRef
 from app.transport.local import LocalTransport
@@ -208,6 +209,27 @@ class SegmentedReadTest(StoreCase):
             self.transport.streams.clear()
             self.assertEqual(await self.read(nid, 10), data[10:])
             self.assertEqual(self.transport.streams, [(msg, 0, STRIDE), (msg, STRIDE, 3 * STRIDE), (msg, 3 * STRIDE, length)])
+
+    async def test_a_range_wanted_whole_is_asked_for_at_once(self):
+        data = os.urandom(CHUNK)
+        nid = await self.upload("f", data)
+        msg = self.rows(nid)[0]["message_id"]
+        with mock.patch("app.storage.RANGE_WINDOW", STRIDE):
+            self.transport.streams.clear()
+            got = b"".join([c async for c in self.store.download(self.drive, nid, 10, 3 * SEG, through=True)])
+            self.assertEqual(got, data[10:3 * SEG])
+            self.assertEqual(self.transport.streams, [(msg, 0, 3 * STRIDE)])
+
+    async def test_only_a_range_with_an_end_is_wanted_whole(self):
+        data = os.urandom(CHUNK)
+        nid = await self.upload("f", data)
+        for header, through in (("bytes=10-99", True), ("bytes=-50", True), ("bytes=10-", False), (None, False)):
+            request = mock.Mock(headers={"range": header} if header else {})
+            with mock.patch.object(self.store, "download", wraps=self.store.download) as download:
+                response = await file_response(request, self.store, self.drive, nid, size=CHUNK,
+                                               media_type="video/mp4", disposition="inline")
+                await response.body_iterator.aclose()
+            self.assertEqual(download.call_args.kwargs["through"], through, header)
 
     async def test_pieces_go_out_before_the_chunk_has_arrived(self):
         data = os.urandom(CHUNK)

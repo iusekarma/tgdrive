@@ -481,6 +481,8 @@ class SearchTest(Base):
                          [(deep, [(trips, "Beach trips"), (italy, "Italy")])])
         self.assertEqual(s.search(d, "beach", parent_id=empty), ([], 0))
         self.assertEqual(s.search(d, "beach")[1], 4)
+        self.assertEqual([e.id for e, _ in s.search(d, "beach", folders=True)[0]], [trips])
+        self.assertEqual(s.search(d, "ital", folders=True)[0][0][1], [(trips, "Beach trips")])
 
         with self.assertRaises(StorageError):
             s.search(d, "beach", parent_id=outside)

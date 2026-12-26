@@ -431,16 +431,10 @@ export function sendPdfPage(drive: string, id: string, file: Blob): Promise<bool
   return slot("make", () => fromPdf(file, file.size)).then((image) => send(drive, id, image), () => false);
 }
 
-/** Saves the frame a video element is showing (one the browser can only play
- * through mpegts.js, which a second element can't seek on its own). */
+/** Saves the frame a video element is showing, so the video being watched
+ * isn't downloaded a second time for it. */
 export function sendFrame(drive: string, id: string, video: HTMLVideoElement): Promise<boolean> {
   return captureFrame(video).then((image) => send(drive, id, image), () => false);
-}
-
-/** Saves a frame frameTime() into a video on the server, read with a second,
- * hidden player, so it doesn't matter where the one being watched is. */
-export function sendVideoFrame(drive: string, id: string): Promise<boolean> {
-  return fromVideo(api.fileUrl(drive, id, true)).then((look) => send(drive, id, look.image), () => false);
 }
 
 /** Throws the file's thumbnail away and makes a new one, as makeThumbnail()

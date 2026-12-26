@@ -992,6 +992,9 @@ export const api = {
     request<LibraryFinds>("GET", `${drivePath(drive)}/search/library${query({ q, fuzzy: fuzzy || null, limit })}`),
   search: (drive: string, q: string, parent: string | null, fuzzy: boolean) =>
     request<SearchResults>("GET", `${drivePath(drive)}/search${query({ q, parent, fuzzy: fuzzy || null })}`),
+  /** Folders alone, anywhere in the drive. */
+  searchFolders: (drive: string, q: string, fuzzy: boolean) =>
+    request<SearchResults>("GET", `${drivePath(drive)}/search${query({ q, fuzzy: fuzzy || null, folders: true })}`),
   /** With `existOk`, a folder already of that name is returned instead of an error. */
   createFolder: (drive: string, parent: string | null, name: string, existOk = false) =>
     request<Entry>("POST", `${drivePath(drive)}/folders`, { name, parent_id: parent, exist_ok: existOk }),

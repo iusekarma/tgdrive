@@ -341,7 +341,10 @@ closes the range request to Telegram too.
 **Reading on** (`_read_ahead`). A range read asks Telegram for a window at
 a time, starting at `RANGE_WINDOW` (512 KiB) and doubling up to
 `RANGE_WINDOW_MAX` (8 MiB), so a player that reads a little after a seek
-and goes away wastes little. Once one download has read
+and goes away wastes little. A range with an end (`bytes=a-b`, which the
+player's engine sends) is wanted whole, so it is asked for with windows of
+`RANGE_WINDOW_MAX` from the start (`download(through=True)`): each request
+waits a second or more for its first byte. Once one download has read
 `READ_AHEAD_AFTER` (4 MiB), it is reading on, not looking around (a file
 being saved, a video playing), and from then on the chunk after the one it
 is reading is fetched whole alongside it into the chunk cache, one chunk

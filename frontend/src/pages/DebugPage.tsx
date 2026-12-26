@@ -10,6 +10,9 @@ import { Button, ErrorNote } from "../components/ui";
 import { useDebug, VISION_STATES } from "../debug";
 import { driveUrl, formatDateTime, formatSize, typeName } from "../format";
 
+/** Stored like a level of the preview sheets, but isn't one: the faces cut from the file (thumbs.FACES_LEVEL). */
+const FACES_LEVEL = 99;
+
 /** For testing: everything the server stores about one file or folder, read
  * from its database and caches. Only reachable with TGDRIVE_DEBUG. */
 export default function DebugPage() {
@@ -268,19 +271,21 @@ function Details({ drive, d }: { drive: string; d: DebugDetails }) {
               />
             </div>
           )}
-          <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-2 @5xl:grid-cols-3">
+          <div className="grid grid-cols-1 items-start gap-3 @2xl:grid-cols-2 @5xl:grid-cols-3">
             {(d.sheets ?? []).map((s) => (
               <figure key={`${s.level}.${s.part}`} className="overflow-hidden rounded-xl border border-line">
-                <img
-                  src={api.sheetUrl(drive, n.id, s.level, s.part)}
-                  alt={`Level ${s.level}, part ${s.part}`}
-                  loading="lazy"
-                  className="w-full bg-ink/5"
-                />
+                {s.level !== FACES_LEVEL && (
+                  <img
+                    src={api.sheetUrl(drive, n.id, s.level, s.part)}
+                    alt={`Level ${s.level}, part ${s.part}`}
+                    loading="lazy"
+                    className="w-full bg-ink/5"
+                  />
+                )}
                 <figcaption className="space-y-1 px-3 py-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-medium">
-                      Level {s.level} · part {s.part}
+                      {s.level === FACES_LEVEL ? "Faces cut from it" : `Level ${s.level}`} · part {s.part}
                     </span>
                     <SlotFlags slot={s} />
                   </div>

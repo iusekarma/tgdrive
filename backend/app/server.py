@@ -988,13 +988,13 @@ async def list_tree(parent: str | None = None, drive: Drive = Depends(unlocked_d
 
 @router.get("/drives/{name}/search")
 async def search(q: Annotated[str, Query(max_length=200)], parent: str | None = None,
-                 limit: Annotated[int, Query(ge=1, le=1000)] = 200, fuzzy: bool = False,
+                 limit: Annotated[int, Query(ge=1, le=1000)] = 200, fuzzy: bool = False, folders: bool = False,
                  drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
     """Searches file and folder names under the folder `parent`, or across the
     whole drive; with `fuzzy`, also finds names close to what was typed (typos,
-    letters left out). `total` counts every match; at most `limit` are returned,
+    letters left out), and with `folders`, only folders. `total` counts every match; at most `limit` are returned,
     best first."""
-    results, total = store.search(drive, q, limit, parent, fuzzy)
+    results, total = store.search(drive, q, limit, parent, fuzzy, folders)
     return {
         "total": total,
         "results": [

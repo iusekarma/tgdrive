@@ -3,6 +3,7 @@ import { ChevronRight, Folder } from "lucide-react";
 import { useRef, useState, type FormEvent } from "react";
 
 import { api, type Entry } from "../api";
+import { FolderSearchBox, FoundFolders, useFolderSearch } from "./folderSearch";
 import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, Field, useListFocus, useSubmit } from "./ui";
 
 /** One text field and a confirm button: used for "New folder" and "Rename". */
@@ -104,7 +105,7 @@ export function DeleteNodeDialog({
   );
 }
 
-/** A small folder browser for choosing where to move something. */
+/** A small folder browser for choosing where to move something, with a search of all the drive's folders. */
 export function MoveDialog({
   drive,
   entries,
@@ -131,16 +132,23 @@ export function MoveDialog({
   const list = useRef<HTMLDivElement>(null);
   useListFocus(list, target, listing.isSuccess);
 
+  // Nor can a folder inside one being moved.
+  const search = useFolderSearch(drive, setTarget, (e) => !moving.has(e.id) && !e.path.some((c) => moving.has(c.id)));
+
   return (
     <Dialog title={`Move ${describe(entries)}`} onClose={onClose}>
+      <div className="mb-3">
+        <FolderSearchBox search={search} list={list} />
+      </div>
+
       <nav aria-label="Destination" className="flex flex-wrap items-center gap-1 text-sm">
-        <button type="button" className="rounded px-1 py-0.5 hover:bg-ink/5" onClick={() => setTarget(null)}>
+        <button type="button" className="rounded px-1 py-0.5 hover:bg-ink/5" onClick={() => search.open(null)}>
           {drive}
         </button>
         {crumbs.map((c) => (
           <span key={c.id} className="flex items-center gap-1">
             <ChevronRight size={14} className="text-muted" aria-hidden="true" />
-            <button type="button" className="rounded px-1 py-0.5 hover:bg-ink/5" onClick={() => setTarget(c.id)}>
+            <button type="button" className="rounded px-1 py-0.5 hover:bg-ink/5" onClick={() => search.open(c.id)}>
               {c.name}
             </button>
           </span>
@@ -151,34 +159,42 @@ export function MoveDialog({
       <div
         ref={list}
         role="group"
-        aria-label={`Folders in ${here}`}
+        aria-label={search.on ? "Folders found" : `Folders in ${here}`}
         tabIndex={-1}
         data-autofocus
         onKeyDown={(e) => {
-          if ((e.key === "ArrowLeft" || e.key === "Backspace") && target !== null && listing.data) {
+          if (!search.on && (e.key === "ArrowLeft" || e.key === "Backspace") && target !== null && listing.data) {
             e.preventDefault();
             setTarget(crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null);
           } else arrowKeys(e, "list");
         }}
         className="mt-3 h-56 overflow-y-auto rounded-lg border border-line bg-paper p-1"
       >
-        {listing.isPending && <p className="p-3 text-sm text-muted">Loading…</p>}
-        {listing.error && <p className="p-3 text-sm text-danger">{listing.error.message}</p>}
-        {listing.data && folders.length === 0 && <p className="p-3 text-sm text-muted">No folders in here.</p>}
-        <ul>
-          {folders.map((f) => (
-            <li key={f.id}>
-              <button
-                type="button"
-                onClick={() => setTarget(f.id)}
-                className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm hover:bg-ink/5"
-              >
-                <Folder size={16} className="shrink-0 fill-current text-muted" aria-hidden="true" />
-                <span className="truncate">{f.name}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
+        {search.on ? (
+          <ul>
+            <FoundFolders drive={drive} search={search} />
+          </ul>
+        ) : (
+          <>
+            {listing.isPending && <p className="p-3 text-sm text-muted">Loading…</p>}
+            {listing.error && <p className="p-3 text-sm text-danger">{listing.error.message}</p>}
+            {listing.data && folders.length === 0 && <p className="p-3 text-sm text-muted">No folders in here.</p>}
+            <ul>
+              {folders.map((f) => (
+                <li key={f.id}>
+                  <button
+                    type="button"
+                    onClick={() => setTarget(f.id)}
+                    className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-sm hover:bg-ink/5"
+                  >
+                    <Folder size={16} className="shrink-0 fill-current text-muted" aria-hidden="true" />
+                    <span className="truncate">{f.name}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
       </div>
 
       <div className="mt-4">

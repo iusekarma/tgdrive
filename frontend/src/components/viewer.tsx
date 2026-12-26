@@ -14,7 +14,7 @@ import { formatDate, formatSize, isConvertedImage, isTransportStream, previewKin
 import { highlightCode } from "../highlight";
 import { useSavedFlag } from "../saved";
 import { canSheet, checkOldFormat, frameAt, makeStoredSheets, sheetLevels } from "../sheets";
-import { cachedThumbnail, frameTime, hasThumbnail, loadThumbnail, useThumbnailVersion, sendFrame, sendPdfPage, sendPicture, sendVideoFrame } from "../thumbs";
+import { cachedThumbnail, frameTime, hasThumbnail, loadThumbnail, useThumbnailVersion, sendFrame, sendPdfPage, sendPicture } from "../thumbs";
 import { byName, junk, listZip, pageType, readZipEntry, zipEntryStart, type ZipEntry } from "../zip";
 import { dropWarmVideo, warmVideo } from "../player/bytes";
 import { sidecarTag } from "../player/subtitles";
@@ -213,15 +213,26 @@ function TextBody({ name, text, cut }: { name: string; text: string; cut: boolea
 
 // --- video -----------------------------------------------------------------
 
-/** While a video plays, after this long, its preview sheets get their finer levels. */
-const SHEETS_DELAY = 8000;
+/** Once a video has played for this many seconds, its preview sheets get their finer levels... */
+const SHEETS_AFTER = 8;
+/** ...if this many more are here already: they are read from Telegram too, and playing comes first. */
+const SHEETS_SPARE = 10;
 
-/** A video opened without a thumbnail gets one, from a frame frameTime() in
- * read by a hidden second player. Transport streams, which only play
- * through mpegts.js, take it from this player once it gets there instead.
+/** Whether what follows the playhead is here, for `seconds` or to the end. */
+function hasAhead(video: HTMLVideoElement, seconds: number): boolean {
+  const { buffered, currentTime, duration } = video;
+  const until = Math.min(currentTime + seconds, duration - 0.5);
+  for (let i = 0; i < buffered.length; i++) {
+    if (buffered.start(i) <= currentTime + 0.1 && buffered.end(i) >= until) return true;
+  }
+  return false;
+}
+
+/** A video opened without a thumbnail gets one from this player, once it is
+ * frameTime() in: a second player would download the file again beside it.
  * Its seek bar shows frames from its preview sheets; once it has played a
- * while, the levels a run over many videos left out are made, with the same
- * hidden player, so only videos people watch pay for the finest. */
+ * while, the levels a run over many videos left out are made, so only
+ * videos people watch pay for the finest. */
 function VideoPreview({
   drive,
   entry,
@@ -239,7 +250,7 @@ function VideoPreview({
 }) {
   const queryClient = useQueryClient();
   const captured = useRef(entry.thumb);
-  const stream = isTransportStream(entry.name);
+  const playedFrom = useRef<number | null>(null);
   const saved = (sent: boolean) => {
     if (sent) void queryClient.invalidateQueries({ queryKey: ["nodes", drive] });
   };
@@ -251,27 +262,22 @@ function VideoPreview({
   useEffect(() => {
     if (!started || !info.isSuccess || !canSheet(entry) || entry.sheet_failed) return;
     const run = new AbortController();
-    const timer = setTimeout(() => {
-      const have = known.current;
-      if (have && have.levels >= sheetLevels(have.base, have.span)) return;
-      void (async () => {
-        if (await checkOldFormat(drive, entry)) return;
-        // Made by the server if it can, which carries on when the video is closed.
-        await makeStoredSheets(drive, entry, {
-          known: have,
-          keep: true,
-          signal: run.signal,
-          onLevel: (next) => {
-            queryClient.setQueryData(infoKey(drive, entry.id), next);
-            if (!entry.sheet) void queryClient.invalidateQueries({ queryKey: ["nodes", drive] });
-          },
-        });
-      })();
-    }, SHEETS_DELAY);
-    return () => {
-      clearTimeout(timer);
-      run.abort();
-    };
+    const have = known.current;
+    if (have && have.levels >= sheetLevels(have.base, have.span)) return;
+    void (async () => {
+      if ((await checkOldFormat(drive, entry)) || run.signal.aborted) return;
+      // Made by the server if it can, which carries on when the video is closed.
+      await makeStoredSheets(drive, entry, {
+        known: have,
+        keep: true,
+        signal: run.signal,
+        onLevel: (next) => {
+          queryClient.setQueryData(infoKey(drive, entry.id), next);
+          if (!entry.sheet) void queryClient.invalidateQueries({ queryKey: ["nodes", drive] });
+        },
+      });
+    })();
+    return () => run.abort();
     // Once per video opened: each level made updates the details, which mustn't start it again.
   }, [started, info.isSuccess, drive, entry.id]);
   return (
@@ -283,19 +289,19 @@ function VideoPreview({
       focus
       frameAt={sheets ? (time) => frameAt(drive, entry.id, sheets, time / sheets.span) : undefined}
       onLoadedMetadata={(video) => {
-        setStarted(true);
         learn({
           width: video.videoWidth || undefined,
           height: video.videoHeight || undefined,
           duration: seconds(video.duration),
         });
-        // Once this player has what it needs to start, so the two don't compete for it.
-        if (captured.current || stream) return;
-        captured.current = true;
-        void sendVideoFrame(drive, entry.id).then(saved);
       }}
       onTimeUpdate={(video) => {
-        if (captured.current || !stream || video.currentTime < frameTime(video.duration)) return;
+        const now = video.currentTime;
+        // Counted from where it started, or went back to.
+        if (playedFrom.current === null || now < playedFrom.current) playedFrom.current = now;
+        const played = now - playedFrom.current >= SHEETS_AFTER || now >= video.duration - 0.5;
+        if (!started && played && hasAhead(video, SHEETS_SPARE)) setStarted(true);
+        if (captured.current || now < frameTime(video.duration)) return;
         captured.current = true;
         void sendFrame(drive, entry.id, video).then(saved);
       }}

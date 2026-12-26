@@ -47,6 +47,24 @@ interface Run {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Where an MP4's index (`moov`) starts when it lies after the pictures, told
+ * from the file's first bytes: the box holding the pictures (`mdat`) says how
+ * long it is. Null when the index comes first or this isn't an MP4; undefined
+ * when more bytes are needed to tell. */
+export function indexAfter(head: Uint8Array, size: number): number | null | undefined {
+  const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  for (let at = 0; ; ) {
+    if (at + 16 > head.length) return at + 16 > size || at >= BLOCK ? null : undefined;
+    const kind = String.fromCharCode(...head.subarray(at + 4, at + 8));
+    if (at === 0 && kind !== "ftyp") return null;
+    const short = view.getUint32(at);
+    const length = short === 1 ? Number(view.getBigUint64(at + 8)) : short;   // 0: to the end of the file
+    if (kind === "moov" || length < 8) return null;
+    at += length;
+    if (kind === "mdat") return at < size ? at : null;
+  }
+}
+
 export class HttpBytes implements Bytes {
   /** Oldest use first. */
   private blocks = new Map<number, Uint8Array<ArrayBuffer>>();
@@ -54,6 +72,9 @@ export class HttpBytes implements Bytes {
   private runs = new Set<Run>();
   private lastRun = FIRST_RUN;
   private closed = false;
+  /** Whether reading on fetches the next run before it is needed. */
+  readsOn = true;
+  private indexSought = false;
 
   constructor(
     private url: string,
@@ -77,12 +98,14 @@ export class HttpBytes implements Bytes {
   private async block(i: number): Promise<Uint8Array<ArrayBuffer>> {
     const have = this.blocks.get(i);
     if (have) {
+      this.readOn(i);
       this.blocks.delete(i);
       this.blocks.set(i, have);
       return have;
     }
     if (this.closed) throw new FetchError("closed");
     if (!this.loading.has(i)) this.startRun(i);
+    this.readOn(i);
     const waiting = this.loading.get(i)!;
     waiting.waiters += 1;
     try {
@@ -93,9 +116,20 @@ export class HttpBytes implements Bytes {
     }
   }
 
-  /** Reading on from what is already here asks for more at once, up to a whole chunk. */
+  /** Asks for the next run once a reader going through the file nears the end
+   * of what is here or coming: each request waits seconds for Telegram before
+   * its first byte, which playback would otherwise stop for every time. */
+  private readOn(i: number) {
+    if (!this.readsOn || this.closed || !this.blocks.has(i - 1)) return;
+    const most = Math.max(1, this.lastRun / 2);
+    let next = i + 1;
+    while (next - i <= most && (this.blocks.has(next) || this.loading.has(next))) next += 1;
+    if (next - i <= most && next * BLOCK < this.size) this.startRun(next);
+  }
+
+  /** Reading on from what is already here or coming asks for more at once, up to a whole chunk. */
   private startRun(first: number) {
-    const sequential = this.blocks.has(first - 1);
+    const sequential = this.blocks.has(first - 1) || this.loading.has(first - 1);
     this.lastRun = sequential ? Math.min(this.lastRun * 2, LONGEST_RUN) : FIRST_RUN;
     const total = Math.ceil(this.size / BLOCK);
     const boundary = (Math.floor((first * BLOCK) / ALIGN) + 1) * (ALIGN / BLOCK);
@@ -153,6 +187,7 @@ export class HttpBytes implements Bytes {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return;
+      if (next === 0) this.seekIndex(block, filled, value);
       for (let used = 0; used < value.length && run.blocks.has(next); ) {
         const take = Math.min(value.length - used, block.length - filled);
         block.set(value.subarray(used, used + take), filled);
@@ -165,6 +200,22 @@ export class HttpBytes implements Bytes {
         block = new Uint8Array(Math.max(0, Math.min(BLOCK, this.size - next * BLOCK)));
       }
     }
+  }
+
+  /** An index at the end of the file is asked for as soon as the first bytes
+   * tell of it: nothing can be shown without it, and the reader only gets to
+   * it once the whole first block is here. */
+  private seekIndex(block: Uint8Array, filled: number, value: Uint8Array) {
+    if (this.indexSought) return;
+    const head = new Uint8Array(Math.min(block.length, filled + value.length));
+    head.set(block.subarray(0, filled));
+    head.set(value.subarray(0, head.length - filled), filled);
+    const at = indexAfter(head, this.size);
+    if (at === undefined) return;
+    this.indexSought = true;
+    if (at === null) return;
+    const i = Math.floor(at / BLOCK);
+    if (!this.blocks.has(i) && !this.loading.has(i)) this.startRun(i);
   }
 
   private store(run: Run, i: number, data: Uint8Array<ArrayBuffer>) {
@@ -213,6 +264,7 @@ export function warmVideo(url: string, size: number, amount: number) {
   if (warm?.url === url && warm.bytes.size === size) return;
   dropWarmVideo();
   const bytes = new HttpBytes(url, size);
+  bytes.readsOn = false;   // no more than `amount` until it is opened
   warm = { url, bytes };
   bytes.read(0, Math.min(amount, size)).catch(() => undefined);
 }
@@ -227,6 +279,7 @@ export function bytesFor(url: string, size: number): HttpBytes {
   if (warm?.url === url && warm.bytes.size === size) {
     const { bytes } = warm;
     warm = null;
+    bytes.readsOn = true;
     return bytes;
   }
   return new HttpBytes(url, size);

@@ -53,6 +53,7 @@ invalidation refreshes everything affected:
 | `["nodes", drive, parent]` | One folder listing | Any change in that drive (`["nodes", drive]` prefix) |
 | `["nodes", drive, "search-library", q, fuzzy, limit]` | `GET /search/library`: people, albums and music a search of the whole drive finds | As the results below |
 | `["nodes", drive, "search", q, scope, fuzzy]` | Search results | Same prefix, so results refresh with the folder |
+| `["nodes", drive, "search-folders", q, fuzzy]` | `GET /search?folders=true`, for the folder pickers (`useFolderSearch`) | Same prefix |
 | `["nodes", drive, "gallery", kind, album, folder, person, starred, oldestFirst, q, fuzzy, byContent, like]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
 | `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
 | `["dates", drive]` | `GET /gallery/dates`: the date-reading job, and how many files are undated | Polled every 1.5 s while it runs, every 10 s while the timeline has undated files |
@@ -899,7 +900,7 @@ page is on plain HTTP away from localhost. Reads `["music-access", drive]`.
 |---|---|
 | `NameDialog` | New folder / rename |
 | `DeleteNodeDialog` | Confirms deleting one or many entries |
-| `MoveDialog` | Folder picker to move entries into: up and down go through the folders, Enter opens one, the left arrow or Backspace goes back up |
+| `MoveDialog` | Folder picker to move entries into: up and down go through the folders, Enter opens one, the left arrow or Backspace goes back up. Its search box finds folders anywhere in the drive (not those being moved, nor what is in them); picking one opens it there |
 
 ## components/BulkRenameDialog.tsx and rename.ts
 

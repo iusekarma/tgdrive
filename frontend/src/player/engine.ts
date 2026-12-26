@@ -14,7 +14,7 @@ import type { EmbeddedSubtitles, EmbeddedTrack } from "./embedded";
 import { FLAC_BLOCK, flacDescription, flacFrame } from "./flac";
 import { audioInit, fragment, videoInit, type Init, type Sample } from "./fmp4";
 import { MkvSubtitles } from "./mkv";
-import { Mp4Subtitles } from "./mp4";
+import { Mp4Subtitles, Pieces } from "./mp4";
 import { languageKey } from "./subtitles";
 
 /** Reading ahead stops at whichever comes first. */
@@ -31,6 +31,11 @@ const VIDEO_FRAGMENT_BYTES = 4 * 1024 * 1024;
 const AUDIO_FRAGMENT_SECONDS = 1;
 /** Frames arrive in decoding order; how far a later one may show before an earlier one. */
 const REORDER = 16;
+/** A track missing for longer than this is filled in: the browser plays only
+ * where it has both picture and sound, and would otherwise wait there until
+ * the whole file has been read, or for good. */
+const HOLE = 0.25;
+const SILENCE_RATE = 48000;
 /** Added to every time written and taken off again by the buffer, so none is negative. */
 const BASE = 10;
 
@@ -73,6 +78,8 @@ interface Fragment {
   end: number;
   /** Starts of the keyframes in it: where the buffer may be cut. */
   keys: number[];
+  /** What it and those after it are, where that isn't what came before. */
+  format?: { mime: string; init: Uint8Array<ArrayBuffer> };
 }
 
 interface Feeding {
@@ -80,6 +87,23 @@ interface Feeding {
   init: Uint8Array<ArrayBuffer>;
   fragments: AsyncGenerator<Fragment>;
 }
+
+/** What was only worth a try failed: null, unless it is the file that can't be had. */
+const unlessLost = (e: unknown): null => {
+  if (e instanceof FetchError) throw e;
+  return null;
+};
+
+const readerOf = (bytes: Pick<Bytes, "size" | "read">) =>
+  new Input({
+    formats: [MP4, QTFF, MATROSKA, WEBM],
+    source: new CustomSource({
+      getSize: () => bytes.size,
+      read: (start, end) => bytes.read(start, end),
+      maxCacheSize: 2 * 1024 * 1024,
+      handleUnhandledError: () => undefined,
+    }),
+  });
 
 const nextEvent = (target: EventTarget, names: string[], signal: AbortSignal, ms: number) =>
   new Promise<void>((resolve) => {
@@ -176,20 +200,11 @@ class Feed {
       if (!signal.aborted) this.buffer.remove(0, Infinity);
     });
     this.held = [];
-    if (feeding.mime !== this.mime) {
-      await this.op(() => {
-        if (!signal.aborted) this.buffer.changeType(feeding.mime);
-      });
-      if (signal.aborted) return;
-      this.mime = feeding.mime;
-    }
-    await this.op(() => {
-      if (signal.aborted) return;
-      this.buffer.timestampOffset = -BASE;
-      this.buffer.appendBuffer(feeding.init);
-    });
+    await this.setFormat(feeding, signal);
     let first = true;
     for await (const f of feeding.fragments) {
+      if (signal.aborted) return;
+      if (f.format) await this.setFormat(f.format, signal);
       if (signal.aborted) return;
       if (first) {
         this.start = Math.min(f.start, from);
@@ -215,6 +230,21 @@ class Feed {
     this.restarting = false;
     this.done = true;
     this.engine.maybeEnd();
+  }
+
+  private async setFormat({ mime, init }: { mime: string; init: Uint8Array<ArrayBuffer> }, signal: AbortSignal) {
+    if (mime !== this.mime) {
+      await this.op(() => {
+        if (!signal.aborted) this.buffer.changeType(mime);
+      });
+      if (signal.aborted) return;
+      this.mime = mime;
+    }
+    await this.op(() => {
+      if (signal.aborted) return;
+      this.buffer.timestampOffset = -BASE;
+      this.buffer.appendBuffer(init);
+    });
   }
 
   private async append(f: Fragment, signal: AbortSignal) {
@@ -297,22 +327,20 @@ export class Engine {
   private collecting = false;
   private collectNext: [number, number] | null = null;
   private origin = 0;
+  /** How long it plays, from `origin`. */
+  private length = 0;
   private dead = false;
+  /** Set for an MP4 in pieces without an index of them; null for any other file. */
+  private pieces: Pieces | null = null;
+  /** The file read from a piece near `time`, for the picture and the sound that both start there. */
+  private jump: { time: number; input: Promise<Input | null> } | null = null;
 
   private constructor(
     readonly video: HTMLVideoElement,
     private bytes: Bytes,
     private events: EngineEvents,
   ) {
-    this.input = new Input({
-      formats: [MP4, QTFF, MATROSKA, WEBM],
-      source: new CustomSource({
-        getSize: () => bytes.size,
-        read: (start, end) => bytes.read(start, end),
-        maxCacheSize: 2 * 1024 * 1024,
-        handleUnhandledError: () => undefined,
-      }),
-    });
+    this.input = readerOf(bytes);
   }
 
   static supported = () => typeof MediaSource !== "undefined";
@@ -353,7 +381,13 @@ export class Engine {
     // The browser's own player may know what to do with it.
     if (audio.length && !playable.length) throw new Unsupported("no playable audio");
 
-    const duration = (await this.input.getDurationFromMetadata()) ?? (await this.input.computeDuration());
+    if (/^(mp4|quicktime)/i.test(format)) {
+      this.pieces = await Pieces.open(this.bytes).catch(unlessLost);
+    }
+    const duration =
+      (await this.input.getDurationFromMetadata()) ||
+      (await this.pieces?.end().catch(unlessLost)) ||
+      (await this.input.computeDuration());   // may read the whole file
     const starts = await Promise.all([track, ...audio].map((t) => t.getFirstTimestampOrNull().catch(() => null)));
     const known = starts.filter((s): s is number => s !== null);
     this.origin = Math.max(0, known.length ? Math.min(...known) : 0);
@@ -365,7 +399,7 @@ export class Engine {
       this.url = URL.createObjectURL(this.source);
       this.video.src = this.url;
     });
-    this.source.duration = Math.max(0.1, duration - this.origin);
+    this.source.duration = this.length = Math.max(0.1, duration - this.origin);
 
     const open = async (from: number, stop: AbortSignal) => this.openVideo(track, videoMime, config, from, stop);
     this.feeds.video = new Feed(this, videoMime, open);
@@ -480,6 +514,32 @@ export class Engine {
     }
   }
 
+  /** The track to read from `at` on. In an MP4 in pieces without an index,
+   * getting there would take reading everything before it, so this is the same
+   * track of the file taken from a piece near there; else, or if that doesn't
+   * have what is needed, the track itself. */
+  private async placed<T extends InputVideoTrack | InputAudioTrack>(track: T, at: number): Promise<T> {
+    const { pieces } = this;
+    if (!pieces || at <= this.origin) return track;
+    if (this.jump?.time !== at) {
+      const jump = { time: at, input: Promise.resolve<Input | null>(null) };
+      this.jump = jump;
+      jump.input = pieces
+        .near(at, this.length + this.origin, () => this.dead || this.jump !== jump)
+        .then((pos) => (pos === null ? null : readerOf(pieces.startingAt(pos))));
+    }
+    try {
+      const input = await this.jump!.input;
+      const same = (await input?.getTracks())?.find((t) => t.id === track.id && t.type === track.type) as T | undefined;
+      if (!same) return track;
+      const sink = new EncodedPacketSink(same);
+      const found = track.type === "video" ? await sink.getKeyPacket(at, { verifyKeyPackets: true }) : await sink.getPacket(at);
+      return found ? same : track;
+    } catch (e) {
+      return unlessLost(e) ?? track;
+    }
+  }
+
   // --- tracks to fragments ------------------------------------------------------
 
   private async openVideo(
@@ -489,18 +549,20 @@ export class Engine {
     from: number,
     signal: AbortSignal,
   ): Promise<Feeding> {
-    const sink = new EncodedPacketSink(track);
     const at = from + this.origin;
+    const sink = new EncodedPacketSink(await this.placed(track, at));
     const first =
       (await sink.getKeyPacket(at, { verifyKeyPackets: true })) ??
       (await sink.getFirstKeyPacket({ verifyKeyPackets: true }));
     const codec = await track.getCodec();
     if (!first || !codec) throw new Unsupported("no keyframe");
     const init = await videoInit(codec, first, config, await track.getRotation());
-    return { mime, init: init.data, fragments: this.videoFragments(sink, first, init, signal) };
+    return { mime, init: init.data, fragments: this.videoFragments(sink, first, init, from, signal) };
   }
 
-  private async *videoFragments(sink: EncodedPacketSink, first: EncodedPacket, init: Init, signal: AbortSignal) {
+  private async *videoFragments(
+    sink: EncodedPacketSink, first: EncodedPacket, init: Init, from: number, signal: AbortSignal,
+  ) {
     const units = (seconds: number) => Math.round((seconds - this.origin + BASE) * init.timescale);
     let sequence = 1;
     let pending: EncodedPacket[] = []; // in decoding order
@@ -508,13 +570,16 @@ export class Engine {
     let decodeTime = -Infinity;
     let out: Sample[] = [];
     let bytes = 0;
+    // The first picture is shown from where playing starts, if it would come later.
+    const start = units(from + this.origin);
+    const late = units(first.timestamp) - start > HOLE * init.timescale;
 
     const take = () => {
       const p = pending.shift()!;
       const dts: number = Math.max(order.shift()!, decodeTime + 1);
       if (out.length) out[out.length - 1].duration = dts - decodeTime;
       decodeTime = dts;
-      out.push({ data: p.data, pts: units(p.timestamp), dts, duration: 0, key: p.type === "key" });
+      out.push({ data: p.data, pts: late && p === first ? start : units(p.timestamp), dts, duration: 0, key: p.type === "key" });
       bytes += p.data.length;
     };
     const flush = (): Fragment => {
@@ -534,7 +599,7 @@ export class Engine {
 
     for await (const p of sink.packets(first, undefined, { verifyKeyPackets: true })) {
       if (signal.aborted) return;
-      const t = units(p.timestamp);
+      const t = late && p === first ? start : units(p.timestamp);
       let i = order.length;
       while (i > 0 && order[i - 1] > t) i--;
       order.splice(i, 0, t);
@@ -553,29 +618,85 @@ export class Engine {
       }
     }
     while (pending.length) take();
-    if (out.length) yield flush();
+    if (out.length) {
+      // The last picture stays for as long as there is still sound.
+      const last = out[out.length - 1];
+      const rest = units(this.length + this.origin) - last.dts;
+      if (rest > HOLE * init.timescale) last.duration = rest;
+      yield flush();
+    }
     pending = [];
   }
 
   private opener = (choice: AudioChoice) => async (from: number, signal: AbortSignal): Promise<Feeding> => {
-    const track = this.tracks.get(choice.id)!;
+    const track = await this.placed(this.tracks.get(choice.id)!, from + this.origin);
     const codec = (await track.getCodec())!;
     const config = await track.getDecoderConfig();
     if (!config) throw new Unsupported("audio can't be read");
     if (choice.how === "decode") {
       await DECODERS[codec]?.();
-      return this.decoded(track, from, signal);
+      return this.filled(await this.decoded(track, from, signal), from, signal);
     }
     const sink = new EncodedPacketSink(track);
     const first = (await sink.getPacket(from + this.origin - 0.05)) ?? (await sink.getFirstPacket());
     if (!first) throw new Unsupported("empty audio track");
     const init = await audioInit(codec, first, config);
-    return {
+    return this.filled({
       mime: audioMime(choice, config.codec),
       init: init.data,
       fragments: this.audioFragments(sink, first, init, signal),
-    };
+    }, from, signal);
   };
+
+  /** The same sound, with silence before it if it starts late and after it if it ends early. */
+  private filled(feeding: Feeding, from: number, signal: AbortSignal): Feeding {
+    if (!canTake(FLAC_MIME)) return feeding;
+    const { mime, init } = feeding;
+    const silence = (start: number, end: number) => this.silence(start, end, signal);
+    const { length } = this;
+    async function* fragments(): AsyncGenerator<Fragment> {
+      let end: number | null = null;
+      for await (const f of feeding.fragments) {
+        if (end === null && f.start - from > HOLE) {
+          yield* silence(from, f.start);
+          f.format = { mime, init };
+        }
+        end = f.end;
+        yield f;
+      }
+      // Not from the sound's end when playing starts long after it.
+      const start = Math.max(end ?? from, from - HOLE);
+      if (!signal.aborted && length - start > HOLE) yield* silence(start, length);
+    }
+    return { mime, init, fragments: fragments() };
+  }
+
+  private async *silence(from: number, to: number, signal: AbortSignal): AsyncGenerator<Fragment> {
+    const quiet = [new Int16Array(FLAC_BLOCK), new Int16Array(FLAC_BLOCK)];
+    const init = await audioInit(
+      "flac" as AudioCodec,
+      new EncodedPacket(flacFrame(quiet, 0), "key", 0, FLAC_BLOCK / SILENCE_RATE),
+      { codec: "flac", sampleRate: SILENCE_RATE, numberOfChannels: 2, description: flacDescription(SILENCE_RATE, 2) },
+    );
+    const at = (block: number) => Math.round((from + BASE + (block * FLAC_BLOCK) / SILENCE_RATE) * init.timescale);
+    // Whole blocks only, never over what follows; what is left is too short to matter.
+    const blocks = Math.floor(((to - from) * SILENCE_RATE) / FLAC_BLOCK);
+    const each = Math.ceil((AUDIO_FRAGMENT_SECONDS * SILENCE_RATE) / FLAC_BLOCK);
+    for (let first = 0, sequence = 1; first < blocks && !signal.aborted; first += each) {
+      const out: Sample[] = [];
+      for (let i = first; i < Math.min(first + each, blocks); i++) {
+        out.push({ data: flacFrame(quiet, i), pts: at(i), dts: at(i), key: true, duration: at(i + 1) - at(i) });
+      }
+      const start = at(first) / init.timescale - BASE;
+      yield {
+        data: fragment(sequence++, out),
+        start,
+        end: at(first + out.length) / init.timescale - BASE,
+        keys: [start],
+        format: first === 0 ? { mime: FLAC_MIME, init: init.data } : undefined,
+      };
+    }
+  }
 
   private async *audioFragments(sink: EncodedPacketSink, first: EncodedPacket, init: Init, signal: AbortSignal) {
     const units = (seconds: number) => Math.round((seconds - this.origin + BASE) * init.timescale);

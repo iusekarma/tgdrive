@@ -37,6 +37,212 @@ function find(data: Uint8Array, ...path: string[]): Uint8Array | null {
   return data;
 }
 
+/** How much of the end of a file in pieces is searched for its last ones, growing until one is found. */
+const TAILS = [512 * 1024, 4 * 1024 * 1024, 12 * 1024 * 1024];
+/** How much is read at a time looking for the start of a piece, and how far. */
+const SCAN = 512 * 1024;
+const SCAN_MOST = 12 * 1024 * 1024;
+/** Closer than this to the piece wanted is close enough: reading on costs less than looking again. */
+const NEAR_BYTES = 4 * 1024 * 1024;
+const LOOKS = 6;
+
+interface PieceTrack {
+  timescale: number;
+  /** How long a sample is where the piece doesn't say. */
+  each: number;
+}
+
+/** A piece (`moof`) of a fragmented file: where it starts, and when it plays, in seconds. */
+interface Piece {
+  pos: number;
+  start: number;
+  end: number;
+  /** Holds every picture and sound track, so all can be read from it on. */
+  whole: boolean;
+}
+
+/** A fragmented MP4 with no index of its pieces, which could otherwise only
+ * be found one after the other from the start, reading the whole file on the way. */
+export class Pieces {
+  private first: Piece | null = null;
+
+  private constructor(
+    private bytes: Bytes,
+    private tracks: Map<number, PieceTrack>,
+    /** Where the pieces begin: just after `moov`. */
+    private from: number,
+  ) {}
+
+  /** Null for any other file, one with an index (`mfra`) included. */
+  static async open(bytes: Bytes): Promise<Pieces | null> {
+    let moov: Uint8Array | null = null;
+    let pos = 0;
+    while (pos + 16 <= bytes.size && !moov) {
+      const head = await bytes.read(pos, pos + 16);
+      const size = viewOf(head).getUint32(0);
+      const type = fourcc(head, 4);
+      // Fragmented files have it first, before any pictures.
+      if (size < 8 || (pos === 0 && type !== "ftyp") || type === "mdat" || type === "moof") return null;
+      if (type === "moov") {
+        if (size > MOOV_MAX) return null;
+        moov = await bytes.read(pos + 8, Math.min(pos + size, bytes.size));
+      }
+      pos += size;
+    }
+    const mvex = moov && find(moov, "mvex");
+    if (!moov || !mvex || pos + 16 > bytes.size) return null;
+    const tracks = new Map<number, PieceTrack>();
+    for (const trak of boxes(moov)) {
+      if (trak.type !== "trak") continue;
+      const tkhd = find(trak.data, "tkhd");
+      const mdhd = find(trak.data, "mdia", "mdhd");
+      const hdlr = find(trak.data, "mdia", "hdlr");
+      if (!tkhd || !mdhd || !hdlr || !["vide", "soun"].includes(fourcc(hdlr, 8))) continue;
+      const id = viewOf(tkhd).getUint32(tkhd[0] === 1 ? 20 : 12);
+      const timescale = viewOf(mdhd).getUint32(mdhd[0] === 1 ? 20 : 12);
+      if (timescale) tracks.set(id, { timescale, each: 0 });
+    }
+    for (const trex of boxes(mvex)) {
+      const track = trex.type === "trex" && tracks.get(viewOf(trex.data).getUint32(4));
+      if (track) track.each = viewOf(trex.data).getUint32(12);
+    }
+    if (!tracks.size) return null;
+    // An index is at the end, and the last four bytes say how long it is.
+    const index = bytes.size - viewOf(await bytes.read(bytes.size - 4, bytes.size)).getUint32(0);
+    if (index >= pos && index + 8 <= bytes.size && fourcc(await bytes.read(index, index + 8), 4) === "mfra") return null;
+    return new Pieces(bytes, tracks, pos);
+  }
+
+  /** When the file ends, in seconds, told from its last pieces. Null if it can't be told. */
+  async end(): Promise<number | null> {
+    for (const tail of TAILS) {
+      const at = Math.max(this.from, this.bytes.size - tail);
+      // Every piece found counts: sound and pictures may be in pieces of their own.
+      const end = Math.max(0, ...this.within(await this.bytes.read(at, this.bytes.size), at).map((p) => p.end));
+      if (end > 0) return end;
+      if (at === this.from) break;
+    }
+    return null;
+  }
+
+  /** Where a piece starts that plays at `time` or not long before, in a file
+   * `length` seconds long. Null if it is as well to start from the beginning,
+   * or the pieces don't tell. */
+  async near(time: number, length: number, stopped: () => boolean): Promise<number | null> {
+    const first = (this.first ??= await this.next(this.from, this.bytes.size));
+    if (!first?.whole || length <= first.start) return null;
+    let low = { pos: first.pos, time: first.start };
+    let high = { pos: this.bytes.size, time: length };
+    let back = Math.max(0.5, (first.end - first.start) * 1.2);
+    for (let look = 0; look < LOOKS && !stopped(); look++) {
+      const rate = (high.pos - low.pos) / Math.max(0.001, high.time - low.time);
+      if ((time - low.time) * rate <= NEAR_BYTES) break;
+      // What is found is the next one after there, so somewhat before it.
+      const guess = Math.floor(low.pos + Math.max(0, time - back - low.time) * rate);
+      if (guess <= low.pos) break;
+      const piece = await this.next(guess, high.pos);
+      if (piece && !piece.whole) return null;
+      if (piece && piece.start <= time) {
+        if (piece.pos <= low.pos || piece.start < low.time) break;
+        low = { pos: piece.pos, time: piece.start };
+      } else {
+        high = piece ? { pos: guess, time: Math.min(high.time, piece.start) } : { pos: guess, time: high.time };
+        if (high.time <= low.time) break;
+        back *= 2;
+      }
+    }
+    return low.pos > first.pos ? low.pos : null;
+  }
+
+  /** The file as it is, but with nothing between `moov` and the piece at
+   * `pos`: a reader starting on it comes to that piece first. What is left out
+   * is made one empty box, so everything after stays where it was. */
+  startingAt(pos: number): Pick<Bytes, "size" | "read"> {
+    const { bytes, from } = this;
+    const empty = new Uint8Array(16);
+    viewOf(empty).setUint32(0, 1);
+    empty.set([0x66, 0x72, 0x65, 0x65], 4);   // "free"
+    viewOf(empty).setBigUint64(8, BigInt(pos - from));
+    return {
+      size: bytes.size,
+      read: async (start, end) => {
+        const data = await bytes.read(start, end);
+        for (let i = Math.max(start, from); i < Math.min(end, from + 16); i++) data[i - start] = empty[i - from];
+        return data;
+      },
+    };
+  }
+
+  /** The first piece that starts at `from` or after, before `to`. */
+  private async next(from: number, to: number): Promise<Piece | null> {
+    let data: Uint8Array = new Uint8Array(0);
+    const stop = Math.min(to, from + SCAN_MOST);
+    while (from + data.length < stop) {
+      const at = from + data.length;
+      const more = await this.bytes.read(at, Math.min(at + SCAN, this.bytes.size));
+      const joined = new Uint8Array(data.length + more.length);
+      joined.set(data);
+      joined.set(more, data.length);
+      data = joined;
+      const [piece] = this.within(data, from);
+      if (piece) return piece.pos < to ? piece : null;
+    }
+    return null;
+  }
+
+  /** The pieces whose whole description is in `data`, which starts at `base` in the file. */
+  private within(data: Uint8Array, base: number): Piece[] {
+    const found: Piece[] = [];
+    for (let at = data.indexOf(0x6d, 4); at !== -1 && at + 12 <= data.length; at = data.indexOf(0x6d, at + 1)) {
+      // "moof", and "mfhd" as the first box in it: not just bytes that look like it.
+      if (fourcc(data, at) !== "moof" || fourcc(data, at + 8) !== "mfhd") continue;
+      const box = at - 4;
+      const size = viewOf(data).getUint32(box);
+      if (box + size > data.length) continue;
+      const seen = new Set<number>();
+      let start = 0;
+      let end = 0;
+      for (const { type, data: traf } of boxes(data.subarray(box + 8, box + size))) {
+        const plays = type === "traf" && this.plays(traf);
+        if (!plays) continue;
+        seen.add(plays.id);
+        start = Math.max(start, plays.start);   // the latest: from there on it has them all
+        end = Math.max(end, plays.end);
+      }
+      if (seen.size) found.push({ pos: base + box, start, end, whole: seen.size === this.tracks.size });
+    }
+    return found;
+  }
+
+  /** When one track's part of a piece plays; null if it doesn't say. */
+  private plays(traf: Uint8Array): { id: number; start: number; end: number } | null {
+    const tfhd = find(traf, "tfhd");
+    const tfdt = find(traf, "tfdt");
+    if (!tfhd || !tfdt) return null;
+    const id = viewOf(tfhd).getUint32(4);
+    const track = this.tracks.get(id);
+    if (!track) return null;
+    const has = viewOf(tfhd).getUint32(0);
+    const each = has & 8 ? viewOf(tfhd).getUint32(8 + (has & 1 ? 8 : 0) + (has & 2 ? 4 : 0)) : track.each;
+    const start = tfdt[0] === 1 ? Number(viewOf(tfdt).getBigUint64(4)) : viewOf(tfdt).getUint32(4);
+    let time = start;
+    for (const { type, data } of boxes(traf)) {
+      if (type !== "trun") continue;
+      const view = viewOf(data);
+      const flags = view.getUint32(0);
+      const count = view.getUint32(4);
+      if (!(flags & 0x100)) {
+        time += count * each;
+        continue;
+      }
+      const stride = 4 * [0x100, 0x200, 0x400, 0x800].filter((f) => flags & f).length;
+      const first = 8 + (flags & 1 ? 4 : 0) + (flags & 4 ? 4 : 0);
+      for (let i = 0; i < count && first + i * stride + 4 <= data.length; i++) time += view.getUint32(first + i * stride);
+    }
+    return { id, start: start / track.timescale, end: time / track.timescale };
+  }
+}
+
 interface Item {
   start: number;
   end: number;

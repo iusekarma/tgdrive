@@ -3,6 +3,7 @@ import { ChevronRight, Folder, FolderPlus, X } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { api } from "../api";
+import { FolderSearchBox, FoundFolders, useFolderSearch } from "./folderSearch";
 import { arrowKeys, Button, ICON_BUTTON, useListFocus } from "./ui";
 
 /** The top of the drive, which has no id. */
@@ -37,7 +38,7 @@ export function FolderList({ drive, folders, onChange }: { drive: string; folder
   );
 }
 
-/** Walks the drive's folders to pick one that isn't `chosen`. `label`: what
+/** Walks or searches the drive's folders to pick one that isn't `chosen`. `label`: what
  * picking a folder is called; its name is null for the whole drive. */
 export function FolderPicker({ drive, chosen, label, onPick, onCancel }: {
   drive: string;
@@ -53,16 +54,18 @@ export function FolderPicker({ drive, chosen, label, onPick, onCancel }: {
   const id = at ?? ROOT;
   const list = useRef<HTMLUListElement>(null);
   useListFocus(list, at, listing.isSuccess);
+  const search = useFolderSearch(drive, setAt);
   return (
     <div className="rounded-xl border border-line bg-paper p-3">
-      <nav aria-label="Folder" className="flex flex-wrap items-center gap-1 text-sm">
-        <button type="button" className="rounded px-1 py-0.5 hover:bg-ink/5" onClick={() => setAt(null)}>
+      <FolderSearchBox search={search} list={list} />
+      <nav aria-label="Folder" className="mt-2 flex flex-wrap items-center gap-1 text-sm">
+        <button type="button" className="rounded px-1 py-0.5 hover:bg-ink/5" onClick={() => search.open(null)}>
           {drive}
         </button>
         {crumbs.map((c) => (
           <span key={c.id} className="flex items-center gap-1">
             <ChevronRight size={14} className="text-muted" aria-hidden="true" />
-            <button type="button" className="rounded px-1 py-0.5 hover:bg-ink/5" onClick={() => setAt(c.id)}>
+            <button type="button" className="rounded px-1 py-0.5 hover:bg-ink/5" onClick={() => search.open(c.id)}>
               {c.name}
             </button>
           </span>
@@ -70,31 +73,37 @@ export function FolderPicker({ drive, chosen, label, onPick, onCancel }: {
       </nav>
       <ul
         ref={list}
-        aria-label="Folders"
+        aria-label={search.on ? "Folders found" : "Folders"}
         tabIndex={-1}
         data-autofocus
         onKeyDown={(e) => {
-          if ((e.key === "ArrowLeft" || e.key === "Backspace") && at !== null && listing.data) {
+          if (!search.on && (e.key === "ArrowLeft" || e.key === "Backspace") && at !== null && listing.data) {
             e.preventDefault();
             setAt(crumbs.length > 1 ? crumbs[crumbs.length - 2].id : null);
           } else arrowKeys(e, "list");
         }}
         className="mt-2 h-44 overflow-y-auto"
       >
-        {listing.isPending && <li className="p-2 text-sm text-muted">Loading…</li>}
-        {listing.data && folders.length === 0 && <li className="p-2 text-sm text-muted">No folders in here.</li>}
-        {folders.map((f) => (
-          <li key={f.id}>
-            <button
-              type="button"
-              onClick={() => setAt(f.id)}
-              className="flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm hover:bg-ink/5"
-            >
-              <Folder size={16} className="shrink-0 fill-current text-muted" aria-hidden="true" />
-              <span className="truncate">{f.name}</span>
-            </button>
-          </li>
-        ))}
+        {search.on ? (
+          <FoundFolders drive={drive} search={search} />
+        ) : (
+          <>
+            {listing.isPending && <li className="p-2 text-sm text-muted">Loading…</li>}
+            {listing.data && folders.length === 0 && <li className="p-2 text-sm text-muted">No folders in here.</li>}
+            {folders.map((f) => (
+              <li key={f.id}>
+                <button
+                  type="button"
+                  onClick={() => setAt(f.id)}
+                  className="flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm hover:bg-ink/5"
+                >
+                  <Folder size={16} className="shrink-0 fill-current text-muted" aria-hidden="true" />
+                  <span className="truncate">{f.name}</span>
+                </button>
+              </li>
+            ))}
+          </>
+        )}
       </ul>
       <div className="mt-2 flex justify-end gap-2">
         <Button size="sm" onClick={onCancel}>Cancel</Button>

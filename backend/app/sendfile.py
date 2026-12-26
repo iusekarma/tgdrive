@@ -31,7 +31,10 @@ async def file_response(request: Request, store: Storage, drive: Drive, node_id:
 
     # Pull the first piece before committing to a status line, so a missing
     # or corrupted chunk becomes a real error response, not a cut-off 200.
-    stream = store.download(drive, node_id, base + start, base + end)
+    # A range with an end is what the client wants, all of it. One without
+    # ("bytes=0-", as browsers ask for media) may be dropped any moment.
+    through = rng is not None and not request.headers["range"].rstrip().endswith("-")
+    stream = store.download(drive, node_id, base + start, base + end, through=through)
     try:
         first = await anext(stream)
     except StopAsyncIteration:

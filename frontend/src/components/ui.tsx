@@ -130,12 +130,12 @@ export function arrowKeys(e: ReactKeyboardEvent<HTMLElement>, along: "row" | "li
 }
 
 /** In a list of folders to step through: once the next folder's list is `ready`, its first
- * item takes the focus the last one's had, unless that has gone elsewhere. */
+ * item (or, with none, the list) takes the focus the last one's had, unless that has gone elsewhere. */
 export function useListFocus(list: RefObject<HTMLElement | null>, at: string | null, ready: boolean) {
   useEffect(() => {
     const now = document.activeElement;
     if (ready && (now === document.body || now === list.current)) {
-      list.current?.querySelector<HTMLElement>("li button")?.focus();
+      (list.current?.querySelector<HTMLElement>("li button") ?? list.current)?.focus();
     }
   }, [list, at, ready]);
 }

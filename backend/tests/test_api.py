@@ -725,6 +725,9 @@ class ApiTest(unittest.TestCase):
         for parent, total in ((folder, 1), (empty, 0)):
             r = c.get("/api/drives/main/search", params={"q": "beach", "parent": parent})
             self.assertEqual(r.json()["total"], total)
+        for q, total in (("beach", 0), ("trips", 1)):
+            r = c.get("/api/drives/main/search", params={"q": q, "folders": "true"})
+            self.assertEqual(r.json()["total"], total)
         self.assertEqual(c.get("/api/drives/main/search", params={"q": "b", "parent": "gone"}).status_code, 404)
         self.assertEqual(c.get("/api/drives/main/search", params={"q": "x" * 201}).status_code, 422)
         c.post("/api/drives/main/lock")

@@ -541,7 +541,8 @@ the name. Names are decrypted in memory for each search, about half a second
 per 100,000 items. The **≈** button in the box turns on fuzzy search, there and in
 the Photos and Music search boxes: names with a typo's difference ("vaction") or letters left
 out ("itbch" for "Italy Beach") match too, though numbers have to be right. The choice is
-remembered in the browser.
+remembered in the browser. Where a folder is picked (to move things to, for the
+music library, or to find people in) a search box finds folders anywhere in the drive.
 
 **Deleting** removes entries at once; the Telegram messages are deleted in
 the background.
@@ -568,7 +569,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/drives/{name}/delete` | Delete the drive and all its files |
 | GET · POST · DELETE | `/api/drives/{name}/webdav` | WebDAV status / turn on or make a new password (`{"password", "read_only"}`; returns it once) / turn off |
 | GET | `/api/drives/{name}/nodes?parent=ID` | List a folder (with breadcrumb path) |
-| GET | `/api/drives/{name}/search?q=X&parent=ID` | Search names across the whole drive, or with `parent` only under that folder; `fuzzy=true` finds close names too (also on `/gallery`, `/music/songs` and `/music/search`) |
+| GET | `/api/drives/{name}/search?q=X&parent=ID` | Search names across the whole drive, or with `parent` only under that folder; `folders=true` finds folders only; `fuzzy=true` finds close names too (also on `/gallery`, `/music/songs` and `/music/search`) |
 | GET | `/api/drives/{name}/search/library?q=X` | What else goes by those words: people, photo albums, artists, albums and songs, up to `limit` (4) of each, with `totals`; `fuzzy=true` as above |
 | POST | `/api/drives/{name}/folders` | Create a folder (`"exist_ok": true` returns one already there) |
 | PATCH | `/api/drives/{name}/nodes/{id}` | Rename and/or move |

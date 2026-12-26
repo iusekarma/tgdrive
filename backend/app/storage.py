@@ -448,8 +448,8 @@ class _Window:
     next by a reader going through them in order, so each chunk doesn't
     start again at RANGE_WINDOW."""
 
-    def __init__(self) -> None:
-        self.size = RANGE_WINDOW
+    def __init__(self, size: int) -> None:
+        self.size = size
 
 
 class _Fetch:
@@ -1112,10 +1112,12 @@ class Storage:
         return out
 
     def search(self, drive: Drive, query: str, limit: int = 200,
-               parent_id: str | None = None, fuzzy: bool = False) -> tuple[list[tuple[Entry, list[tuple[str, str]]]], int]:
+               parent_id: str | None = None, fuzzy: bool = False,
+               folders: bool = False) -> tuple[list[tuple[Entry, list[tuple[str, str]]]], int]:
         """Case-insensitive; every word must appear in the name, or with `fuzzy`
         something close to it (see fuzzy.py), closest first. Looks through
-        everything under `parent_id`, at any depth, or the whole drive. Names
+        everything under `parent_id`, at any depth, or the whole drive; with
+        `folders`, only at folders, not files. Names
         are encrypted, so this decrypts those it looks through in memory: about
         half a second per 100,000 items. Returns up to `limit` (entry, path)
         pairs, best first, where path is the (id, name) folders above the
@@ -1126,7 +1128,8 @@ class Storage:
             return [], 0
         rows = self.conn.execute(
             "SELECT id, parent_id, kind, name_enc, size, created_at FROM nodes "
-            "WHERE drive_id = ? AND state = 'ready' AND trashed_at IS NULL", (drive.id,)).fetchall()
+            "WHERE drive_id = ? AND state = 'ready' AND trashed_at IS NULL"
+            + (" AND kind = 'dir'" if folders else ""), (drive.id,)).fetchall()
         # Down from parent_id (or the top), so what is under a trashed folder is left out.
         children: dict[str | None, list[sqlite3.Row]] = {}
         for r in rows:
@@ -2109,16 +2112,18 @@ class Storage:
                     "DELETE FROM nodes WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ?1)", (node_id,))
         self.version += 1
 
-    async def download(self, drive: Drive, node_id: str,
-                       start: int = 0, end: int | None = None) -> AsyncIterator[bytes]:
+    async def download(self, drive: Drive, node_id: str, start: int = 0, end: int | None = None,
+                       through: bool = False) -> AsyncIterator[bytes]:
         """Yields the plaintext of bytes [start, end). Only the chunks that
         overlap the range are fetched from the transport, and of a format 2
         chunk only the segments that do (when the transport takes ranges).
         A read of the whole file also learns what isn't known of it yet (see
-        study), saved by the time the read is over."""
+        study), saved by the time the read is over. `through` says the reader
+        wants exactly this range, to its end: it is asked of Telegram in as few
+        requests as can be, each having a wait of its own, instead of starting small."""
         whole = start == 0 and end in (None, self._node(drive, node_id)["size"])
         study = self.study(drive, node_id) if whole else None
-        async with contextlib.aclosing(self._download(drive, node_id, start, end)) as pieces:
+        async with contextlib.aclosing(self._download(drive, node_id, start, end, through)) as pieces:
             async for piece in pieces:
                 if study is not None:
                     await study.take(piece)
@@ -2126,7 +2131,8 @@ class Storage:
         if study is not None:
             await study.saved()
 
-    async def _download(self, drive: Drive, node_id: str, start: int, end: int | None) -> AsyncIterator[bytes]:
+    async def _download(self, drive: Drive, node_id: str, start: int, end: int | None,
+                        through: bool = False) -> AsyncIterator[bytes]:
         node = self._node(drive, node_id)
         if node["kind"] != "file" or node["state"] != "ready":
             raise StorageError("not a downloadable file")
@@ -2149,7 +2155,7 @@ class Storage:
             return
         first = start // cs
         last = max(first, (end - 1) // cs)
-        window = _Window()
+        window = _Window(RANGE_WINDOW_MAX if through else RANGE_WINDOW)
         read = 0
         ahead = first   # the last chunk read or fetched ahead
         for idx in range(first, last + 1):

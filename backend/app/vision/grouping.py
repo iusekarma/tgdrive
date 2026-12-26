@@ -24,9 +24,9 @@ if TYPE_CHECKING:
     from .people import KnownFace
 
 #: Two faces at least this alike may be of one person.
-ALIKE = 0.5
+ALIKE = 0.55
 #: And what they belong to must be this alike on average.
-ON_AVERAGE = 0.45
+ON_AVERAGE = 0.52
 #: Someone new is made of at least this many faces.
 ENOUGH = 3
 #: How many of the faces most like it are considered for each.
