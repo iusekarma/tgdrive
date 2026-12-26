@@ -14,7 +14,8 @@ thumbnail made) is looked through then, whether or not the full look is on,
 so that nothing is downloaded twice: Storage asks `wants_photo` and hands it to
 `on_photo`. They wait in memory, shrunk, for their turn. A read of a stored file
 waits while there is no room for it (`photo_room`); an upload doesn't, and leaves it
-to the jobs.
+to the jobs. Where new files wait to be asked for (People.auto), photos passing by
+are let go, except while a job is at work in the drive.
 
 The faces found are then put together into people (grouping.py): once a job is
 done, and every so often while there are new ones.
@@ -177,6 +178,34 @@ class FaceFinder:
             self.full.cancel(drive)
         self.nudge(drive, 0)
 
+    def _check(self, drive: Drive) -> None:
+        if not self.reader.available:
+            raise Conflict("finding faces isn't set up on this server")
+        if not self.people.enabled(drive):
+            raise Conflict("finding faces is off in this drive")
+
+    def set_auto(self, drive: Drive, auto: bool) -> None:
+        """Whether new files are looked through by themselves. Turning it on also
+        looks at what came meanwhile; off lets work under way finish."""
+        self._check(drive)
+        self.people.set_auto(drive, auto)
+        if auto:
+            self.nudge(drive, 0)
+        elif (timer := self._nudged.pop(drive.id, None)) is not None:
+            timer.cancel()
+
+    def look_now(self, drive: Drive) -> None:
+        """Looks at whatever is still to be looked at, however new files are treated."""
+        self._check(drive)
+        self.rough.resume(drive)
+        self.full.resume(drive)
+        if (timer := self._nudged.pop(drive.id, None)) is not None:
+            timer.cancel()
+        if self.reader.ready:
+            self._due(drive)
+        else:
+            self._waiting[drive.id] = drive
+
     async def disable(self, drive: Drive) -> None:
         self.cancel(drive)
         await self.people.disable(drive)
@@ -249,7 +278,7 @@ class FaceFinder:
         enabled = self.people.enabled(drive)
         folders = self.people.folders(drive)
         s = self._survey(drive, folders)
-        out = {"enabled": enabled, "full": self.people.full(drive), "folders": folders, "total": s["total"],
+        out = {"enabled": enabled, "auto": self.people.auto(drive), "full": self.people.full(drive), "folders": folders, "total": s["total"],
                "missing": 0, "blank": 0, "with_faces": 0,
                "unframed": len(self.without_frames(drive)), "photos": {"files": len(s["full"]), "size": s["size"]},
                "people": 0, "grouping": False, "job": None, "task": None, "full_job": None, "full_task": None}
@@ -271,8 +300,9 @@ class FaceFinder:
         self.nudge(drive)
 
     def nudge(self, drive: Drive, delay: float = NUDGE) -> None:
-        """Something may be new in the drive: it is looked at `delay` seconds from now."""
-        if not self.reader.available or not self.people.enabled(drive):
+        """Something may be new in the drive: it is looked at `delay` seconds from
+        now, unless new files wait to be asked for there. 0: it was asked for."""
+        if not self.reader.available or not self.people.enabled(drive) or (delay and not self.people.auto(drive)):
             return
         if not self.reader.ready:
             self._waiting[drive.id] = drive
@@ -492,7 +522,11 @@ class FaceFinder:
 
     def wants_photo(self, drive: Drive, node_id: str) -> bool:
         return (self.reader.ready and self.people.enabled(drive) and node_id not in self._reading
+                and (self.people.auto(drive) or self._at_work(drive))
                 and not self._done(node_id, full=True) and self.people.looks_in(drive, node_id))
+
+    def _at_work(self, drive: Drive) -> bool:
+        return any(job is not None and job.running for job in (self.rough.jobs.get(drive.id), self.full.jobs.get(drive.id)))
 
     async def photo_room(self) -> None:
         while self._bytes >= WAITING_MAX:

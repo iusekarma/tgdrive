@@ -291,7 +291,7 @@ sequenceDiagram
     participant St as Storage
     participant TG as Telegram
     R->>B: mark_dirty()
-    B->>B: sleep 30 s (more changes merge in)
+    B->>B: sleep 5 min (more changes merge in)
     B->>St: backup()
     St->>St: VACUUM INTO temp file, gzip
     St->>St: TGD1 + data, or TGD2 + salt + AES-GCM(Argon2id(passphrase))
@@ -301,7 +301,9 @@ sequenceDiagram
 ```
 
 On shutdown, `BackupScheduler.stop()` uploads one final snapshot if
-anything changed since the last one.
+anything changed since the last one. What photos are searched by is backed up
+apart, within 30 minutes of a change, and not on shutdown (see
+[backend.md](backend.md#backup-and-restore)).
 
 ## Restoring onto a new server
 
@@ -327,5 +329,5 @@ sequenceDiagram
 ```
 
 Startup refuses to continue on an unexpected restore error on purpose: a
-server that started empty would, 30 seconds after its first change, pin an
+server that started empty would, minutes after its first change, pin an
 empty snapshot over the good one.

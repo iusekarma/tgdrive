@@ -21,7 +21,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 
 from . import crypto
-from .storage import Drive, Storage, _Study
+from .storage import PATIENCE_REWRITE, Drive, Storage, _Study
 from .traffic import Meter, job_meter
 from .transport import Wait, on_wait
 
@@ -68,6 +68,11 @@ class ReformatJob:
     def seconds(self) -> float:
         now = time.monotonic()
         return self.ran + (now - self.run_started if self.run_started is not None else 0.0)
+
+    def done_studying(self) -> None:
+        if self.study is not None and self.study[1] is not None:
+            self.study[1].close()
+        self.study = None
 
     def waiting(self, wait: Wait) -> None:
         self.wait, self.wait_until = wait, time.monotonic() + wait.seconds
@@ -179,6 +184,7 @@ class Reformatter:
         job.paused = True
         job.todo.clear()
         job.left.clear()
+        job.done_studying()
 
     def hold(self, held: bool) -> None:
         """Holds every job back, or lets them go on; a job paused on its own stays paused."""
@@ -195,6 +201,8 @@ class Reformatter:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for job in self.jobs.values():
+            job.done_studying()
 
     def _start(self, job: ReformatJob) -> None:
         if job.todo and not job.running and not self.held:
@@ -209,7 +217,8 @@ class Reformatter:
         if item.kind == "chunk":
             node_id, idx = item.ref
             if job.study is None or job.study[0] != node_id:
-                job.study = (node_id, self.store.study(job.drive, node_id) if idx == 0 else None)
+                job.done_studying()
+                job.study = (node_id, self.store.study(job.drive, node_id, PATIENCE_REWRITE) if idx == 0 else None)
             try:
                 changed = await self.store.reformat_chunk(job.keys[node_id], node_id, idx, fetched, job.study[1])
             except crypto.BadKey:
@@ -277,9 +286,15 @@ class Reformatter:
                     if job.left[node_id] <= 0:
                         del job.left[node_id]
                         job.keys.pop(node_id, None)
+                if not job.todo:
+                    # Over once its videos have their previews: the web UI then has those without any made.
+                    job.done_studying()
+                    if self.store.live_video is not None:
+                        # More may be added meanwhile.
+                        await self.store.live_video.rewritten(job.drive, PATIENCE_REWRITE)
             if not job.todo:
                 job.keys.clear()
-                job.study = None
+                job.done_studying()
         finally:
             if ahead is not None:
                 ahead[1].cancel()

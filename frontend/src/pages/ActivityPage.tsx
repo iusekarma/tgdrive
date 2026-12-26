@@ -73,6 +73,7 @@ function Activity({ d, rates }: { d: DebugActivity; rates: { up: number; down: n
   const s = d.storage;
   const name = (id: string | undefined | null) => nodeName(d, id);
   const snap = s.snapshot;
+  const vectors = s.vectors;
 
   return (
     <>
@@ -178,6 +179,15 @@ function Activity({ d, rates }: { d: DebugActivity; rates: { up: number; down: n
         ]} />
       </Section>
 
+      <Section title="Photo search backup">
+        <Pairs rows={[
+          ["Last stored", vectors ? `${ago(d.now - vectors.at)} (${formatDateTime(new Date(vectors.at * 1000))})` : "never"],
+          ["Size", vectors ? `${formatSize(vectors.bytes)} in ${vectors.parts === 1 ? "one message" : `${vectors.parts} messages`}` : null],
+          ["Next one", d.vector_backup.due_in === null ? "nothing to save" : `in ${formatElapsed(d.vector_backup.due_in)}`],
+          ["Last failure", d.vector_backup.error ? <span key="e" className="text-danger">{ago(d.now - d.vector_backup.error.at)}: {d.vector_backup.error.why}</span> : null],
+        ]} />
+      </Section>
+
       <Recent d={d} name={name} />
     </>
   );
@@ -275,6 +285,8 @@ function describe(what: NonNullable<DebugTransfer["what"]>, name: (id: string | 
       return "database snapshot";
     case "snapshot part":
       return `database snapshot, part ${what.part ?? "?"} of ${what.parts ?? "?"}`;
+    case "vectors part":
+      return `photo search backup, part ${what.part ?? "?"} of ${what.parts ?? "?"}`;
   }
 }
 

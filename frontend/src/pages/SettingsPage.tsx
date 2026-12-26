@@ -3,6 +3,7 @@ import {
   CalendarClock,
   Copy,
   EyeOff,
+  ImagePlus,
   Fingerprint,
   HardDrive,
   KeyRound,
@@ -14,12 +15,13 @@ import {
   Smartphone,
   Tag,
   Trash2,
+  UserRoundPlus,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
-import { api, type DriveInfo, type DriveVision } from "../api";
+import { api, type DriveFaces, type DriveInfo, type DriveVision } from "../api";
 import { countText, hiddenKey } from "../components/albums";
 import { ContentSearchDialog, useContentSearch } from "../components/ContentSearch";
 import {
@@ -30,9 +32,9 @@ import { SearchDrive } from "../components/finds";
 import { FolderName } from "../components/FolderPicker";
 import { MusicAppsDialog } from "../components/MusicAppsDialog";
 import { Trail } from "../components/pageBars";
-import { FacesDialog, useFaces } from "../components/people";
+import { FacesDialog, facesWaiting, useFaces } from "../components/people";
 import { Page, Topbar } from "../components/shell";
-import { Button, ErrorNote, useSubmit } from "../components/ui";
+import { Button, ErrorNote, Switch, useSubmit } from "../components/ui";
 import { useUploads } from "../components/uploads";
 import { useWork, WorkChip } from "../components/work";
 import { driveUrl, duplicatesUrl, photoFoldersUrl, settingsUrl } from "../format";
@@ -83,6 +85,15 @@ function lookState(server: { available: boolean; lacking: string[] } | undefined
   );
 }
 
+/** Whether new files are looked at by themselves, said for its switch. */
+function autoState(server: { available: boolean } | undefined, here: DriveVision | undefined, feature: string): ReactNode {
+  if (!server) return undefined;
+  if (!server.available) return "Not available on this server";
+  if (!here) return undefined;
+  if (!here.enabled) return `Set up “${feature}” first`;
+  return here.auto ? "On: soon after they are added" : "Off: they wait until you choose Look now";
+}
+
 /** Everything that can be set for a drive, with how each is now: /d/:drive/settings. The
  * dialogs that change them are those the drive's other pages open too. */
 export default function SettingsPage() {
@@ -131,6 +142,10 @@ export default function SettingsPage() {
     </Button>
   );
 
+  const setFaces = (d: DriveFaces) => queryClient.setQueryData(["faces", drive], d);
+  const setVision = (d: DriveVision) => queryClient.setQueryData(["vision", drive], d);
+  const visionWaiting = !!vision.here?.enabled && !vision.here.auto && vision.here.missing > 0;
+
   const library = music.data?.settings;
   const counts = music.data?.counts;
   const undated = dates.data?.undated ?? 0;
@@ -164,14 +179,34 @@ export default function SettingsPage() {
               title="Find people"
               state={lookState(faces.server, faces.here, faces.here?.folders ? (faces.here.folders.length === 1 ? <>Looks in <FolderName drive={drive} id={faces.here.folders[0]} /></> : `Looks in ${plural(faces.here.folders.length, "folder")}`) : `Looks in all of ${drive}`)}
             >
+              {faces.server?.ready && facesWaiting(faces.here) && !doing("faces") && !doing("fullfaces") &&
+                button("Look now", "Find people", () => void run(async () => void setFaces(await api.lookForFaces(drive))))}
               {button(!faces.server?.available ? "About" : faces.here?.enabled ? "Change" : "Set up", "Find people", set("faces"))}
+            </Setting>
+            <Setting Icon={UserRoundPlus} title="Find people in new files automatically" state={autoState(faces.server, faces.here, "Find people")}>
+              <Switch
+                label="Find people in new files automatically"
+                on={!!faces.here?.enabled && faces.here.auto}
+                disabled={busy || !faces.server?.available || !faces.here?.enabled}
+                onChange={(auto) => void run(async () => void setFaces(await api.setFacesAuto(drive, auto)))}
+              />
             </Setting>
             <Setting
               Icon={ScanSearch}
               title="Search by content"
               state={lookState(vision.server, vision.here, vision.here && `Finds ${countText(vision.here.total - vision.here.blank - vision.here.missing)}`)}
             >
+              {vision.server?.ready && visionWaiting && !doing("vision") &&
+                button("Look now", "Search by content", () => void run(async () => void setVision(await api.lookAtPhotos(drive))))}
               {button(!vision.server?.available ? "About" : vision.here?.enabled ? "Change" : "Set up", "Search by content", set("content"))}
+            </Setting>
+            <Setting Icon={ImagePlus} title="Recognise what is in new files automatically" state={autoState(vision.server, vision.here, "Search by content")}>
+              <Switch
+                label="Recognise what is in new files automatically"
+                on={!!vision.here?.enabled && vision.here.auto}
+                disabled={busy || !vision.server?.available || !vision.here?.enabled}
+                onChange={(auto) => void run(async () => void setVision(await api.setVisionAuto(drive, auto)))}
+              />
             </Setting>
             <Setting
               Icon={CalendarClock}

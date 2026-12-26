@@ -375,6 +375,30 @@ class FindingTest(unittest.TestCase):
         self.assertEqual(sorted(self.looks), [("green", False), ("red", False)])
         self.assertEqual(self.fetched, [])                       # neither was read back
 
+    def test_new_photos_wait_when_not_automatic(self):
+        self.assertEqual(self.c.patch(f"{DRIVE}/faces", json={"auto": False}).status_code, 409)   # off in the drive
+        self.assertEqual(self.c.post(f"{DRIVE}/faces/look").status_code, 409)
+        self.turn_on()
+        self.assertEqual(self.c.patch(f"{DRIVE}/faces", json={"auto": False}).json()["auto"], False)
+        node = self.upload("a.png", picture("red", noise=True))
+        self.assertEqual(self.c.get(f"{DRIVE}/files/{node}").status_code, 200)   # nor when it is opened
+        time.sleep(0.4)
+        self.stop()
+        self.start()
+        self.c.post("/api/vault/unlock", json={"password": "master-pw"})
+        time.sleep(0.4)
+        self.assertEqual((self.looks, self.rows(node), self.status()["missing"]), ([], (None, 0), 1))
+        self.assertEqual(self.c.post(f"{DRIVE}/faces/look").json()["job"]["state"], "running")
+        self.settled()
+        self.assertEqual((self.looks, self.rows(node)), ([("red", True)], ((0, 0, 1), 1)))
+        self.turn_on(full=True)   # asked for, so it is done; how new ones are treated stays
+        self.assertEqual((self.rows(node), self.status()["auto"]), (((1, 0, 1), 1), False))
+        late = self.upload("b.png", picture("green"))
+        time.sleep(0.4)
+        self.assertEqual(self.rows(late), (None, 0))
+        self.assertEqual(self.c.patch(f"{DRIVE}/faces", json={"auto": True}).json()["auto"], True)
+        self.wait(lambda: self.rows(late) == ((1, 0, 1), 1))
+
     def test_a_photo_read_for_something_else(self):
         """Hashed, or fetched for its thumbnail: never read again for its faces."""
         ids = [self.upload(f"{i}.png", picture("red", noise=True)) for i in range(3)]

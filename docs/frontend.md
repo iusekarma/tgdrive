@@ -461,7 +461,9 @@ Each `Setting` says how it is now and has the button that changes it, which open
 the same dialog as the page it is about (`FacesDialog`, `ContentSearchDialog`,
 `LibraryDialog`, …), or goes there. It reads the same queries as those pages, so
 both stay right, and its `WorkChip` shows all the drive's jobs. Renaming the drive
-moves to its new address.
+moves to its new address. Two switches (`Switch`, changed at once) say whether new
+files are looked through for people, and by content, by themselves; while one is
+off and files wait, that feature's row has **Look now**.
 
 ## pages/TasksPage.tsx
 
@@ -472,6 +474,10 @@ speed, and a button for each action the server says it takes
 (`POST /api/tasks/action`). **Pause background work** in the top bar
 holds rewriting, tag reading, hashing and video previews (`POST /api/tasks/hold`).
 Tasks in locked drives are only counted.
+
+A big upload has a task for each file, so each list draws its first 50 rows and
+a button for more (`Rows` in `components/more.tsx`; the upload panel does the same,
+and draws no rows while folded).
 
 ## pages/DuplicatesPage.tsx
 

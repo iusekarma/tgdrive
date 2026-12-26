@@ -154,7 +154,7 @@ class VisionApi(unittest.TestCase):
         self.upload("notes.txt")
         s = self.c.get("/api/vision").json()
         self.assertEqual((s["available"], s["model"], s["ready"]), (True, None, False))
-        self.assertEqual(self.status(), {"enabled": False, "job": None, "task": None, "total": 2, "missing": 0, "blank": 0})
+        self.assertEqual(self.status(), {"enabled": False, "auto": True, "job": None, "task": None, "total": 2, "missing": 0, "blank": 0})
         self.find(409, content="red")
         self.turn_on()
         self.assertEqual(self.status()["total"], 2)
@@ -256,6 +256,34 @@ class VisionApi(unittest.TestCase):
         self.assertEqual(self.c.put(f"{DRIVE}/vision", json={"enabled": False}).json()["enabled"], False)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM vectors").fetchone(), (0,))
         self.find(409, content="red")
+
+    def test_new_files_wait_when_not_automatic(self):
+        def auto(on, status=200):
+            r = self.c.patch(f"{DRIVE}/vision", json={"auto": on})
+            self.assertEqual(r.status_code, status, r.text)
+            return r.json()
+        auto(False, 409)   # off in the drive
+        self.assertEqual(self.c.post(f"{DRIVE}/vision/look").status_code, 409)
+        self.turn_on()
+        self.assertEqual(self.status()["auto"], True)
+        self.assertEqual(auto(False)["auto"], False)
+        red = self.upload("a.png", picture("red"))
+        time.sleep(0.4)    # NUDGE is 0.05 here
+        self.assertEqual((self.status()["missing"], self.vision._nudged), (1, {}))
+        self.stop()
+        self.start()       # nor when the drive is opened
+        self.c.post("/api/vault/unlock", json={"password": "master-pw"})
+        time.sleep(0.4)
+        self.assertEqual((self.status()["missing"], self.status()["auto"], self.ids(content="red")), (1, False, []))
+        self.assertEqual(self.c.post(f"{DRIVE}/vision/look").json()["job"]["state"], "running")
+        self.wait(lambda: self.ids(content="red") == [red])
+        blue = self.upload("b.png", picture("blue"))
+        time.sleep(0.4)
+        self.assertEqual(self.ids(content="blue"), [])
+        auto(True)         # catches up, and goes on
+        self.wait(lambda: self.ids(content="blue") == [blue])
+        green = self.upload("c.png", picture("green"))
+        self.wait(lambda: self.ids(content="green") == [green])
 
     def test_changing_the_model_looks_again(self):
         red = self.upload("a.png", picture("red"))

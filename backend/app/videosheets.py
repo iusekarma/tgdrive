@@ -49,7 +49,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
-from typing import AsyncIterator, Callable
+from typing import AsyncIterator, Awaitable, Callable
 
 from PIL import Image
 
@@ -139,8 +139,9 @@ Opener = Callable[[int, int], AsyncIterator[bytes]]
 class _Served:
     """One file, and the blocks of it read so far (the least recently used go first)."""
 
-    def __init__(self, size: int, opener: Opener):
+    def __init__(self, size: int, opener: Opener, room: int | None = None):
         self.size = size
+        self.room = room   # BLOCK_CACHE unless given
         self.opener = opener
         self.blocks: OrderedDict[int, bytes] = OrderedDict()
         self.total = 0
@@ -151,7 +152,7 @@ class _Served:
             self.total -= len(old)
         self.blocks[n] = block
         self.total += len(block)
-        while self.total > BLOCK_CACHE:
+        while self.total > (BLOCK_CACHE if self.room is None else self.room):
             _, gone = self.blocks.popitem(last=False)
             self.total -= len(gone)
 
@@ -211,9 +212,9 @@ class Source:
                 await asyncio.wait_for(self._server.wait_closed(), 5)
 
     @contextlib.contextmanager
-    def serve(self, size: int, opener: Opener):
+    def serve(self, size: int, opener: Opener, room: int | None = None):
         token = secrets.token_urlsafe(24)
-        self._files[token] = _Served(size, opener)
+        self._files[token] = _Served(size, opener, room)
         try:
             yield f"http://127.0.0.1:{self.port}/{token}"
         finally:
@@ -291,6 +292,8 @@ class FFmpeg:
         self.ffmpeg = ffmpeg
         self.ffprobe = ffprobe
         self._prefix = [nice, "-n", "10"] if nice else []
+        #: Whether it is waiting for a file still on its way here, which doesn't count as time taken.
+        self.waiting: Callable[[], bool] = lambda: False
 
     @classmethod
     def find(cls) -> FFmpeg | None:
@@ -304,7 +307,7 @@ class FFmpeg:
             *self._prefix, *args, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), RUN_SECONDS)
+            out, err = await self._in_time(asyncio.ensure_future(proc.communicate()))
         except BaseException:   # timed out, or the job was stopped
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
@@ -315,6 +318,20 @@ class FFmpeg:
             message = err.decode(errors="replace").strip().splitlines()
             raise FFmpegError(message[-1] if message else f"ffmpeg exited with {proc.returncode}")
         return out
+
+    async def _in_time(self, run: asyncio.Future) -> tuple[bytes, bytes]:
+        left = float(RUN_SECONDS)
+        try:
+            while left > 0:
+                tick = min(1.0, left)
+                done, _ = await asyncio.wait({run}, timeout=tick)
+                if done:
+                    return run.result()
+                if not self.waiting():
+                    left -= tick
+            raise asyncio.TimeoutError
+        finally:
+            run.cancel()
 
     async def probe(self, url: str) -> tuple[float, int, int]:
         """(duration in seconds, width, height) of the first video stream that
@@ -402,6 +419,7 @@ class _Job:
     progress: float = 0.0
     error: str | None = None
     finished: float = 0.0
+    waiting: bool = False      # working, but only waiting for those made as the video passed
 
 
 #: A download kept for its video's sheets, in the folder it was downloaded to.
@@ -445,10 +463,17 @@ class ServerSheets:
         self.held = False
         #: Called with the drive when a video in it got its first sheet.
         self.on_made: Callable[[Drive], None] = lambda drive: None
+        #: Waits for the sheets being made of a video that has just passed
+        #: through (livesheets.LiveSheets.coming), or None when there are none.
+        self.coming: Callable[[str], Awaitable[None] | None] = lambda node_id: None
 
     def hold(self, held: bool) -> None:
         self.held = held
         self._wake.set()
+
+    def working(self, node_id: str) -> bool:
+        job = self._jobs.get(node_id)
+        return job is not None and job.state == "working" and not job.waiting
 
     def jobs(self) -> list[_Job]:
         """Every job lately, in the order they came."""
@@ -506,6 +531,8 @@ class ServerSheets:
         moved there and its sheets are made from it; otherwise it stays."""
         if not self.auto or entry.kind != "file" or not is_video(entry.name, entry.size):
             return
+        if self.store.has_sheet(entry.id):
+            return   # made while it was being stored (see livesheets.py)
         job = self._jobs.get(entry.id)
         if job is not None and job.state in ("queued", "working"):
             return
@@ -651,6 +678,13 @@ class ServerSheets:
 
     async def _make(self, job: _Job) -> None:
         store, drive, node_id = self.store, job.drive, job.node_id
+        coming = self.coming(node_id) if not job.exact else None
+        if coming is not None:   # only a moment more, and nothing to fetch
+            job.waiting = True
+            try:
+                await coming
+            finally:
+                job.waiting = False
         entry = store.stat(drive, node_id)
         if not job.asked and store.has_sheet(node_id):
             return   # the browser that uploaded it made them

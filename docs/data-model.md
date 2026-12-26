@@ -117,6 +117,7 @@ erDiagram
     vision_drives {
         TEXT drive_id PK,FK
         INTEGER created_at
+        INTEGER auto "0: new files wait to be asked for"
     }
     vectors {
         TEXT node_id PK,FK
@@ -129,6 +130,7 @@ erDiagram
         INTEGER full "photos themselves too, not only thumbnails"
         TEXT folders "JSON list of the only folders looked in; NULL: the whole drive"
         INTEGER created_at
+        INTEGER auto "0: new files wait to be asked for"
     }
     face_scans {
         TEXT node_id PK,FK
@@ -342,6 +344,11 @@ Nothing in `chunks` points at them any more, but the snapshot in the
 channel may, so each is deleted only after a snapshot taken after it was
 replaced has been uploaded (`Storage.backup`).
 
+**`vector_backup`** (one row) and **`vector_parts`** say where the backup of
+`vectors` is in the channel, and when the first change not in it was made.
+Snapshots carry them in place of the vectors (see
+[backend.md](backend.md#backup-and-restore)).
+
 **`uploads`** has a row for each resumable upload not finished yet,
 written with its node by `start_upload` and deleted by `_finish`. With it
 and the upload's `chunks` rows, `cleanup_incomplete()` builds the upload
@@ -400,7 +407,8 @@ what is shown and counted.
 the gallery: their ids as JSON, sealed with the album key, so even which
 folders they are doesn't show. A hidden folder that is deleted stays in the
 list until the list is next saved, and is ignored.
-**`vision_drives`** are the drives whose photos can be searched by content, and
+**`vision_drives`** are the drives whose photos can be searched by content (`auto` is
+0, there and in `face_drives`, where new files wait to be asked for), and
 **`vectors`** what the model made of each photo and video, about 1 KB for each
 picture looked at ([backend.md](backend.md#vision)). They say something about what a picture
 shows, so they are sealed with the file's key, and deleted when it is turned

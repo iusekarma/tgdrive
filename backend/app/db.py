@@ -223,14 +223,16 @@ CREATE TABLE IF NOT EXISTS album_items (
 CREATE INDEX IF NOT EXISTS album_items_by_node ON album_items(node_id);
 
 -- Searching photos and videos by what is in them (see vision/search.py):
--- the model in use, and the drives it is turned on in.
+-- the model in use, and the drives it is turned on in. auto is 0 where new
+-- files wait until someone asks for them to be looked at.
 CREATE TABLE IF NOT EXISTS vision (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
     model TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS vision_drives (
     drive_id   TEXT PRIMARY KEY REFERENCES drives(id) ON DELETE CASCADE,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    auto       INTEGER NOT NULL DEFAULT 1
 );
 
 -- What the model made of a photo or video, sealed with the file's key.
@@ -243,16 +245,38 @@ CREATE TABLE IF NOT EXISTS vectors (
     vectors_enc BLOB
 );
 
+-- The vectors are backed up apart from the rest of the database (see
+-- Storage.backup_vectors). changed_at: when the first change not in that backup
+-- was made, NULL when there is none. The rest describes the last one stored.
+CREATE TABLE IF NOT EXISTS vector_backup (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    changed_at INTEGER,
+    stored_at  INTEGER,
+    size       INTEGER,
+    sha256     TEXT
+);
+-- The messages it is in, in order. live is 0 for those of one still being
+-- sent (or that failed halfway): nothing reads them.
+CREATE TABLE IF NOT EXISTS vector_parts (
+    id         INTEGER PRIMARY KEY,
+    chat_id    TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    file_id    TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    live       INTEGER NOT NULL DEFAULT 0
+);
+
 -- Drives whose photos are looked through for faces. full: the photos
 -- themselves too, not only their thumbnails. folders: only what is in these,
 -- at any depth, as a JSON list of ids; null for the whole drive. Ids of folders
 -- that are gone stay in it, so that nothing is looked through once all are,
--- not the whole drive.
+-- not the whole drive. auto: as in vision_drives.
 CREATE TABLE IF NOT EXISTS face_drives (
     drive_id   TEXT PRIMARY KEY REFERENCES drives(id) ON DELETE CASCADE,
     full       INTEGER NOT NULL DEFAULT 0,
     folders    TEXT,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    auto       INTEGER NOT NULL DEFAULT 1
 );
 
 -- Files looked through, those with no face in them too. full is 0 for one of
@@ -438,6 +462,9 @@ def connect(path: str) -> sqlite3.Connection:
     if "imported" not in [r["name"] for r in conn.execute("PRAGMA table_info(listen_days)")]:
         # Databases from before the Namida import.
         conn.execute("ALTER TABLE listen_days ADD COLUMN imported REAL NOT NULL DEFAULT 0")
+    for table in ("vision_drives", "face_drives"):   # from when new files were always looked at
+        if "auto" not in [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN auto INTEGER NOT NULL DEFAULT 1")
     face_cols = [r["name"] for r in conn.execute("PRAGMA table_info(face_drives)")]
     if "folders" not in face_cols:
         conn.execute("ALTER TABLE face_drives ADD COLUMN folders TEXT")   # from before looking in some folders
@@ -477,8 +504,12 @@ def snapshot(conn: sqlite3.Connection) -> bytes:
     """Consistent, compacted copy of the live database, gzipped. Files not in
     Telegram yet go in as unfinished, so a restore elsewhere removes them
     rather than listing files it can't read; the server's own downloads are
-    left out, as what they need is on this server's disk."""
-    return compress_snapshot(snapshot_raw(conn))
+    left out, as what they need is on this server's disk. So are the vectors
+    once they have a backup of their own, which it then points at."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "snapshot.db")
+        snapshot_copy(conn, out)
+        return compress_snapshot(snapshot_trim(out))
 
 
 def compress_snapshot(raw: bytes) -> bytes:
@@ -487,22 +518,70 @@ def compress_snapshot(raw: bytes) -> bytes:
     return gzip.compress(raw, compresslevel=SNAPSHOT_GZIP_LEVEL)
 
 
-def snapshot_raw(conn: sqlite3.Connection) -> bytes:
-    """The quick half of snapshot(): the database copied as it is right now,
-    uncompressed. Uses the connection, so it runs on the event loop thread."""
+def snapshot_copy(conn: sqlite3.Connection, out: str) -> None:
+    """The quick half of snapshot(): the database copied to `out` as it is
+    right now. Uses the connection, so it runs on the event loop thread."""
     conn.commit()
+    conn.execute("VACUUM INTO ?", (out,))
+
+
+def snapshot_trim(out: str) -> bytes:
+    """What a snapshot holds, from the copy at `out`, uncompressed. Needs
+    only the copy, so it can run in a worker thread."""
+    copy = sqlite3.connect(out)
+    try:
+        with copy:
+            copy.execute(f"UPDATE nodes SET state = 'uploading' WHERE {UNSENT}")
+            copy.execute("DELETE FROM jobs")
+            apart = copy.execute("SELECT 1 FROM vector_parts WHERE live = 1").fetchone() is not None
+            if apart:
+                copy.execute("DELETE FROM vectors")
+        if apart:
+            copy.execute("VACUUM")   # or their pages would stay in the file
+    finally:
+        copy.close()
+    with open(out, "rb") as f:
+        return f.read()
+
+
+def vectors_raw(path: str) -> bytes | None:
+    """The vectors of the database at `path`, as a database of only them; None
+    if it has none. Reads over a connection of its own, so it can run in a
+    worker thread."""
     with tempfile.TemporaryDirectory() as tmp:
-        out = os.path.join(tmp, "snapshot.db")
-        conn.execute("VACUUM INTO ?", (out,))
-        copy = sqlite3.connect(out)
+        out = os.path.join(tmp, "vectors.db")
+        conn = sqlite3.connect(path)
         try:
-            with copy:
-                copy.execute(f"UPDATE nodes SET state = 'uploading' WHERE {UNSENT}")
-                copy.execute("DELETE FROM jobs")
+            conn.execute("ATTACH ? AS saved", (out,))
+            conn.execute("CREATE TABLE saved.vectors AS SELECT node_id, model, frames, vectors_enc FROM main.vectors")
+            conn.commit()
+            if conn.execute("SELECT 1 FROM saved.vectors LIMIT 1").fetchone() is None:
+                return None
         finally:
-            copy.close()
+            conn.close()
         with open(out, "rb") as f:
             return f.read()
+
+
+def merge_vectors(path: str, data: bytes) -> int:
+    """Puts vectors_raw()'s bytes (gzipped) into the database at `path`:
+    those of files it has, in drives still searched by content, that have none
+    yet. Returns how many."""
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = os.path.join(tmp, "vectors.db")
+        with open(saved, "wb") as f:
+            f.write(gzip.decompress(data))
+        conn = sqlite3.connect(path)
+        try:
+            conn.execute("ATTACH ? AS saved", (saved,))
+            with conn:
+                return conn.execute(
+                    "INSERT OR IGNORE INTO main.vectors (node_id, model, frames, vectors_enc) "
+                    "SELECT v.node_id, v.model, v.frames, v.vectors_enc FROM saved.vectors v "
+                    "JOIN main.nodes n ON n.id = v.node_id "
+                    "JOIN main.vision_drives d ON d.drive_id = n.drive_id").rowcount
+        finally:
+            conn.close()
 
 
 def restore(path: str, snapshot_bytes: bytes, overwrite: bool = False) -> None:

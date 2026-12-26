@@ -131,13 +131,16 @@ class VectorScanner(TagScanner):
 
 class VisionSearch:
     def __init__(self, store: Storage, gallery: Gallery, models: Models, worker: Worker,
-                 on: bool = True, changed: Callable[[], None] = lambda: None):
+                 on: bool = True, changed: Callable[[], None] = lambda: None,
+                 vectors_changed: Callable[[], None] = lambda: None):
         self.store = store
         self.gallery = gallery
         self.models = models
         self.worker = worker
         #: Called when there is something new for the database snapshot.
         self.changed = changed
+        #: Called when vectors were stored or deleted: they are backed up apart.
+        self.vectors_changed = vectors_changed
         self.lacking = missing_packages() if on else []
         self.available = on and not self.lacking
         self.scanner = VectorScanner(self)
@@ -230,6 +233,37 @@ class VisionSearch:
         self.changed()
         self.nudge(drive, 0)
 
+    def auto(self, drive: Drive) -> bool:
+        """Whether new files are looked at by themselves, not only when asked for."""
+        row = self.store.conn.execute("SELECT auto FROM vision_drives WHERE drive_id = ?", (drive.id,)).fetchone()
+        return row is None or bool(row["auto"])
+
+    def set_auto(self, drive: Drive, auto: bool) -> None:
+        """Turning it on also looks at what came meanwhile; off lets work under way finish."""
+        self._check()
+        if not self.enabled(drive):
+            raise Conflict("searching by content is off in this drive")
+        with self.store.conn:
+            self.store.conn.execute("UPDATE vision_drives SET auto = ? WHERE drive_id = ?", (int(auto), drive.id))
+        self.changed()
+        if auto:
+            self.nudge(drive, 0)
+        elif (timer := self._nudged.pop(drive.id, None)) is not None:
+            timer.cancel()
+
+    def look_now(self, drive: Drive) -> None:
+        """Looks at whatever is still to be looked at, however new files are treated."""
+        self._check()
+        if not self.enabled(drive):
+            raise Conflict("searching by content is off in this drive")
+        self.scanner.resume(drive)
+        if (timer := self._nudged.pop(drive.id, None)) is not None:
+            timer.cancel()
+        if self.ready:
+            self._due(drive)
+        else:
+            self._waiting[drive.id] = drive
+
     def disable(self, drive: Drive) -> None:
         """Turns it off in the drive, and deletes every vector of its files."""
         self.cancel(drive)
@@ -238,6 +272,7 @@ class VisionSearch:
             self.store.conn.execute("DELETE FROM vectors WHERE node_id IN (SELECT id FROM nodes WHERE drive_id = ?)",
                                     (drive.id,))
         self.changed()
+        self.vectors_changed()
 
     def cancel(self, drive: Drive) -> None:
         """Stops all work on the drive, for when it is turned off there or deleted."""
@@ -282,9 +317,9 @@ class VisionSearch:
 
     def drive_status(self, drive: Drive) -> dict:
         if not self.enabled(drive):
-            return {"enabled": False, "job": None, "task": None, "total": len(self.gallery.items(drive)), "missing": 0, "blank": 0}
+            return {"enabled": False, "auto": True, "job": None, "task": None, "total": len(self.gallery.items(drive)), "missing": 0, "blank": 0}
         missing, blank, total = self._survey(drive)
-        return {"enabled": True, "job": self.scanner.status(drive), "task": f"vision:{drive.id}", "total": total, "missing": len(missing),
+        return {"enabled": True, "auto": self.auto(drive), "job": self.scanner.status(drive), "task": f"vision:{drive.id}", "total": total, "missing": len(missing),
                 "blank": len(blank)}
 
     def debug_details(self, drive: Drive, node_id: str) -> dict | None:
@@ -325,8 +360,9 @@ class VisionSearch:
         self.nudge(drive)
 
     def nudge(self, drive: Drive, delay: float = NUDGE) -> None:
-        """Something may be new in the drive: it is looked at `delay` seconds from now."""
-        if not self.available or not self.enabled(drive):
+        """Something may be new in the drive: it is looked at `delay` seconds from
+        now, unless new files wait to be asked for there. 0: it was asked for."""
+        if not self.available or not self.enabled(drive) or (delay and not self.auto(drive)):
             return
         if not self.ready:
             self._waiting[drive.id] = drive
@@ -433,7 +469,7 @@ class VisionSearch:
             if opened is not None and opened.model == model:
                 opened.files[node_id] = fresh
                 opened.matrix = None
-        self.changed()
+        self.vectors_changed()
         return True
 
     # --- searching ---------------------------------------------------------------

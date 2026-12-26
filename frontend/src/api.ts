@@ -254,7 +254,7 @@ export type DebugTransfer = {
   size: number;
   done: number;
   what: {
-    kind: "chunk" | "pack" | "rewrite" | "rewrite pack" | "combine" | "thumbnails" | "snapshot" | "snapshot part";
+    kind: "chunk" | "pack" | "rewrite" | "rewrite pack" | "combine" | "thumbnails" | "snapshot" | "snapshot part" | "vectors part";
     node?: string;
     nodes?: string[];
     idx?: number;
@@ -277,6 +277,7 @@ export type DebugUpload = {
   id: string; size: number; stored: number; chunk: number; chunks: number; ahead: number; phase: string; idle: number;
   wait: { reason: string; retry_in: number; attempt: number; attempts: number } | null;
 };
+type DebugBackup = { due_in: number | null; error: { at: number; why: string } | null };
 /** Everything going on in the server right now. TGDRIVE_DEBUG only. */
 export type DebugActivity = {
   now: number;
@@ -306,9 +307,12 @@ export type DebugActivity = {
     conflict: boolean;
     /** `parts`: messages it took (more than one when it is bigger than a message holds). */
     snapshot: { at: number; raw: number; bytes: number; parts: number; pack_seconds: number; send_seconds: number } | null;
+    /** The last backup of what photos are searched by, kept apart from the snapshot. */
+    vectors: { at: number; bytes: number; parts: number } | null;
     uploads: DebugUpload[];
   };
-  backup: { due_in: number | null; error: { at: number; why: string } | null };
+  backup: DebugBackup;
+  vector_backup: DebugBackup;
   jobs: {
     imports: Record<string, number>;
     torrents: Record<string, number>;
@@ -384,8 +388,9 @@ export type MusicSettings = {
 /** Reading songs' tags on the server, in the background. Same shape as ReformatJob. */
 export type ScanJob = ReformatJob;
 /** Searching a drive's photos by content: of `total` photos and videos, `missing` are still to be
- * looked at and `blank` have no picture to look at. `task` is the job's id among the tasks. */
-export type DriveVision = { enabled: boolean; job: ScanJob | null; task: string | null; total: number; missing: number; blank: number };
+ * looked at and `blank` have no picture to look at. `auto`: new ones are looked at by themselves,
+ * rather than when asked for (lookNow). `task` is the job's id among the tasks. */
+export type DriveVision = { enabled: boolean; auto: boolean; job: ScanJob | null; task: string | null; total: number; missing: number; blank: number };
 /** Finding faces on this server. */
 export type Faces = { available: boolean; lacking: string[]; ready: boolean; model: VisionModel };
 /** Faces in a drive's photos: as DriveVision, for the look at thumbnails; `photos` are those a `full`
@@ -1014,6 +1019,11 @@ export const api = {
   /** Turning it off deletes what was made of the drive's files. */
   setDriveVision: (drive: string, enabled: boolean) => request<DriveVision>("PUT", `${drivePath(drive)}/vision`, { enabled }),
   makeVisionPreviews: (drive: string) => request<{ queued: number }>("POST", `${drivePath(drive)}/vision/previews`),
+  setVisionAuto: (drive: string, auto: boolean) => request<DriveVision>("PATCH", `${drivePath(drive)}/vision`, { auto }),
+  /** Looks at all that is still to be, whether or not new files are looked at by themselves. */
+  lookAtPhotos: (drive: string) => request<DriveVision>("POST", `${drivePath(drive)}/vision/look`),
+  setFacesAuto: (drive: string, auto: boolean) => request<DriveFaces>("PATCH", `${drivePath(drive)}/faces`, { auto }),
+  lookForFaces: (drive: string) => request<DriveFaces>("POST", `${drivePath(drive)}/faces/look`),
   faces: () => request<Faces>("GET", "/faces"),
   downloadFacesModel: () => request<Faces>("PUT", "/faces"),
   driveFaces: (drive: string) => request<DriveFaces>("GET", `${drivePath(drive)}/faces`),

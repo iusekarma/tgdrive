@@ -1,6 +1,7 @@
 import { Pause, Play } from "lucide-react";
 
 import { api, type Task, type TaskActionName } from "../api";
+import { Rows } from "../components/more";
 import { Page, Topbar } from "../components/shell";
 import { Button, ErrorNote } from "../components/ui";
 import { isStopped, Offer, TaskRow, useTaskActions, useTasks } from "../components/work";
@@ -80,9 +81,7 @@ function Section({
         <p className="text-sm text-muted">{empty}</p>
       ) : (
         <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface">
-          {tasks.map((t) => (
-            <TaskRow key={t.id} task={t} busy={busy} onAct={(a) => void act(t, a)} />
-          ))}
+          <Rows items={tasks} row={(t) => <TaskRow key={t.id} task={t} busy={busy} onAct={(a) => void act(t, a)} />} />
         </ul>
       )}
     </section>

@@ -187,6 +187,16 @@ class People:
         row = self.conn.execute("SELECT folders FROM face_drives WHERE drive_id = ?", (drive.id,)).fetchone()
         return None if row is None or row["folders"] is None else json.loads(row["folders"])
 
+    def auto(self, drive: Drive) -> bool:
+        """Whether new files are looked through by themselves, not only when asked for."""
+        row = self.conn.execute("SELECT auto FROM face_drives WHERE drive_id = ?", (drive.id,)).fetchone()
+        return row is None or bool(row["auto"])
+
+    def set_auto(self, drive: Drive, auto: bool) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE face_drives SET auto = ? WHERE drive_id = ?", (int(auto), drive.id))
+        self.store.on_change()
+
     def looks_in(self, drive: Drive, node_id: str) -> bool:
         """Whether the file is in a folder looked through, at any depth."""
         folders = self.folders(drive)

@@ -47,6 +47,10 @@ class BackupScheduler:
             return None
         return max(0.0, self._due - asyncio.get_running_loop().time())
 
+    def debug_stats(self) -> dict:
+        error = self.last_error
+        return {"due_in": self.due_in, "error": None if error is None else {"at": error[0], "why": error[1]}}
+
     def mark_dirty(self, delay: float | None = None) -> None:
         self._on_change()
         self._schedule(delay)
@@ -97,15 +101,15 @@ class BackupScheduler:
             finally:
                 self.running = False
 
-    async def stop(self) -> None:
-        """Stop the loop and flush any change that has not been snapshotted."""
+    async def stop(self, flush: bool = True) -> None:
+        """Stop the loop and, with `flush`, snapshot any change that has not been."""
         if self._task:
             self._task.cancel()
             try:
                 await self._task
             except asyncio.CancelledError:
                 pass
-        if self._due is not None:
+        if flush and self._due is not None:
             try:
                 await self._backup()
                 self._due = None

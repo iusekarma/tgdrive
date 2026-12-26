@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
 import time
 import uuid
 from collections import Counter, OrderedDict
@@ -203,6 +204,20 @@ class Watcher(Protocol):
     async def result(self) -> Learned | None: ...
 
 
+class LiveVideo(Protocol):
+    """Makes a video's previews while it is read (livesheets.Live). Neither method raises."""
+    async def feed(self, start: int, data: bytes) -> None: ...
+    def close(self) -> None: ...
+
+
+class LiveVideos(Protocol):
+    """See Storage.live_video, and livesheets.LiveSheets."""
+    def start(self, name: str, size: int, fetch: Callable[[int, int], AsyncIterator[bytes]],
+              patience: float) -> LiveVideo | None: ...
+    def settle(self, live: LiveVideo, drive: Drive, node_id: str) -> None: ...
+    async def rewritten(self, drive: Drive, within: float) -> None: ...
+
+
 class _ContentHash:
     """Hashes a file as its chunks are stored (nodes.content_hash). Chunks are
     hashed in order in worker threads, alongside their sending. Never raises:
@@ -246,6 +261,8 @@ class _ContentHash:
 
 #: A stored file being read is studied in pieces of this size.
 STUDY_BLOCK = 1024 * 1024
+#: Seconds a rewrite may be held up by one video's previews (see livesheets.py): nobody waits for it.
+PATIENCE_REWRITE = 600.0
 
 
 class _Study:
@@ -255,7 +272,8 @@ class _Study:
     that stops early leaves nothing."""
 
     def __init__(self, store: Storage, drive: Drive, node_id: str, size: int,
-                 hasher: _ContentHash | None, watcher: Watcher | None):
+                 hasher: _ContentHash | None, watcher: Watcher | None, live: LiveVideo | None = None):
+        self._live = live
         self.store, self.drive, self.node_id, self.size = store, drive, node_id, size
         self._hasher, self._watcher = hasher, watcher
         self._buf = bytearray()
@@ -273,6 +291,10 @@ class _Study:
             await self.feed(self._read - len(data), data, final)
 
     async def feed(self, start: int, data: bytes, final: bool) -> None:
+        if self._live is not None:
+            await self._live.feed(start, data)
+            if final:
+                self.store.live_video.settle(self._live, self.drive, self.node_id)
         if self._watcher is not None:
             self._watcher.feed(start, data, final)
         if self._hasher is not None:
@@ -283,6 +305,14 @@ class _Study:
             self._saving = asyncio.create_task(self._save())
             self.store._background.add(self._saving)
             self._saving.add_done_callback(self.store._background.discard)
+
+    def close(self) -> None:
+        """The read is over, perhaps before its end."""
+        if self._live is not None:
+            self._live.close()
+            peeked = self.store._peeked
+            for message in [m for m, (node_id, _) in peeked.items() if node_id == self.node_id]:
+                del peeked[message]
 
     async def saved(self) -> None:
         if self._saving is not None:
@@ -398,6 +428,8 @@ PIECE = 1024 * 1024
 REFORMAT_WAITING = 32
 REFORMAT_HELD = 2
 
+#: Old chunks kept from `peek` for their rewrite: a video's index can be over two.
+PEEKED_KEPT = 4
 #: Small files put together in one message when rewritten: at most this many,
 #: so a group of tiny ones doesn't take minutes to fetch, and this many
 #: fetched at once.
@@ -702,6 +734,10 @@ class Storage:
         #: photo itself) -> one, or None. While this is unset, reads teach
         #: nothing, hashes included (see study).
         self.watch_stored: Callable[[str, int, dict, bool, bool], Watcher | None] | None = None
+        #: Makes previews of videos read whole in the background (see study), if anything does.
+        self.live_video: LiveVideos | None = None
+        #: Chunks `peek` had to fetch whole, for the rewrite that will want them.
+        self._peeked: dict[tuple[str, int], tuple[str, bytes]] = {}
         #: Whether a photo about to be read whole, or stored, is wanted for more
         #: than its details; it is then given to `on_photo` once it is here.
         #: `photo_room` waits until it has room for another: what is
@@ -768,6 +804,7 @@ class Storage:
         self._thumb_pack_fetches: dict[tuple[str, int], asyncio.Lock] = {}
         #: The last snapshot stored, for the debug panel: when, how big, how long it took.
         self.last_snapshot: dict | None = None
+        self._vector_changes = 0   # counts them, to see whether any came while their backup was sent
 
     async def _kdf(self, fn, *args):
         async with self._kdf_gate:
@@ -1718,10 +1755,12 @@ class Storage:
             await self._purge(node_id)
         return len(stale)
 
-    def study(self, drive: Drive, node_id: str) -> _Study | None:
+    def study(self, drive: Drive, node_id: str, previews: float = 0) -> _Study | None:
         """For anything about to read all of a file: feed it what is read, and
         whatever isn't known of the file yet is learned and saved from it.
-        None when there is nothing to learn. download() does this by itself."""
+        None when there is nothing to learn. download() does this by itself.
+        With `previews`, a video without them gets them too, and may hold the
+        read up for that many seconds in all; `close` it when the read is over."""
         if self.watch_stored is None:
             return None
         try:
@@ -1734,12 +1773,41 @@ class Storage:
                            and not self.has_thumbnail(node_id))
             watcher = self.watch_stored(name, node["size"], self.info(drive, node_id), wants_thumb,
                                         self.wants_photo(drive, node_id))
+            live = None
+            if previews and self.live_video is not None and not self.has_sheet(node_id):
+                live = self.live_video.start(name, node["size"], lambda a, b: self.peek(drive, node_id, a, b), previews)
         except Exception:   # the read itself matters more
             log.warning("could not look at what is known of %s", node_id, exc_info=True)
             return None
-        if hasher is None and watcher is None:
+        if hasher is None and watcher is None and live is None:
             return None
-        return _Study(self, drive, node_id, node["size"], hasher, watcher)
+        return _Study(self, drive, node_id, node["size"], hasher, watcher, live)
+
+    async def peek(self, drive: Drive, node_id: str, start: int, end: int) -> AsyncIterator[bytes]:
+        """Bytes [start, end) for a preview of a file being rewritten. Unlike
+        with download(), an old chunk read here isn't rewritten for it, which
+        would take it from the rewrite; it is kept for fetch_legacy."""
+        size = self._node(drive, node_id)["chunk_size"]
+        while start < end:
+            idx = start // size
+            stop = min(end, (idx + 1) * size)
+            row = self._chunk_row(node_id, idx)
+            if row is None or row["format"] != 1 or row["pack_offset"] is not None:
+                async with contextlib.aclosing(self._download(drive, node_id, start, stop)) as pieces:
+                    async for piece in pieces:
+                        yield piece
+            else:
+                fetched = await self.fetch_legacy("chunk", (node_id, idx))
+                if fetched is None:
+                    raise StorageError("could not read the chunk")
+                self._peeked[fetched[0]] = (node_id, fetched[1])
+                while len(self._peeked) > PEEKED_KEPT:
+                    del self._peeked[next(iter(self._peeked))]
+                final = (idx + 1) * size >= self._node(drive, node_id)["size"]
+                data = await asyncio.to_thread(
+                    crypto.decrypt_chunk, self._file_key(drive, node_id), node_id, idx, final, fetched[1])
+                yield data[start - idx * size:stop - idx * size]
+            start = stop
 
     def is_hashed(self, drive: Drive, node_id: str) -> bool:
         return self._node(drive, node_id)["content_hash"] is not None
@@ -2742,6 +2810,7 @@ class Storage:
             "unsaved": self._unsaved,
             "conflict": self.conflict is not None,
             "snapshot": self.last_snapshot,
+            "vectors": self.vector_backup_stats(),
             "uploads": [{"id": node_id, "size": st.size, "stored": st.stored, "chunk": st.next_idx,
                          "chunks": st.chunks, "ahead": len(st.ahead), "phase": st.phase, "idle": now - st.touched,
                          "wait": None if st.wait is None else {"reason": st.wait.reason, "retry_in": st.retry_in,
@@ -2813,6 +2882,8 @@ class Storage:
                     return None
             blob_ref = BlobRef(row["chat_id"], row["message_id"], row["file_id"])
             blob = self._cached_blob((blob_ref.chat_id, blob_ref.message_id, 0)) if kind == "chunk" else None
+            if blob is None and (blob_ref.chat_id, blob_ref.message_id) in self._peeked:
+                blob = self._peeked[blob_ref.chat_id, blob_ref.message_id][1]
             if blob is None:
                 blob = await self.transport.get(blob_ref)
             return (row["chat_id"], row["message_id"]), blob
@@ -2865,7 +2936,7 @@ class Storage:
                     log.error("file %s failed its integrity check; left as it is", node_id)
                     failed += 1
                     continue
-                study = self.study(drive, node_id) if drive is not None else None
+                study = self.study(drive, node_id, PATIENCE_REWRITE) if drive is not None else None
                 if study is not None:
                     await study.feed(0, data, True)
                 sealed = await asyncio.to_thread(crypto.encrypt_segments, key, node_id, 0, True, data)
@@ -2995,6 +3066,7 @@ class Storage:
             if not swapped:   # deleted while it was sent
                 await self.discard([ref])
                 return False
+            self._peeked.pop(old, None)
             self._note_replaced(old, {"kind": "chunk", "nodes": [node_id], "idx": row["idx"]})
             cached = (*old, 0) in self._blobs
             self._forget_blobs({old})
@@ -3069,7 +3141,7 @@ class Storage:
                                   r["node_id"], *pack)
                         failed += 1
                     else:
-                        study = self.study(drive, r["node_id"]) if drive is not None else None
+                        study = self.study(drive, r["node_id"], PATIENCE_REWRITE) if drive is not None else None
                         if study is not None:   # a packed file is all in its one chunk
                             await study.feed(0, data, final)
                         sealed = await asyncio.to_thread(
@@ -3913,18 +3985,22 @@ class Storage:
             await self.flush_packs()
         except Exception:
             log.warning("small files not sent yet are left out of this snapshot", exc_info=True)
-        # Messages retired before the snapshot is taken aren't in it; with
-        # no await between the two, none can slip in unseen.
-        retired_upto = self.conn.execute("SELECT MAX(id) FROM retired").fetchone()[0]
-        covered = self._unsaved   # changes noted from here on aren't in this snapshot
-        began = time.monotonic()
-        raw = db.snapshot_raw(self.conn)   # the copy is taken here, before any await
-        # Compressing (and with a passphrase, Argon2id) takes seconds on a big
-        # database: off the event loop, so streams and uploads don't stall.
-        passphrase = self.backup_passphrase
-        blob = await asyncio.to_thread(lambda: crypto.seal_snapshot(db.compress_snapshot(raw), passphrase))
-        raw_size = len(raw)
-        del raw
+        with tempfile.TemporaryDirectory() as tmp:
+            # Messages retired before the snapshot is taken aren't in it; with
+            # no await between the two, none can slip in unseen.
+            retired_upto = self.conn.execute("SELECT MAX(id) FROM retired").fetchone()[0]
+            covered = self._unsaved   # changes noted from here on aren't in this snapshot
+            began = time.monotonic()
+            copy = os.path.join(tmp, "snapshot.db")
+            db.snapshot_copy(self.conn, copy)   # taken here, before any await
+            passphrase = self.backup_passphrase
+
+            def pack() -> tuple[bytes, int]:
+                raw = db.snapshot_trim(copy)
+                return crypto.seal_snapshot(db.compress_snapshot(raw), passphrase), len(raw)
+            # Compressing (and with a passphrase, Argon2id) takes seconds on a big
+            # database: off the event loop, so streams and uploads don't stall.
+            blob, raw_size = await asyncio.to_thread(pack)
         packed = time.monotonic()
         parts = await self._send_snapshot_parts(blob)
         sid = await self.transport.put_snapshot(
@@ -3936,6 +4012,91 @@ class Storage:
         self.conflict = None
         if retired_upto is not None:
             await self._delete_retired(retired_upto)
+        return len(blob)
+
+    # --- the vectors' own backup
+
+    # What photos are searched by is most of the database, hardly compresses
+    # and can be made again, so it isn't sent with every snapshot. It has a
+    # backup of its own, in ordinary messages the database points at
+    # (vector_parts): a snapshot carries that list in place of the vectors.
+
+    def note_vectors(self) -> None:
+        """Call on every change to the vectors (their BackupScheduler does).
+        Kept in the database, so that a restart knows of it."""
+        self._vector_changes += 1
+        with self.conn:
+            self.conn.execute("INSERT INTO vector_backup (id, changed_at) VALUES (1, ?) ON CONFLICT (id) DO UPDATE "
+                              "SET changed_at = excluded.changed_at WHERE changed_at IS NULL", (int(time.time()),))
+
+    def vectors_changed_at(self) -> float | None:
+        """When the first change to the vectors that isn't in their backup was
+        made; None if there is none. Vectors never backed up count as changed now."""
+        row = self.conn.execute("SELECT changed_at FROM vector_backup WHERE id = 1").fetchone()
+        if row is not None and row["changed_at"] is not None:
+            return row["changed_at"]
+        if self._vector_part_count() == 0 and self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
+            return time.time()
+        return None
+
+    def _vector_part_count(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM vector_parts WHERE live = 1").fetchone()[0]
+
+    def vector_backup_stats(self) -> dict | None:
+        """The last backup of the vectors, for the debug panel."""
+        row = self.conn.execute("SELECT stored_at, size FROM vector_backup WHERE id = 1").fetchone()
+        parts = self._vector_part_count()
+        return {"at": row["stored_at"], "bytes": row["size"], "parts": parts} if row is not None and parts else None
+
+    def _retire_vector_parts(self, live: int) -> None:
+        """Within a transaction: those messages are deleted once a snapshot
+        that doesn't point at them is up."""
+        self.conn.execute("INSERT INTO retired (chat_id, message_id, file_id) "
+                          "SELECT chat_id, message_id, file_id FROM vector_parts WHERE live = ? ORDER BY id", (live,))
+        self.conn.execute("DELETE FROM vector_parts WHERE live = ?", (live,))
+
+    async def backup_vectors(self, force: bool = False) -> int:
+        """Stores the vectors in the channel, in place of the ones there, and
+        asks for a snapshot, without which a restore wouldn't find them. The
+        old ones stay until then. Refuses as backup() does. Returns the size,
+        0 if there are no vectors."""
+        if not force:
+            conflict = await self.snapshot_conflict()
+            if conflict:
+                raise conflict
+        with self.conn:
+            self._retire_vector_parts(live=0)   # of one that failed halfway
+        covered = self._vector_changes
+        path = self.conn.execute("PRAGMA database_list").fetchone()["file"]
+        passphrase = self.backup_passphrase
+
+        def pack() -> tuple[bytes, str]:
+            raw = db.vectors_raw(path)
+            blob = b"" if raw is None else crypto.seal_snapshot(db.compress_snapshot(raw), passphrase)
+            return blob, hashlib.sha256(blob).hexdigest()
+        blob, digest = await asyncio.to_thread(pack)
+        limit = self.transport.max_blob_size
+        count = -(-len(blob) // limit)
+        sent = []
+        for i in range(count):
+            piece = blob[i * limit:(i + 1) * limit]
+            with labelled(kind="vectors part", part=i + 1, parts=count), prioritized(BACKGROUND):
+                ref = await self.transport.put(piece)
+            with self.conn:
+                sent.append(self.conn.execute(
+                    "INSERT INTO vector_parts (chat_id, message_id, file_id, size) VALUES (?, ?, ?, ?)",
+                    (ref.chat_id, ref.message_id, ref.file_id, len(piece))).lastrowid)
+        now = int(time.time())
+        with self.conn:
+            self._retire_vector_parts(live=1)
+            for part in sent:
+                if self.conn.execute("UPDATE vector_parts SET live = 1 WHERE id = ?", (part,)).rowcount != 1:
+                    # Another process on this database took them for leftovers.
+                    raise StorageError("the vectors' backup was interrupted by another one")
+            self.conn.execute(
+                "INSERT OR REPLACE INTO vector_backup (id, changed_at, stored_at, size, sha256) VALUES (1, ?, ?, ?, ?)",
+                (None if self._vector_changes == covered else now, now, len(blob), digest))
+        self.on_change()
         return len(blob)
 
 
@@ -3998,6 +4159,33 @@ async def restore_database(transport: Transport, db_path: str,
         finally:
             conn.close()
     write_snapshot_mark(snapshot_mark, sid)
+    try:
+        await _restore_vectors(transport, db_path, backup_passphrase)
+    except Exception:
+        # Everything else is there, and these can be made again.
+        log.warning("could not restore what photos are searched by; it will be made again", exc_info=True)
+
+
+async def _restore_vectors(transport: Transport, db_path: str, passphrase: str | None) -> None:
+    """Puts the vectors back that the restored snapshot only points at."""
+    conn = sqlite3.connect(db_path)
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'vector_parts'").fetchone():
+            return   # from before they were kept apart: they are in the snapshot
+        parts = conn.execute("SELECT chat_id, message_id, file_id FROM vector_parts "
+                             "WHERE live = 1 ORDER BY id").fetchall()
+        saved = conn.execute("SELECT sha256 FROM vector_backup WHERE id = 1").fetchone()
+    finally:
+        conn.close()
+    if not parts:
+        return
+    blob = b"".join([await transport.get(BlobRef(*p)) for p in parts])
+    if saved is None or hashlib.sha256(blob).hexdigest() != saved[0]:
+        raise StorageError("the vectors' backup is damaged")
+
+    def merge() -> int:
+        return db.merge_vectors(db_path, crypto.open_snapshot(blob, passphrase))
+    log.info("restored what %d photos and videos are searched by", await asyncio.to_thread(merge))
 
 
 async def catch_up(transport: Transport, db_path: str, backup_passphrase: str | None,

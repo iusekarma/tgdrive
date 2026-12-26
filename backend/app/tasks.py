@@ -46,9 +46,13 @@ class TaskError(StorageError):
     """An action the task doesn't take, or no longer can."""
 
 
+def _due_note(seconds: float) -> str:
+    return f"In {round(seconds / 60)} min" if seconds >= 120 else f"In {max(1, round(seconds))} s"
+
+
 class Tasks:
     def __init__(self, store: Storage, uploads: UploadQueue, imports, torrents, reformat, scanner,
-                 sheets=None, backup=None, dates=None, hashes=None, vision=None, faces=None):
+                 sheets=None, backup=None, dates=None, hashes=None, vision=None, faces=None, vector_backup=None):
         self.store = store
         self.uploads = uploads
         self.imports = imports
@@ -57,6 +61,7 @@ class Tasks:
         self.scanner = scanner
         self.sheets = sheets
         self.backup = backup
+        self.vector_backup = vector_backup
         #: Reading photos' and videos' dates (photodates.DateScanner).
         self.dates = dates
         #: Hashing files from before uploads were (hashing.HashScanner).
@@ -161,12 +166,16 @@ class Tasks:
             add(None, {"id": "thumbs", "kind": "thumbs", "name": "Thumbnails waiting to be sent",
                        "state": "held" if self.held else "queued", "actions": [],
                        "progress": {"done": 0, "total": waiting["thumbs"], "unit": "thumbnails"}})
-        if self.backup is not None and (self.backup.running or self.backup.dirty or self.backup.last_error):
-            due = self.backup.due_in
-            error = self.backup.last_error[1] if self.backup.last_error else None
-            add(None, {"id": "backup", "kind": "backup", "name": "Saving the database to the channel",
-                       "state": "running" if self.backup.running else "waiting" if error else "queued",
-                       "note": None if self.backup.running or due is None else f"In {max(1, round(due))} s",
+        for task_id, name, backup in (
+                ("backup", "Saving the database to the channel", self.backup),
+                ("backup:vectors", "Saving what photos are searched by to the channel", self.vector_backup)):
+            if backup is None or not (backup.running or backup.dirty or backup.last_error):
+                continue
+            due = backup.due_in
+            error = backup.last_error[1] if backup.last_error else None
+            add(None, {"id": task_id, "kind": "backup", "name": name,
+                       "state": "running" if backup.running else "waiting" if error else "queued",
+                       "note": None if backup.running or due is None else _due_note(due),
                        "error": error, "actions": []})
         order = {"running": 0, "waiting": 1, "queued": 2, "held": 3, "paused": 4, "error": 5, "cancelled": 6,
                  "done": 7}

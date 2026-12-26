@@ -26,7 +26,7 @@ export function useContentSearch(drive: string) {
     queryKey: driveVisionKey(drive),
     queryFn: () => api.driveVision(drive),
     enabled: server.data?.available === true,
-    refetchInterval: (q) => (working(q.state.data) ? 2000 : q.state.data?.enabled && q.state.data.missing > 0 ? 5000 : false),
+    refetchInterval: (q) => (working(q.state.data) ? 2000 : q.state.data?.enabled && q.state.data.auto && q.state.data.missing > 0 ? 5000 : false),
   });
   const ready = server.data?.ready === true && here.data?.enabled === true;
   // What a search finds changes as files are looked at: refreshed once that is done, or the model has come.
@@ -93,6 +93,8 @@ export function ContentSearchDialog({ drive, onClose }: { drive: string; onClose
   const chosen = server?.models.find((m) => m.id === choice);
   const spare = server?.models.filter((m) => m.installed && m.id !== server.model) ?? [];
   const job = here?.job;
+  // New files wait to be asked for, and nothing is at them.
+  const waiting = here !== undefined && !here.auto && here.missing > 0 && (!job || job.state === "done");
 
   const start = () =>
     run(async () => {
@@ -191,9 +193,14 @@ export function ContentSearchDialog({ drive, onClose }: { drive: string; onClose
                 <div className="mt-2">
                   <Progress done={here.total - here.missing - here.blank} total={here.total - here.blank} label="Looked at" />
                   <p className="mt-2 text-[13px] text-muted">
-                    {job?.state === "paused" ? "Paused." : job?.wait ? `${waitText(job.wait)}.` : "The rest are being looked at. You can close this."}
+                    {job?.state === "paused" ? "Paused." : job?.wait ? `${waitText(job.wait)}.` : waiting ? "The rest wait until you have them looked at." : "The rest are being looked at. You can close this."}
                   </p>
                 </div>
+              )}
+              {waiting && (
+                <Button size="sm" className="mt-2" disabled={busy} onClick={() => void run(async () => void setHere(await api.lookAtPhotos(drive)))}>
+                  Look now
+                </Button>
               )}
               {job?.error && <ErrorNote>{job.error}</ErrorNote>}
               {job?.state === "paused" && (

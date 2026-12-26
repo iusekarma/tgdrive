@@ -104,6 +104,9 @@ async def run(args: argparse.Namespace) -> None:
             await store.backup()
             return
         if args.cmd == "backup":
+            # The snapshot last: it is what points at the vectors.
+            if store.vectors_changed_at() is not None:
+                print(f"photo search data stored ({await store.backup_vectors(force=args.force)} bytes)")
             print(f"snapshot stored ({await store.backup(force=args.force)} bytes)")
             return
         if args.cmd == "reset-master-password":

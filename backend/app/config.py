@@ -22,8 +22,9 @@ class Config:
     local_dir: str
     backup_passphrase: str | None
     chunk_size: int = 16 * 1024 * 1024
-    backup_debounce: float = 30.0
+    backup_debounce: float = 300.0
     music_backup_debounce: float = 900.0   # listening history waits longer: a snapshot per song is too many
+    vector_backup_debounce: float = 1800.0   # what photos are searched by: big, and can be made again
     session_idle: float = 1800.0        # seconds; infinite: never locks on its own
     cookie_secure: bool = False
     admin_password: str | None = None
@@ -81,8 +82,9 @@ class Config:
             local_dir=os.environ.get("TGDRIVE_LOCAL_DIR", "./data/blobs"),
             backup_passphrase=os.environ.get("TGDRIVE_BACKUP_PASSPHRASE") or None,
             chunk_size=int(os.environ.get("TGDRIVE_CHUNK_SIZE", 16 * 1024 * 1024)),
-            backup_debounce=float(os.environ.get("TGDRIVE_BACKUP_DEBOUNCE_SECONDS", "30")),
+            backup_debounce=float(os.environ.get("TGDRIVE_BACKUP_DEBOUNCE_SECONDS", "300")),
             music_backup_debounce=float(os.environ.get("TGDRIVE_MUSIC_BACKUP_DEBOUNCE_SECONDS", "900")),
+            vector_backup_debounce=float(os.environ.get("TGDRIVE_VECTOR_BACKUP_DEBOUNCE_SECONDS", "1800")),
             session_idle=_idle_seconds(os.environ.get("TGDRIVE_SESSION_IDLE_MINUTES") or "30"),
             cookie_secure=os.environ.get("TGDRIVE_COOKIE_SECURE", "false").lower() in ("1", "true", "yes"),
             admin_password=os.environ.get("TGDRIVE_ADMIN_PASSWORD") or None,

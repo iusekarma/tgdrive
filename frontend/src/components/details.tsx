@@ -106,7 +106,9 @@ function useRewrite(drive: string, items: Entry[]) {
   });
   const running = watching && jobActive(job.data?.job);
   useEffect(() => {
-    if (watching && !running) void queryClient.invalidateQueries({ queryKey: ["chunks", drive] });
+    if (!watching || running) return;
+    void queryClient.invalidateQueries({ queryKey: ["chunks", drive] });
+    void queryClient.invalidateQueries({ queryKey: ["info", drive] });   // videos got their previews from it
   }, [watching, running, drive, queryClient]);
   const { busy, error, run } = useSubmit();
   const start = () =>

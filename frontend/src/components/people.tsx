@@ -43,6 +43,11 @@ export function usePeopleHere(): boolean {
   return faces !== undefined && (faces.available || faces.lacking.length > 0);
 }
 
+/** Whether there are files to look through that wait to be asked for. */
+export const facesWaiting = (d: DriveFaces | undefined) =>
+  !!d && d.enabled && !d.auto && (d.missing > 0 || (d.full && d.photos.files > 0)) &&
+  [d.job, d.full_job].every((j) => !j || j.state === "done");
+
 /** Finding faces: on this server, and in the drive. Kept up to date while the
  * model downloads, or photos are looked at. */
 export function useFaces(drive: string) {
@@ -56,7 +61,7 @@ export function useFaces(drive: string) {
     queryKey: driveFacesKey(drive),
     queryFn: () => api.driveFaces(drive),
     enabled: server.data?.available === true,
-    refetchInterval: (q) => (working(q.state.data) ? 2000 : q.state.data?.enabled && q.state.data.missing > 0 ? 5000 : false),
+    refetchInterval: (q) => (working(q.state.data) ? 2000 : q.state.data?.enabled && q.state.data.auto && q.state.data.missing > 0 ? 5000 : false),
   });
   // Who is who changes when faces were grouped, and nothing else tells.
   const state = here.data && `${here.data.people}:${here.data.grouping}:${server.data?.ready}`;
@@ -154,6 +159,7 @@ export function FacesDialog({ drive, folder: opened, onClose }: {
   const setHere = (v: DriveFaces) => queryClient.setQueryData(driveFacesKey(drive), v);
   const full = picked ?? here?.full ?? false;
   const model = server?.model;
+  const waiting = facesWaiting(here);
   // undefined: as it is now.
   const [pickedFolders, setPickedFolders] = useState<string[] | null | undefined>();
   const [adding, setAdding] = useState(opened);
@@ -304,18 +310,26 @@ export function FacesDialog({ drive, folder: opened, onClose }: {
             </div>
           ) : (
             <>
-              {here.missing > 0 && (
+              {waiting && (
+                <div>
+                  <p>{countText(Math.max(here.missing, here.full ? here.photos.files : 0))} still to look at. They wait until you ask.</p>
+                  <Button size="sm" className="mt-2" disabled={busy} onClick={() => void run(async () => void setHere(await api.lookForFaces(drive)))}>
+                    Look now
+                  </Button>
+                </div>
+              )}
+              {!waiting && here.missing > 0 && (
                 <Look label="Looking at thumbnails" job={here.job} busy={busy} onResume={resume(here.task)}
                   done={here.total - here.blank - here.missing} total={here.total - here.blank} />
               )}
-              {here.full && here.missing === 0 && here.photos.files > 0 && here.full_job && (
+              {!waiting && here.full && here.missing === 0 && here.photos.files > 0 && here.full_job && (
                 <Look label="Reading photos" job={here.full_job} busy={busy} onResume={resume(here.full_task)}
                   done={Math.max(0, here.full_job.total - here.photos.files)} total={Math.max(here.full_job.total, here.photos.files)} />
               )}
               <p className="text-muted">
                 Faces are in {countText(here.with_faces)} so far.
                 {here.grouping && " Those of the same person are being put together."}
-                {here.missing > 0 && " You can close this."}
+                {!waiting && here.missing > 0 && " You can close this."}
               </p>
               {here.folders !== null && here.total === 0 && <p>There are no photos or videos in the folders chosen, or they are in the trash.</p>}
               {here.unframed > 0 && (

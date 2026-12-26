@@ -32,6 +32,7 @@ import { useSavedFlag } from "../saved";
 import { sendSheets } from "../sheets";
 import { sendDetails } from "../thumbs";
 import { ModeDialog, RelinkDialog, usingLabel } from "./linkDialogs";
+import { Rows } from "./more";
 import { Button, Dialog, DialogActions, ICON_BUTTON } from "./ui";
 
 /** "interrupted": left unfinished on the server (e.g. by a closed tab) until its file is chosen again. */
@@ -1050,13 +1051,16 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
             onCancelAll={cancelAll}
             onDismiss={dismissAll}
           />
+          {/* Folded away, the rows aren't drawn at all: every bit of progress would redraw them. */}
           <div id="upload-list" hidden={minimized}>
-            {listed.length > 0 && (
-              <ul className="max-h-[min(16rem,40dvh)] overflow-y-auto">{listed.map(rowFor)}</ul>
+            {!minimized && listed.length > 0 && (
+              <ul className="max-h-[min(16rem,40dvh)] overflow-y-auto">
+                <Rows items={listed} row={rowFor} />
+              </ul>
             )}
-            {failures.length > 0 && (
+            {!minimized && failures.length > 0 && (
               <Failures count={failures.length} divided={listed.length > 0}>
-                {failures.map(rowFor)}
+                <Rows items={failures} row={rowFor} />
               </Failures>
             )}
           </div>
@@ -1113,7 +1117,7 @@ function Failures({ count, divided, children }: { count: number; divided: boolea
         hidden={!open}
         className="max-h-[min(12rem,30dvh)] overflow-y-auto border-t border-line"
       >
-        {children}
+        {open && children}
       </ul>
     </div>
   );

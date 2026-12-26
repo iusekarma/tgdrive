@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 import httpx
 
 from .jobstore import JobStore
+from .livesheets import LiveSheets
 from .storage import Drive, Entry, NotFound, Storage, StorageError, TransportUnavailable
 from .transport import IMPORT, Wait, on_wait, send_priority
 
@@ -51,6 +52,8 @@ MAX_TORRENT_FILE = 10 * 1024 * 1024
 DISK_SPARE = 256 * 1024 * 1024
 #: How often a torrent's progress is asked of aria2.
 POLL_SECONDS = 1.0
+#: How long a video's previews are waited for once it is stored.
+PREVIEW_WAIT = 60.0
 
 _MAGNET = re.compile(r"magnet:\?[^\s<>\"'`]+", re.IGNORECASE)
 _JOB_DIR = re.compile(r"^[0-9a-f]{16}$")
@@ -236,11 +239,14 @@ class Torrents:
 
     def __init__(self, store: Storage, aria2: Aria2 | None, staging: str,
                  on_done: Callable[[Drive, Entry, str], None] | None = None, retry_base: float = 2.0,
-                 poll: float = POLL_SECONDS, make_room: Callable[[str, int], int] | None = None):
+                 poll: float = POLL_SECONDS, make_room: Callable[[str, int], int] | None = None,
+                 live: LiveSheets | None = None):
         """`on_done(drive, entry, path)` is told of each file stored, while it
         is still at `path`: it may move it away. `make_room(folder, need)`
-        frees what disk space it can and returns how much there is."""
+        frees what disk space it can and returns how much there is. `live`
+        makes previews of videos while they are stored."""
         self.store = store
+        self.live = live
         self.aria2 = aria2
         self.staging = staging
         self.on_done = on_done
@@ -575,7 +581,15 @@ class Torrents:
                 for name in inner[:-1]:
                     parent = store.mkdir(drive, parent, name, exist_ok=True)
                 parts = inner
-            node_id = await self._store_one(job, os.path.join(folder, rel), parent, parts[-1], length)
+            path = os.path.join(folder, rel)
+            live = self.live.from_disk(parts[-1], length, path) if self.live is not None else None
+            try:
+                node_id = await self._store_one(job, path, parent, parts[-1], length)
+                if self.live is not None and live is not None:
+                    await self.live.keep(live, drive, node_id, PREVIEW_WAIT)   # else on_done has them made
+            finally:
+                if live is not None:
+                    live.close()
             job.stored_paths.add(rel)
             if not several:
                 job.entry_id = node_id

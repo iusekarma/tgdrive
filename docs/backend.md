@@ -50,6 +50,7 @@ flowchart TD
 - [backup.py](#backuppy)
 - [thumbs.py](#thumbspy)
 - [videosheets.py](#videosheetspy)
+- [livesheets.py](#livesheetspy)
 - [httprange.py](#httprangepy)
 - [sendfile.py](#sendfilepy)
 - [zipstream.py](#zipstreampy)
@@ -104,9 +105,13 @@ no I/O, so they are safe to run in worker threads. Explained in full in
   (`info_enc`, `trashed_at`, `content_hash`, the pack columns, `chunks.format`) are added in `connect`.
 - `snapshot(conn)`: `VACUUM INTO` a temporary file (a consistent, compacted
   copy taken while the database stays live) and gzips it (level 6). It is
-  `snapshot_raw` (the copy, quick, needs the connection) then
-  `compress_snapshot` (slow, needs nothing): `Storage.backup` runs the second
-  in a worker thread, so a big database doesn't stall the event loop.
+  `snapshot_copy` (quick, needs the connection), then `snapshot_trim` (takes
+  out what a snapshot leaves out, the vectors too once they have a backup of
+  their own) and `compress_snapshot` (slow, needing only the copy):
+  `Storage.backup` runs those two in a worker thread, so a big database
+  doesn't stall the event loop.
+- `vectors_raw(path)` and `merge_vectors(path, bytes)`: the `vectors` table
+  as a database of its own, and back into a restored one.
 - `restore(path, bytes, overwrite)`: un-gzips a snapshot to `path`, removing
   stale `-wal`/`-shm` files. Refuses to overwrite unless asked.
 
@@ -544,6 +549,20 @@ file chunks:
   runs. `read_snapshot` puts parts back together and checks them against
   the manifest; the restored database then gets the parts in its `retired`
   table, so its own next snapshot deletes them.
+- **The vectors' own backup.** What photos are searched by (`vectors`) is
+  most of a big database, hardly compresses and can be made again, so
+  `backup_vectors()` stores it apart, on a slower timer: sealed like a
+  snapshot (same passphrase), in ordinary messages listed in `vector_parts`.
+  Parts are listed with `live = 0` as they are sent; once all are, one
+  transaction makes them live and moves the ones they replace to `retired`.
+  Then it asks for a snapshot, and only once that is up are the old ones
+  deleted, so the pinned snapshot never points at messages that are gone.
+  Parts of one that failed halfway are retired by the next. A snapshot
+  leaves the vectors out only if it lists live parts, so until the first
+  such backup it still holds them. `restore_database` merges them in for
+  files that still exist, in drives still searched by content; if they are
+  missing or damaged (or sealed with an earlier passphrase) it only warns,
+  and they are made again. Faces stay in the snapshot: naming is done by hand.
 - **Two servers on one channel.** `snapshot_mark` (`Config.snapshot_mark`,
   `tgdrive.db.snapshot-id` next to the database) holds the id of the last
   snapshot this database stored or was restored from. Before storing one,
@@ -767,6 +786,14 @@ missing when a drive is opened. `nudge()` does so 45 s after something new: an
 upload, a thumbnail or a video's previews. A video with neither thumbnail nor
 previews is `blank` until a browser or ffmpeg makes one.
 
+**New files, only when asked for.** `PATCH /drives/{name}/vision` or `/faces` with
+`auto: false` keeps it on in the drive but leaves new files alone: `nudge()`
+does nothing (unless called with a delay of 0, for what someone asked for), when
+the drive is opened too, and photos passing by aren't looked through for faces
+unless a job is at work there. A full look later therefore downloads them.
+`POST .../look` (`look_now()`) queues all that is missing. Turning `auto` back on
+does so too. Turning it on in the drive, or changing where to look, always looks at once.
+
 **Searching.** `find()` opens the drive's vectors into memory (dropped when the
 drive is locked, or after 10 minutes) and compares all of them; no index is
 needed for the tens of thousands of files a drive has. Matches below the
@@ -818,7 +845,11 @@ What is already known is never replaced. A read that stops early, or of only
 a range, saves nothing. Saving begins with the last piece, in a task of its
 own, so a client that leaves once it has the file doesn't lose it. A new job
 that needs whole files should add what it learns here rather than fetch them
-itself. Video preview sheets stay apart: they read only the ranges they need.
+itself.
+
+Video previews are made from the read too when it is a rewrite of old chunks
+(`study(..., previews=seconds)`; see [livesheets.py](#livesheetspy)). Other
+whole reads leave them out: made later, they read only the ranges they need.
 
 ## photodates.py
 
@@ -1334,7 +1365,7 @@ sequenceDiagram
     participant S as Storage.backup()
     R->>B: mark_dirty()
     R->>B: mark_dirty()
-    Note over B: wakes on the first mark,<br/>then sleeps until it is due<br/>(`debounce`, 30 s, or a longer delay)
+    Note over B: wakes on the first mark,<br/>then sleeps until it is due<br/>(`debounce`, 5 min, or a longer delay)
     R->>B: mark_dirty()
     B->>B: clear dirty flag
     B->>S: backup()
@@ -1350,6 +1381,11 @@ folder and node changes, completed uploads. `mark_dirty(delay)` asks for
 the snapshot within a longer time instead: listening history uses 15
 minutes, so playing music doesn't upload a snapshot per song. Whichever
 change is due first sets the time, and the snapshot covers them all.
+
+A second `BackupScheduler` runs `Storage.backup_vectors` with
+`vector_backup_debounce` (30 min). Shutdown doesn't wait for it
+(`stop(flush=False)`): `vector_backup.changed_at` keeps when the first
+unsaved change was made, and startup schedules what is left of the wait.
 
 ---
 
@@ -1409,8 +1445,8 @@ tell who made them.
   only the containers in `FORMATS` (no playlists, which could name other
   files or URLs), only over `http`/`tcp`, one run at a time, under `nice`,
   for at most 2 minutes a run.
-- **Downloads.** `after_import` (called by torrents, and by links that went
-  via disk) is handed the downloaded file, still on disk, before it is
+- **Downloads.** `after_import` (called by links that went via disk, and by
+  torrents for a video that got no previews while it was stored) is handed the downloaded file, still on disk, before it is
   deleted. For a video it renames it to `preview-<id>.video` in the same
   download folder and makes every level from it, at once, with nothing read
   from Telegram; the file goes when the job ends, however it ends. A
@@ -1418,7 +1454,7 @@ tell who made them.
   waiting their turn (their first two levels are then made from Telegram).
   A restart forgets the queue, so `clear_local` deletes what is left.
 - **Jobs.** `after_upload` (called for uploads from the web UI and WebDAV,
-  and links streamed straight to Telegram)
+  and links streamed straight to Telegram that got none on the way)
   queues a new video for `AFTER_UPLOAD` seconds later, and then makes its
   first two levels only if it still has no sheet: a browser that had the
   file has made them from its local copy by then. One with many videos in
@@ -1441,6 +1477,48 @@ folder's **Make video previews**, a video opened in the viewer) is made by
 the server.
 
 ---
+
+## livesheets.py
+
+Makes a video's preview sheets (every level it gets) and thumbnail while the
+video passes through the server anyway, so nothing is downloaded again for
+them. Used with server previews on (and `TGDRIVE_FFMPEG_AFTER_UPLOAD`) by:
+
+- **Rewriting old chunks**, through `Storage.study`.
+- **Links streamed straight to Telegram** whose size the site gives
+  (`UrlImports._stream`). A dropped connection loses nothing.
+- **Torrents**, while each video is stored. Everything is on disk, so none of
+  the limits below apply. One not done `PREVIEW_WAIT` (60) seconds after it is
+  stored is left to `after_import`.
+
+How it works (`Live`):
+
+- **In order.** Frames of all levels are made in the order they come in the
+  video, not level by level, by the ffmpeg runs `videosheets.py` makes.
+- **A window.** ffmpeg reads from the last `WINDOW` (32 MB) that passed. If it
+  is ahead, it waits for more to pass. If it is behind, `feed` waits before
+  dropping what it may still need (`BACK`, 8 MB behind its furthest read), for
+  at most `PATIENCE` (60) seconds in all, or 600 for a rewrite. So the size of
+  the video doesn't matter, and nothing goes to disk.
+- **The index.** Where frames are is in the video's index, often at its end.
+  It is fetched on its own once the first `START` (8 MB) is here: from
+  Telegram (`Storage.peek`, which keeps the old chunk for the rewrite, so it
+  is downloaded once), or from the site with a Range request.
+- **Giving up.** Other reads out of turn are allowed up to `FETCH_MAX` (48 MB)
+  or `FETCHES` (20). Over that, or on any error, the video is left as it would
+  have been without this: a new file is queued with `after_upload`, a
+  rewritten one gets previews when they are asked for. Long MP4s in fragments
+  end there; MPEG-TS and other formats not in `EXTENSIONS` aren't tried.
+- **When they are ready.** The last frames are often made after the last byte
+  has passed (all of them, for a video in one chunk). A rewrite is only `done`
+  once they are saved (`rewritten`, for at most 600 seconds), as the web UI then has the server make the
+  previews of rewritten videos without any. One asked for before that waits for
+  those on their way (`ServerSheets.coming`) instead of reading the video again.
+- **Memory.** Together they may hold `MEMORY` (256 MB); a video that doesn't
+  fit in that isn't tried.
+
+Tried on a 552 MB, 15-minute 720p video in 16 MB chunks, MP4 (index at either
+end) and MKV needed at most about 1 MB out of turn, and AVI 9 MB.
 
 ## httprange.py
 
@@ -1603,6 +1681,7 @@ runs against `LocalTransport` in a temporary folder.
 | `test_faces.py` | Faces: straightening, one box a face, pictures as looked at, the worker's answers read, the model downloaded, retried and deleted through the API |
 | `test_finding.py` | Looking for faces: files there already, new ones, the full look, photos hashed, opened or read for a thumbnail (each fetched once), videos, little room, a model that stops, unreadable photos, pausing, a restart, turning it off meanwhile |
 | `test_grouping.py` | Putting faces together: strangers alike by chance, passers-by, new faces, two that are one, names and corrections kept to, changes meanwhile |
+| `test_vectorbackup.py` | The vectors' own backup: left out of the snapshot only once they have one, restoring, old parts kept until the next snapshot, one that fails halfway, a snapshot or a change meanwhile, missing or damaged parts, restarts, older snapshots |
 | `test_people.py` | Faces and people kept: a better look, what is said by hand, merging, only the drive's own, sealing, pictures of faces, turning it off, deleted files, snapshots and older databases |
 | `test_duplicates.py` | Copies posted by sends that seemed to fail (a lost answer, a gateway error, every try failing) found and deleted, others' messages left alone, nothing looked into when the connection never opened; a check during a backup not taking its new snapshot for another server's, and only a newer pin counting |
 | `test_tasks.py` | The one list of tasks: browser uploads (cancel, to the front), a failed download (retry, dismiss), tasks in a locked drive hidden; holding background work (held sends wait, others pass; tag reading waits) |

@@ -35,6 +35,7 @@ from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 import httpx
 
 from .jobstore import JobStore
+from .livesheets import Live, LiveSheets
 from .storage import Drive, Entry, Gone, NotFound, Storage, StorageError, TransportUnavailable
 from .transport import IMPORT, Wait, on_wait, send_priority
 
@@ -500,6 +501,7 @@ class Job:
     spool: Spool | None = None
     filler: asyncio.Task | None = None
     inner: asyncio.Task | None = None
+    live: Live | None = None       # makes a video's previews while it is streamed
     switching: bool = False        # the attempt was stopped to start over another way
     wake: asyncio.Event = field(default_factory=asyncio.Event)   # ends a wait to try again
     run_start: tuple[float, int] | None = None
@@ -521,13 +523,15 @@ class UrlImports:
     whole file on disk, which it may move away, or None if it was streamed.
     `spool_dir` is where downloads go via disk; without one, every file is
     streamed. `make_room(folder, need)` frees what disk space it can and
-    returns how much there is."""
+    returns how much there is. `live` makes previews of videos while they
+    are streamed."""
 
     def __init__(self, store: Storage, on_done: Callable[[Drive, Entry, str | None], None] | None = None,
                  parallel: int = 2, client: Callable[[bool], httpx.AsyncClient] | None = None,
                  retry_base: float = 2.0, spool_dir: str | None = None,
-                 make_room: Callable[[str, int], int] | None = None):
+                 make_room: Callable[[str, int], int] | None = None, live: LiveSheets | None = None):
         self.store = store
+        self.live = live
         self.on_done = on_done
         self.make_room = make_room or (lambda folder, need: shutil.disk_usage(folder).free)
         self.retry_base = retry_base
@@ -829,6 +833,7 @@ class UrlImports:
             job.note = job.until = None
             job.wait = None
             job.inner = None
+            self._drop_live(job)
             job.finished_at = time.monotonic()
 
     async def _tries(self, job: Job) -> None:
@@ -900,8 +905,9 @@ class UrlImports:
                     if spool is not None:
                         self._drop_spool(job)   # it asked for what follows the disk, not what is stored
                         raise _Again()
-                    node_id = await self._stream(job, r, pieces, got)
+                    node_id = await self._stream(client, job, r, pieces, got)
                 else:
+                    self._drop_live(job)   # all of it will be on disk
                     if spool is None:
                         assert self.spool_dir
                         spool = job.spool = Spool(os.path.join(self.spool_dir, job.id + ".part"), start)
@@ -921,6 +927,9 @@ class UrlImports:
                     await r.aclose()
         entry = store.stat(drive, node_id)
         job.entry_id = entry.id
+        if self.live is not None and job.live is not None:
+            live, job.live = job.live, None
+            self.live.settle(live, drive, node_id, otherwise=True)
         if self.on_done is not None:
             spool = job.spool
             whole = spool is not None and spool.complete and spool.base == 0
@@ -994,7 +1003,28 @@ class UrlImports:
             await r.aclose()
             raise
 
-    async def _stream(self, job: Job, r: httpx.Response, pieces, got: int) -> str:
+    async def _part(self, client: httpx.AsyncClient, job: Job, start: int, end: int) -> AsyncIterator[bytes]:
+        """Bytes [start, end) of the file, from the site, beside its download."""
+        r, pieces, got = await self._open(client, job, start)
+        try:
+            if got != start:
+                raise OSError("the site can't send a part of the file")
+            async for piece in pieces:
+                piece = piece[:end - start]
+                start += len(piece)
+                yield piece
+                if start >= end:
+                    return
+        finally:
+            await r.aclose()
+
+    @staticmethod
+    def _drop_live(job: Job) -> None:
+        if job.live is not None:
+            job.live.close()
+            job.live = None
+
+    async def _stream(self, client: httpx.AsyncClient, job: Job, r: httpx.Response, pieces, got: int) -> str:
         """Sends the file on to Telegram as it arrives."""
         store, drive = self.store, job.drive
         job.received = got
@@ -1005,6 +1035,10 @@ class UrlImports:
                 job.name = store.free_name(drive, job.parent_id, job.name)
                 job.upload_id = store.start_upload(drive, job.parent_id, job.name, job.size, job=job.id)
                 self._save(job)
+            if self.live is not None and job.live is None and got == 0 and job.source.method == "GET":
+                job.live = self.live.start(job.name, job.size, lambda a, b: self._part(client, job, a, b))
+            if job.live is not None:
+                source = job.live.through(got, source)
             try:
                 done = await store.write_upload(drive, job.upload_id, got, source)
             except Gone:

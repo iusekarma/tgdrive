@@ -894,6 +894,9 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
       /* the server can't be reached: tried again the next time */
     }
     if (run.signal.aborted) return;
+    // Most got theirs from the server as they were rewritten: that isn't known here yet.
+    void queryClient.invalidateQueries({ queryKey: ["info", drive] });
+    refreshSoon(queryClient, drive);
     if (todo === null) return endRun(run, "Rewritten videos couldn't be looked for; their previews will be made later.");
     if (todo.length > 0) await work(PREVIEWS, todo, run);
     else endRun(run);

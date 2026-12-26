@@ -54,6 +54,7 @@ from .uploadqueue import UploadQueue
 from .tasks import Tasks
 from .torrents import MAX_TORRENT_FILE, Aria2, TorrentError, Torrents, find_magnets
 from .urlimport import PasteError, UrlImports, parse_paste
+from .livesheets import LiveSheets
 from .videosheets import FIRST_LEVELS, FFmpeg, ServerSheets, clear_local
 from .vision.client import Worker, WorkerError
 from .vision.faces import FaceReader
@@ -376,6 +377,12 @@ class FacesReject(BaseModel):
 
 class VisionDrive(BaseModel):
     enabled: bool
+
+
+class LookAuto(BaseModel):
+    """`auto`: whether new files are looked at by themselves, or wait for POST .../look."""
+    model_config = ConfigDict(extra="forbid")
+    auto: bool
 
 
 class NodeRename(BaseModel):
@@ -1223,7 +1230,8 @@ async def remove_faces_model(faces: FaceFinder = Depends(get_faces), _: Session 
 @router.get("/drives/{name}/faces")
 async def drive_faces(drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
     """Whether the drive's photos and videos are looked through for faces
-    (`enabled`), and the photos themselves too, not only thumbnails (`full`),
+    (`enabled`), new ones by themselves (`auto`),
+    and the photos themselves too, not only thumbnails (`full`),
     and the only `folders` looked in, null for the whole drive.
     Of `total` files, how many are still to be looked at (`missing`), have no
     picture to look at (`blank`), are videos without preview frames (`unframed`) and have faces (`with_faces`); the `photos` a
@@ -1243,6 +1251,20 @@ async def set_drive_faces(body: DriveFaces, drive: Drive = Depends(unlocked_driv
         faces.enable(drive, body.full, body.folders)
     else:
         await faces.disable(drive)
+    return faces.status(drive)
+
+
+@router.patch("/drives/{name}/faces")
+async def set_faces_auto(body: LookAuto, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """Whether new files are looked through by themselves. Off, they wait until asked for."""
+    faces.set_auto(drive, body.auto)
+    return faces.status(drive)
+
+
+@router.post("/drives/{name}/faces/look", status_code=202)
+async def look_for_faces(drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """Looks through every file still to be (`missing`, and the `photos` if `full`) now."""
+    faces.look_now(drive)
     return faces.status(drive)
 
 
@@ -1402,7 +1424,8 @@ async def reject_faces(body: FacesReject, drive: Drive = Depends(unlocked_drive)
 @router.get("/drives/{name}/vision")
 async def drive_vision(request: Request, drive: Drive = Depends(unlocked_drive),
                        vision: VisionSearch = Depends(get_vision)):
-    """Whether the drive can be searched by content (`enabled`), how many
+    """Whether the drive can be searched by content (`enabled`), whether new
+    files are looked at by themselves (`auto`), how many
     photos and videos it has (`total`), are still to be looked at (`missing`)
     and have no picture to look at (`blank`), and the job doing it (`task`: its id in /tasks)."""
     return vision.drive_status(drive)
@@ -1417,6 +1440,21 @@ async def set_drive_vision(body: VisionDrive, drive: Drive = Depends(unlocked_dr
         vision.enable(drive)
     else:
         vision.disable(drive)
+    return vision.drive_status(drive)
+
+
+@router.patch("/drives/{name}/vision")
+async def set_vision_auto(body: LookAuto, drive: Drive = Depends(unlocked_drive),
+                          vision: VisionSearch = Depends(get_vision)):
+    """Whether new files are looked at by themselves. Off, they wait until asked for."""
+    vision.set_auto(drive, body.auto)
+    return vision.drive_status(drive)
+
+
+@router.post("/drives/{name}/vision/look", status_code=202)
+async def look_at_missing(drive: Drive = Depends(unlocked_drive), vision: VisionSearch = Depends(get_vision)):
+    """Looks at every file still to be (`missing`) now."""
+    vision.look_now(drive)
     return vision.drive_status(drive)
 
 
@@ -1925,7 +1963,9 @@ def _drive_visible(request: Request, session: Session):
 async def list_tasks(request: Request, session: Session = Depends(unlocked_vault)):
     """Every task going on, in one list; see app/tasks.py. Tasks in locked
     drives are only counted (`hidden`). `held` says background work is paused."""
-    return request.app.state.tasks.list(_drive_visible(request, session))
+    # Plain values already. Asked for every second with a row for each file of an
+    # upload, FastAPI's own encoding of thousands would hold up everything else.
+    return JSONResponse(request.app.state.tasks.list(_drive_visible(request, session)))
 
 
 @router.post("/tasks/action", status_code=204)
@@ -1997,9 +2037,8 @@ async def debug_activity(request: Request, session: Session = Depends(unlocked_v
         "loop": lag.as_dict() if lag is not None else None,
         "telegram": state.store.transport.debug_stats() if hasattr(state.store.transport, "debug_stats") else None,
         "storage": stats,
-        "backup": {"due_in": backup.due_in,
-                   "error": None if backup.last_error is None else {"at": backup.last_error[0],
-                                                                     "why": backup.last_error[1]}},
+        "backup": backup.debug_stats(),
+        "vector_backup": state.vector_backup.debug_stats(),
         "jobs": {"imports": statuses(imports), "torrents": statuses(torrents), "sheets": sheets,
                  "line": state.uploads.debug_stats()},
         "nodes": store.describe_nodes(list(session.drives.values()), node_ids),
@@ -3600,6 +3639,13 @@ async def lifespan(app: FastAPI):
     store.on_change = backup.mark_dirty
     if store.retired_count():
         backup.mark_dirty()   # replaced messages left over: they go after the next snapshot
+    vector_backup = BackupScheduler(store.backup_vectors, debounce=cfg.vector_backup_debounce,
+                                    on_change=store.note_vectors)
+    vector_backup.start()
+    changed_at = store.vectors_changed_at()
+    if changed_at is not None:   # before the restart: only what is left of the wait
+        left = changed_at + cfg.vector_backup_debounce - time.time()
+        vector_backup.mark_dirty(min(max(left, 0.0), cfg.vector_backup_debounce))
 
     async def expire_uploads():
         while True:
@@ -3625,6 +3671,7 @@ async def lifespan(app: FastAPI):
         app.state.loop_lag = LoopLag()
         app.state.loop_lag.start()
     app.state.backup = backup
+    app.state.vector_backup = vector_backup
     app.state.sessions = Sessions(idle_seconds=cfg.session_idle)
     app.state.throttle = LoginThrottle()
     app.state.uploads = UploadQueue()
@@ -3649,10 +3696,11 @@ async def lifespan(app: FastAPI):
     app.state.smart = smart.Smart()
     app.state.lyrics = Lyrics(store)
     app.state.server_sheets = None
+    live: LiveSheets | None = None
     app.state.vision = VisionSearch(
         store, app.state.gallery, Models(cfg.model_dir), Worker(cfg.vision_threads), on=cfg.vision != "off",
-        # Vectors can be made again, so they don't hurry a snapshot along.
-        changed=functools.partial(backup.mark_dirty, cfg.music_backup_debounce))
+        changed=functools.partial(backup.mark_dirty, cfg.music_backup_debounce),
+        vectors_changed=vector_backup.mark_dirty)
     app.state.faces = FaceFinder(
         store, app.state.gallery,
         FaceReader(Models(cfg.model_dir, catalogue=FACES), Worker(cfg.vision_threads), on=cfg.vision != "off"),
@@ -3667,6 +3715,7 @@ async def lifespan(app: FastAPI):
             app.state.server_sheets = ServerSheets(store, ffmpeg, auto=cfg.ffmpeg_after_upload)
             app.state.server_sheets.on_made = functools.partial(_look_at_new, app)
             await app.state.server_sheets.start()
+            live = store.live_video = LiveSheets(store, app.state.server_sheets)
             log.info("video previews are made on the server with %s", ffmpeg.ffmpeg)
         elif cfg.ffmpeg == "on":
             log.warning("TGDRIVE_FFMPEG is on, but ffmpeg and ffprobe aren't installed: "
@@ -3683,17 +3732,18 @@ async def lifespan(app: FastAPI):
         _look_at_new(app, drive)
     make_room = app.state.server_sheets.make_room if app.state.server_sheets is not None else None
     app.state.imports = UrlImports(store, on_done=functools.partial(imported, cfg.download_dir),
-                                   spool_dir=cfg.download_dir, make_room=make_room)
+                                   spool_dir=cfg.download_dir, make_room=make_room, live=live)
     aria2 = None if cfg.torrents == "off" else Aria2.find(cfg.torrent_dir, cfg.torrent_upload_limit)
     if aria2 is not None:
         log.info("torrents are downloaded with %s", aria2.binary)
     elif cfg.torrents == "on":
         log.warning("TGDRIVE_TORRENTS is on, but aria2c isn't installed: torrents are turned off")
     app.state.torrents = Torrents(store, aria2, cfg.torrent_dir, on_done=functools.partial(imported, cfg.torrent_dir),
-                                  make_room=make_room)
+                                  make_room=make_room, live=live)
     app.state.tasks = Tasks(store, app.state.uploads, app.state.imports, app.state.torrents, app.state.reformat,
                             app.state.scanner, app.state.server_sheets, backup, dates=app.state.dates,
-                            hashes=app.state.hashes, vision=app.state.vision, faces=app.state.faces)
+                            hashes=app.state.hashes, vision=app.state.vision, faces=app.state.faces,
+                            vector_backup=vector_backup)
     try:
         yield
     finally:
@@ -3703,6 +3753,8 @@ async def lifespan(app: FastAPI):
         traffic.unwatch_waits()
         await app.state.imports.stop()
         await app.state.torrents.stop()
+        if live is not None:
+            await live.stop()
         if app.state.server_sheets is not None:
             await app.state.server_sheets.stop()
         await app.state.vision.stop()
@@ -3718,6 +3770,8 @@ async def lifespan(app: FastAPI):
         await store.stop_packing()
         if app.state.music_access.flush():
             backup.mark_dirty()
+        # Big, so stopping doesn't wait for it: it is taken up after the restart.
+        await vector_backup.stop(flush=False)
         await backup.stop()
         store.conn.close()
         await transport.close()
