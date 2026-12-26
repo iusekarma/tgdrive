@@ -34,7 +34,8 @@ import { forgetThumbnails } from "../thumbs";
 type RouteState = { unlock?: string; from?: string; create?: boolean } | null;
 
 type Open =
-  | { type: "unlock"; drive: string; returnTo: string | null }
+  /** `passing`: this page was only come to for the password, so Back shouldn't lead to it. */
+  | { type: "unlock"; drive: string; returnTo: string | null; passing: boolean }
   | { type: "create" }
   | { type: "password"; drive: string; action: PasswordAction }
   | { type: "delete"; drive: DriveInfo }
@@ -82,7 +83,7 @@ export default function DrivesPage() {
   // a reload should not reopen the dialog.
   useEffect(() => {
     if (!routeState) return;
-    if (routeState.unlock) setOpen({ type: "unlock", drive: routeState.unlock, returnTo: routeState.from ?? null });
+    if (routeState.unlock) setOpen({ type: "unlock", drive: routeState.unlock, returnTo: routeState.from ?? null, passing: true });
     else if (routeState.create) setOpen({ type: "create" });
     navigate("/", { replace: true, state: null });
   }, [routeState, navigate]);
@@ -99,7 +100,7 @@ export default function DrivesPage() {
 
   function openDrive(d: DriveInfo) {
     if (d.unlocked) navigate(driveUrl(d.name));
-    else setOpen({ type: "unlock", drive: d.name, returnTo: null });
+    else setOpen({ type: "unlock", drive: d.name, returnTo: null, passing: false });
   }
 
   function driveMenu(d: DriveInfo) {
@@ -270,7 +271,7 @@ export default function DrivesPage() {
             const target = open.returnTo ?? driveUrl(open.drive);
             // Drop the "locked" answers cached for this drive, or the page we return to would bounce straight back.
             queryClient.removeQueries({ queryKey: ["nodes", open.drive] });
-            void refreshDrives().then(() => navigate(target));
+            void refreshDrives().then(() => navigate(target, { replace: open.passing }));
           }}
         />
       )}

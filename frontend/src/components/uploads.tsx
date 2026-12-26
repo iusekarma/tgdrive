@@ -67,6 +67,10 @@ type Item = {
   error?: string;
   /** The server's id for it once started. */
   upload?: string;
+  /** Those picked together, which Tasks shows together; `name` is the folder they are in, if one. */
+  group?: { id: number; name: string | null };
+  /** Waiting, and passed over until resumed on the Tasks page. */
+  paused?: boolean;
   /** Fetched by the server from a link: `sized` once the site has said how big it is. */
   link?: {
     id: string;
@@ -177,6 +181,18 @@ function average(run: { at: number; from: number } | undefined, bytes: number): 
   if (!run) return null;
   const ms = Date.now() - run.at;
   return ms >= 1000 ? ((bytes - run.from) * 1000) / ms : null;
+}
+
+/** The file to send next: the first in the line that isn't paused. A folder to
+ * make isn't in the line, and goes before any. */
+function nextUp(queue: Job[], order: string[], paused: Set<string>): Job | undefined {
+  const waiting = new Map<string, Job>();
+  for (const job of queue) {
+    if (!job.file) return job;
+    waiting.set(keyOf(job.id), job);
+  }
+  for (const key of order) if (waiting.has(key) && !paused.has(key)) return waiting.get(key);
+  return undefined; // the server hasn't heard of any yet
 }
 
 const cancelled = () => new ApiError(-1, "Upload cancelled.");
@@ -362,6 +378,8 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   // sent. This tab reports its own rows there and shows everyone else's.
   const [line, setLine] = useState<Line>(EMPTY_LINE);
   const lineRef = useRef<Line>(EMPTY_LINE);
+  /** This tab's files that are passed over until resumed, by key. */
+  const pausedRef = useRef<Set<string>>(new Set());
   const itemsRef = useRef(items);
   itemsRef.current = items;
   /** Each row as the server last heard it, to send only what changed. */
@@ -531,11 +549,12 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     if (!isSmall && mine.length > 0) return false;
     if (isSmall && (mine.length >= SMALL_AT_ONCE || mine.some((j) => j.file && !small(j.file.size)))) return false;
     const key = keyOf(job.id);
+    if (pausedRef.current.has(key)) return false;
     let going = mine.length;
     for (const k of lineRef.current.order) {
       if (k === key) return going < (isSmall ? SMALL_AT_ONCE : 1);
       const other = lineRef.current.others.get(k);
-      if (!other || !ACTIVE.includes(other.status)) continue;
+      if (!other || other.paused || !ACTIVE.includes(other.status)) continue;
       if (!isSmall || !small(other.size)) return false;
       going += 1;
     }
@@ -603,9 +622,9 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   // few at a time, as each costs a round trip but no Telegram message of its own.
   const pump = useCallback(() => {
     for (;;) {
-      const job = queue.current[0];
+      const job = nextUp(queue.current, lineRef.current.order, pausedRef.current);
       if (!job || !mayStart(job)) return;
-      queue.current.shift();
+      queue.current = queue.current.filter((j) => j !== job);
       start(job);
     }
   }, [mayStart, start]);
@@ -644,6 +663,8 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       for (const u of r.items) {
         if (u.client === CLIENT) {
           if (u.cancel) stop.push(u.id);
+          if (u.paused) pausedRef.current.add(u.key);
+          else pausedRef.current.delete(u.key);
           continue;
         }
         if (!firstMoved.current.has(u.key)) firstMoved.current.set(u.key, u.moved);
@@ -691,6 +712,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     if (!unlocked) {
       setPrompts([]); // they show file names
       lineRef.current = EMPTY_LINE;
+      pausedRef.current.clear();
       setLine(EMPTY_LINE);
       reported.current.clear();
       firstMoved.current.clear();
@@ -734,6 +756,8 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     (drive: string, parent: string | null, files: Picked[], emptyFolders: string[][]) => {
       const batch: Batch = { drive, parent, folders: new Map() };
       const added: Item[] = [];
+      const tops = new Set(files.map(({ dirs }) => dirs[0]));
+      const group = files.length > 1 ? { id: nextId.current++, name: (tops.size === 1 && files[0].dirs[0]) || null } : undefined;
       for (const dirs of emptyFolders) {
         queue.current.push({ id: nextId.current++, batch, dirs, file: null, stored: 0 });
       }
@@ -749,6 +773,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
           moved: 0,
           speed: null,
           status: "queued",
+          group,
         });
       }
       setItems((list) => [...list, ...added]);
@@ -966,7 +991,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     }
     const item = key.startsWith(`${CLIENT}:`) ? byId.get(Number(key.slice(CLIENT.length + 1))) : undefined;
     if (item) {
-      rows.push({ key, item, other: false });
+      rows.push({ key, item: pausedRef.current.has(key) ? { ...item, paused: true } : item, other: false });
       placed.add(item.id);
     }
   }
@@ -999,6 +1024,17 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     const warn = (e: BeforeUnloadEvent) => e.preventDefault();
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
+  }, [sending]);
+
+  // A hidden tab may be frozen by the browser (Chromium lets it run only 5
+  // seconds a minute), and the next file then waits for it. One holding a lock
+  // isn't. Shared, so every tab uploading holds it. Only on https and localhost.
+  useEffect(() => {
+    if (!sending || !navigator.locks) return;
+    const over = new AbortController();
+    const held = new Promise<void>((resolve) => over.signal.addEventListener("abort", () => resolve()));
+    navigator.locks.request("tgdrive.uploading", { mode: "shared", signal: over.signal }, () => held).catch(() => undefined);
+    return () => over.abort();
   }, [sending]);
 
   // In the tab's title too, for when another tab is in front. Rounded down: 100% is all of it.
@@ -1191,6 +1227,7 @@ function fromLine(u: QueuedUpload, movedBefore: number): Item {
     wait: u.wait ?? undefined,
     error: u.error ?? undefined,
     upload: u.upload ?? undefined,
+    paused: u.paused,
   };
 }
 
@@ -1209,6 +1246,7 @@ function fromImport(job: LinkImport, movedBefore: number): Item {
     until: job.until ?? undefined,
     wait: job.wait ? { ...job.wait, retry_in: 0 } : undefined,
     error: job.error ?? undefined,
+    paused: job.paused,
     link: {
       id: job.id,
       url: job.url,
@@ -1433,7 +1471,7 @@ function UploadRow({
   function detail(): string {
     switch (item.status) {
       case "queued":
-        return "Waiting";
+        return item.paused ? "Paused" : "Waiting";
       case "uploading":
       case "finishing": {
         if (item.wait) return waitText(item.wait, secondsTo(item.wait.until));

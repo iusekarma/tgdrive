@@ -8,6 +8,7 @@ import { PlayerProvider } from "./music/player";
 import BrowserPage from "./pages/BrowserPage";
 import ActivityPage from "./pages/ActivityPage";
 import DebugPage from "./pages/DebugPage";
+import DriveDebugPage from "./pages/DriveDebugPage";
 import DrivesPage from "./pages/DrivesPage";
 import DuplicatesPage from "./pages/DuplicatesPage";
 import GalleryPage from "./pages/GalleryPage";
@@ -31,6 +32,7 @@ export default function App() {
               <Route element={<DriveGate />}>
                 <Route path="/d/:drive" element={<BrowserPage />} />
                 <Route path="/d/:drive/music/*" element={<MusicPage />} />
+                <Route path="/d/:drive/debug" element={<DriveDebugPage />} />
                 <Route path="/d/:drive/debug/:nodeId" element={<DebugPage />} />
                 <Route path="/d/:drive/trash" element={<TrashPage />} />
                 <Route path="/d/:drive/settings" element={<SettingsPage />} />

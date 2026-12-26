@@ -29,6 +29,7 @@ class _Entry:
     data: dict
     rev: int
     cancel: bool = False
+    paused: bool = False   # waiting, and passed over until resumed
 
 
 class UploadQueue:
@@ -77,6 +78,16 @@ class UploadQueue:
             return False
         if not entry.cancel:
             entry.cancel = True
+            entry.rev = self._bump()
+        return True
+
+    def pause(self, key: str, paused: bool) -> bool:
+        """Has the line pass over a waiting file, or not any more. Whether it was waiting."""
+        entry = self._entries.get(key)
+        if entry is None or entry.data["status"] != "queued":
+            return False
+        if entry.paused != paused:
+            entry.paused = paused
             entry.rev = self._bump()
         return True
 
@@ -133,6 +144,8 @@ class UploadQueue:
             entry.data = data
             if data["status"] not in ACTIVE:
                 entry.cancel = False
+            if data["status"] != "queued":
+                entry.paused = False   # it had started already
         entry.rev = self._bump()
 
     def _remove(self, key: str) -> None:
@@ -156,7 +169,7 @@ class UploadQueue:
 
     def _out(self, key: str) -> dict:
         entry = self._entries[key]
-        return {**entry.data, "key": key, "client": entry.client, "cancel": entry.cancel}
+        return {**entry.data, "key": key, "client": entry.client, "cancel": entry.cancel, "paused": entry.paused}
 
     def _bump(self) -> int:
         self._rev += 1

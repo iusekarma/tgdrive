@@ -229,6 +229,7 @@ class TorrentJob:
     upload_id: str | None = None  # the resumable upload of the file being stored
     finished_at: float | None = None
     task: asyncio.Task | None = None
+    batch: str | None = None      # those started together
 
     def waiting(self, wait: Wait) -> None:
         self.wait, self.wait_until = wait, time.time() + wait.seconds
@@ -279,11 +280,13 @@ class Torrents:
 
     # --- what the API asks for
 
-    def add_magnets(self, drive: Drive, drive_name: str, parent_id: str | None, magnets: list[str]) -> list[TorrentJob]:
+    def add_magnets(self, drive: Drive, drive_name: str, parent_id: str | None, magnets: list[str],
+                    batch: str | None = None) -> list[TorrentJob]:
         if not magnets:
             return []
         self._check(drive, parent_id)
-        return [self._add(TorrentJob(secrets.token_hex(8), drive, drive_name, parent_id, magnet_name(m), magnet=m))
+        return [self._add(TorrentJob(secrets.token_hex(8), drive, drive_name, parent_id, magnet_name(m), magnet=m,
+                                     batch=batch))
                 for m in magnets]
 
     def add_file(self, drive: Drive, drive_name: str, parent_id: str | None, data: bytes, filename: str) -> TorrentJob:
@@ -391,7 +394,8 @@ class Torrents:
                          magnet=setup.get("magnet"), torrent=base64.b64decode(torrent) if torrent else None,
                          status="error" if state.get("status") == "error" else "queued",
                          size=state.get("size"), error=state.get("error"), entry_id=state.get("entry_id"),
-                         top_id=state.get("top_id"), upload_id=state.get("upload_id"))
+                         top_id=state.get("top_id"), upload_id=state.get("upload_id"),
+                         batch=setup.get("batch"))
         if state.get("downloaded"):
             job.files = [(rel, n) for rel, n in setup.get("files", [])]
             done = job.files[:state.get("stored_files", 0)]
@@ -403,7 +407,7 @@ class Torrents:
 
     @staticmethod
     def _setup(job: TorrentJob) -> dict:
-        return {"parent_id": job.parent_id, "magnet": job.magnet,
+        return {"parent_id": job.parent_id, "magnet": job.magnet, "batch": job.batch,
                 "torrent": base64.b64encode(job.torrent).decode() if job.torrent is not None else None,
                 "files": [list(f) for f in job.files]}
 

@@ -1,16 +1,19 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CalendarClock,
+  ChevronRight,
   ChevronsUp,
   Database,
   Download,
   Film,
   Fingerprint,
   Image,
+  Images,
   Info,
   Link as LinkIcon,
   ListChecks,
   Magnet,
+  Music,
   Package,
   Pause,
   Play,
@@ -23,12 +26,14 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { api, type ScanJob, type Task, type TaskActionName, type TaskList } from "../api";
 import { formatSize } from "../format";
+import { stopRun, useRuns, type Run } from "../runs";
 import { Menu, MenuDivider, MenuItem } from "./menu";
+import { Rows } from "./more";
 import { Button, ErrorNote } from "./ui";
 
 // What the server is working on, shown the same way everywhere: a chip under a
@@ -52,6 +57,9 @@ const KINDS: Record<Task["kind"], { icon: LucideIcon; label: string; short: stri
   pack: { icon: Package, label: "Waiting to send", short: "Waiting to send" },
   thumbs: { icon: Image, label: "Waiting to send", short: "Waiting to send" },
   backup: { icon: Database, label: "Snapshot", short: "Saving the database" },
+  makethumbs: { icon: Images, label: "Thumbnails", short: "Making thumbnails" },
+  makepreviews: { icon: Film, label: "Video previews", short: "Making previews" },
+  readsongs: { icon: Music, label: "Song details", short: "Reading songs" },
 };
 
 const STATES: Record<Task["state"], string> = {
@@ -101,16 +109,40 @@ export function taskCounts(list: TaskList | undefined): { going: number; failed:
   };
 }
 
-/** Every task, as last asked for. `poll` asks again and again: the shell does, for
+/** What this tab is making itself, as a task. */
+const HERE = "here:";
+const fromRun = (run: Run): Task => ({
+  id: `${HERE}${run.id}`,
+  kind: run.kind,
+  drive: run.drive,
+  name: `${run.what.replace(/…$/, "")} in ${run.where}`,
+  state: "running",
+  progress: run.total > 0 ? { done: run.done, total: run.total, unit: "files" } : null,
+  speed: null,
+  note: "Done by this browser tab: closing it stops this",
+  error: null,
+  actions: ["cancel"],
+  group: null,
+});
+
+/** Every task, as last asked for, and those of this tab. `poll` asks again and again: the shell does, for
  * every page, so nothing else has to (the Tasks page does it faster). */
-export const useTasks = (poll?: number | "calm") =>
-  useQuery({
+export function useTasks(poll?: number | "calm") {
+  const query = useQuery({
     queryKey: tasksKey,
     queryFn: api.tasks,
     enabled: poll !== undefined,
     staleTime: poll === "calm" ? 1000 : 0,
     refetchInterval: (q) => (poll === "calm" ? (taskCounts(q.state.data).going > 0 ? 2000 : 5000) : (poll ?? false)),
   });
+  const runs = useRuns();
+  const list = query.data;
+  const data = useMemo(() => {
+    const here = runs.filter((r) => !r.onServer).map(fromRun);
+    return list && here.length > 0 ? { ...list, tasks: [...here, ...list.tasks] } : list;
+  }, [list, runs]);
+  return { data, error: query.error };
+}
 
 /** What a page itself knows of a kind of task: asked for again when the task changes. */
 const PAGES: Partial<Record<Task["kind"], (drive: string) => string[]>> = {
@@ -140,15 +172,18 @@ export function useTaskActions() {
       void queryClient.invalidateQueries({ queryKey: tasksKey });
     }
   };
+  /** On every task of a group that takes it now. */
+  const actTogether = (group: string, action: TaskActionName) => run(() => api.taskAction(group, action));
   const act = (t: Task, action: TaskActionName) =>
     run(async () => {
+      if (t.id.startsWith(HERE)) return stopRun(Number(t.id.slice(HERE.length)));
       await api.taskAction(t.id, action);
       if (t.kind === "model") {
         void queryClient.invalidateQueries({ queryKey: ["vision"] });
         void queryClient.invalidateQueries({ queryKey: ["faces"] });
       }
     });
-  return { error, busy, run, act };
+  return { error, busy, run, act, actTogether };
 }
 
 // --- one task -----------------------------------------------------------------------
@@ -258,6 +293,97 @@ export function TaskRow({ task: t, busy, inMenu = false, onAct }: {
         {inMenu && buttons}
       </div>
       {!inMenu && buttons}
+    </li>
+  );
+}
+
+// --- those started together ---------------------------------------------------------
+
+export type TaskGroup = { id: string; name: string; tasks: Task[] };
+
+/** The tasks in order, those started together as one where the first of them is.
+ * What is left of a group when one remains is that task. */
+export function grouped(tasks: Task[]): (Task | TaskGroup)[] {
+  const groups = new Map<string, TaskGroup>();
+  for (const t of tasks) {
+    if (!t.group) continue;
+    const g = groups.get(t.group.id);
+    if (g) g.tasks.push(t);
+    else groups.set(t.group.id, { ...t.group, tasks: [t] });
+  }
+  const out: (Task | TaskGroup)[] = [];
+  for (const t of tasks) {
+    const g = t.group && groups.get(t.group.id);
+    if (!g || g.tasks.length === 1) out.push(t);
+    else if (g.tasks[0] === t) out.push(g);
+  }
+  return out;
+}
+
+const TOGETHER: TaskActionName[] = ["pause", "resume", "first", "retry", "cancel", "dismiss"];
+
+/** Tasks started together: folded to a line saying how they are, with buttons for all of them. */
+export function TaskGroupRow({ group, busy, onAct, onActAll }: {
+  group: TaskGroup;
+  busy: boolean;
+  onAct: (task: Task, action: TaskActionName) => void;
+  onActAll: (action: TaskActionName) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const list = useId();
+  const { tasks } = group;
+  const Icon = KINDS[tasks[0].kind].icon;
+  const drives = [...new Set(tasks.map((t) => t.drive))];
+  const states = new Map<Task["state"], number>();
+  for (const t of tasks) states.set(t.state, (states.get(t.state) ?? 0) + 1);
+  const facts = [
+    drives.length === 1 ? drives[0] : null,
+    `${tasks.length.toLocaleString()} tasks`,
+    ...[...states].map(([state, n]) => `${n.toLocaleString()} ${STATES[state].toLowerCase()}`),
+  ].filter(Boolean);
+  const actions = TOGETHER.filter((a) => tasks.some((t) => t.actions.includes(a)));
+  return (
+    <li>
+      <div className="flex items-start gap-3 px-3 py-2.5">
+        <button
+          type="button"
+          onClick={() => setOpen(!open)}
+          aria-expanded={open}
+          aria-controls={list}
+          className="flex min-w-0 flex-1 items-start gap-3 rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          <Icon size={16} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="flex items-center gap-1 text-sm font-medium">
+              <span className="truncate" title={group.name}>{group.name}</span>
+              <ChevronRight size={14} className={`shrink-0 text-muted transition-transform ${open ? "rotate-90" : ""}`} aria-hidden="true" />
+            </span>
+            <span className="block truncate text-[12px] tabular-nums text-muted">{facts.join(" · ")}</span>
+          </span>
+        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          {actions.map((a) => {
+            const { icon: ActionIcon, label } = ACTIONS[a];
+            const all = a === "first" ? label : `${label} all`;
+            return (
+              <Button
+                key={a}
+                size="sm"
+                disabled={busy}
+                aria-label={`${all}: ${group.name}`}
+                title={a === "pause" ? "Pause all that haven’t started. Those being worked on finish first." : all}
+                onClick={() => onActAll(a)}
+              >
+                <ActionIcon size={14} aria-hidden="true" />
+                <span className="hidden @2xl:inline">{all}</span>
+              </Button>
+            );
+          })}
+        </div>
+      </div>
+      <ul id={list} hidden={!open} className="divide-y divide-line border-t border-line bg-ink/3 pl-4">
+        {open && <Rows items={tasks} row={(t) => <TaskRow key={t.id} task={t} busy={busy} onAct={(a) => onAct(t, a)} />} />}
+      </ul>
     </li>
   );
 }

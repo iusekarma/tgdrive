@@ -32,6 +32,11 @@ browsers ask (ask), for videos they can't make sheets of themselves, or to
 have the server do the work. The queue lives in memory and holds the keys
 of the drives it has work in until that work is done, like a rewrite does;
 a restart forgets it.
+
+A video ffmpeg has all it needs of and still can't make a preview or
+thumbnail of is marked so in the database (Storage.mark_unmakeable), and
+left out when many are asked for. One that failed because Telegram did, or
+because it took too long, isn't.
 """
 from __future__ import annotations
 
@@ -44,6 +49,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import time
 from collections import OrderedDict
@@ -287,6 +293,10 @@ class FFmpegError(Exception):
     pass
 
 
+class FFmpegStopped(FFmpegError):
+    """It took too long or was killed, which says nothing of the video itself."""
+
+
 class FFmpeg:
     def __init__(self, ffmpeg: str, ffprobe: str, nice: str | None = None):
         self.ffmpeg = ffmpeg
@@ -314,6 +324,8 @@ class FFmpeg:
             with contextlib.suppress(BaseException):
                 await asyncio.wait_for(proc.wait(), 5)
             raise
+        if proc.returncode in (-signal.SIGKILL, -signal.SIGTERM):   # out of memory, say
+            raise FFmpegStopped("ffmpeg was stopped")
         if proc.returncode != 0:
             message = err.decode(errors="replace").strip().splitlines()
             raise FFmpegError(message[-1] if message else f"ffmpeg exited with {proc.returncode}")
@@ -340,7 +352,7 @@ class FFmpeg:
             out = await self._run([self.ffprobe, "-v", "error", *INPUT, "-print_format", "json",
                                    "-show_format", "-show_streams", "-select_streams", "V:0", url])
         except asyncio.TimeoutError:
-            raise FFmpegError("reading the video took too long") from None
+            raise FFmpegStopped("reading the video took too long") from None
         data = json.loads(out or b"{}")
         streams = data.get("streams") or []
         if not streams:
@@ -387,7 +399,7 @@ class FFmpeg:
         try:
             out = await self._run(args)
         except asyncio.TimeoutError:
-            raise FFmpegError("the frame took too long") from None
+            raise FFmpegStopped("the frame took too long") from None
         if len(out) != w * h * 3:
             raise FFmpegError("no frame there")
         return Image.frombytes("RGB", (w, h), out)
@@ -420,6 +432,13 @@ class _Job:
     error: str | None = None
     finished: float = 0.0
     waiting: bool = False      # working, but only waiting for those made as the video passed
+    batch: str | None = None   # those asked for together; new videos of a drive are one too
+    paused: bool = False       # queued, but not started until resumed
+
+
+def _new_videos(drive: Drive) -> str:
+    """The batch of a drive's videos that nobody asked for: those just stored."""
+    return f"new-{drive.id}"
 
 
 #: A download kept for its video's sheets, in the folder it was downloaded to.
@@ -480,6 +499,21 @@ class ServerSheets:
         self._prune()
         return list(self._jobs.values())
 
+    def job(self, node_id: str) -> _Job | None:
+        return self._jobs.get(node_id)
+
+    def pause(self, node_id: str) -> None:
+        """Keeps a queued video from being started until it is resumed, or asked for again."""
+        job = self._jobs.get(node_id)
+        if job is not None and job.state == "queued":
+            job.paused = True
+
+    def resume(self, node_id: str) -> None:
+        job = self._jobs.get(node_id)
+        if job is not None:
+            job.paused = False
+            self._wake.set()
+
     def first(self, node_id: str) -> None:
         """Moves a queued video to the front: next, before any other not asked for."""
         job = self._jobs.get(node_id)
@@ -512,7 +546,8 @@ class ServerSheets:
         job = self._jobs.get(entry.id)
         if job is not None and job.state in ("queued", "working"):
             return
-        self._add(_Job(drive, entry.id, FIRST_LEVELS, False, False, time.monotonic() + AFTER_UPLOAD))
+        self._add(_Job(drive, entry.id, FIRST_LEVELS, False, False, time.monotonic() + AFTER_UPLOAD,
+                       batch=_new_videos(drive)))
 
     def claim(self, drive: Drive, node_ids: list[str]) -> None:
         """A browser still has these videos' files and is to make their sheets:
@@ -545,7 +580,7 @@ class ServerSheets:
             log.info("video %s is read back from Telegram for its preview: %s", entry.id, e)
             self.after_upload(drive, entry)
             return
-        self._add(_Job(drive, entry.id, None, False, False, 0.0, local=local))
+        self._add(_Job(drive, entry.id, None, False, False, 0.0, local=local, batch=_new_videos(drive)))
 
     def make_room(self, folder: str, need: int) -> int:
         """Deletes downloads waiting for their turn until `need` bytes are free
@@ -569,7 +604,15 @@ class ServerSheets:
                 os.remove(job.local)
             job.local = None
 
-    def ask(self, drive: Drive, node_id: str, levels: int | None, exact: bool) -> dict:
+    def ask_many(self, drive: Drive, node_ids: list[str], levels: int | None, exact: bool) -> str:
+        """Asks for all of them, as one batch, whose id it returns. One asked
+        for before stays in the batch it was in."""
+        batch = secrets.token_hex(8)
+        for node_id in node_ids:
+            self.ask(drive, node_id, levels, exact, batch)
+        return batch
+
+    def ask(self, drive: Drive, node_id: str, levels: int | None, exact: bool, batch: str | None = None) -> dict:
         """Makes the video's sheets up to `levels` (None: all), before any
         that are only waiting after an upload. Asking again while one is
         queued widens it; while one is working, it stands."""
@@ -579,11 +622,11 @@ class ServerSheets:
                 job.levels = None if levels is None or job.levels is None else max(levels, job.levels)
                 job.exact = job.exact or exact
             else:   # only waiting after an upload: what is asked for now is what counts
-                job.levels, job.exact = levels, exact
-            job.asked, job.after, job.drive = True, 0.0, drive
+                job.levels, job.exact, job.batch = levels, exact, batch
+            job.asked, job.after, job.drive, job.paused = True, 0.0, drive, False
             self._wake.set()
         elif job is None or job.state != "working":
-            self._add(_Job(drive, node_id, levels, exact, True, 0.0))
+            self._add(_Job(drive, node_id, levels, exact, True, 0.0, batch=batch))
         return self.status(drive, node_id)
 
     def cancel(self, drive: Drive, node_id: str) -> None:
@@ -642,7 +685,7 @@ class ServerSheets:
         now = time.monotonic()
         if self.held:
             return None, None
-        waiting = [j for j in self._jobs.values() if j.state == "queued"]
+        waiting = [j for j in self._jobs.values() if j.state == "queued" and not j.paused]
         for job in sorted(waiting, key=lambda j: not j.asked):
             if job.after <= now:
                 return job, None
@@ -692,17 +735,35 @@ class ServerSheets:
         going = info.get("sheets") if (info.get("sheets") or {}).get("levels", 0) > 0 else None
 
         local = job.local
+        unread = False   # some of the file couldn't be had, so ffmpeg failing isn't the video's fault
 
-        def opener(a: int, b: int) -> AsyncIterator[bytes]:
-            if local is not None:
-                return _read_file(local, a, b)
-            return store.download(drive, node_id, a, b)
+        async def opener(a: int, b: int) -> AsyncIterator[bytes]:
+            nonlocal unread
+            source = _read_file(local, a, b) if local is not None else store.download(drive, node_id, a, b)
+            try:
+                async with contextlib.aclosing(source) as pieces:
+                    async for piece in pieces:
+                        yield piece
+            except Exception:
+                unread = True
+                raise
+
+        def give_up(e: FFmpegError, what: str) -> None:
+            # Exact frames may fail where keyframes don't, which is how runs over many ask.
+            if not unread and not job.exact and not isinstance(e, FFmpegStopped):
+                store.mark_unmakeable(node_id, what)
 
         with self.source.serve(entry.size, opener) as url:
             if going is not None:
                 plan = dict(going)
             else:
-                duration, width, height = await self.ffmpeg.probe(url)
+                try:
+                    duration, width, height = await self.ffmpeg.probe(url)
+                except FFmpegError as e:
+                    if not store.has_thumbnail(node_id):
+                        give_up(e, "thumb")
+                    give_up(e, "sheet")
+                    raise
                 plan = new_plan(duration, width, height)
                 learned = {k: v for k, v in (("width", width), ("height", height), ("duration", round(duration, 3)))
                            if not info.get(k)}
@@ -720,6 +781,8 @@ class ServerSheets:
                     await store.set_thumbnail(drive, node_id, _png(im))
                 except Exception as e:
                     log.info("no thumbnail of video %s: %s", node_id, e)
+                    if isinstance(e, FFmpegError):
+                        give_up(e, "thumb")
 
             first = plan["levels"]
             target = sheet_levels(plan["base"], plan["span"])
@@ -740,9 +803,11 @@ class ServerSheets:
                         exact = job.exact or frame_place(plan["base"], level, m) == 0
                         try:
                             im = await self.ffmpeg.frame(url, frame_time(plan, level, m), w, h, exact)
-                        except FFmpegError:
+                        except FFmpegError as e:
                             missed += 1
                             if not good or missed >= MISSES:
+                                if level == 0:
+                                    give_up(e, "sheet")
                                 raise
                             im = held
                         else:

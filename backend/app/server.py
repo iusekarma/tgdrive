@@ -11,6 +11,7 @@ import logging
 import math
 import mimetypes
 import os
+import secrets
 import time
 from contextlib import asynccontextmanager
 from collections import Counter
@@ -28,6 +29,7 @@ from . import crypto, db, passing, thumbs
 from .backup import BackupScheduler
 from .chunkcache import DiskCache
 from .config import Config
+from .drivestats import drive_stats
 from .gallery import Gallery
 from .hashing import HashScanner
 from .photodates import DateScanner
@@ -156,6 +158,12 @@ class UploadStart(BaseModel):
     modified: int | None = None
 
 
+class QueueGroup(BaseModel):
+    """The files a tab was given together: `id` is the tab's own, `name` the folder they are in, if one."""
+    id: int
+    name: str | None = Field(None, max_length=4096)
+
+
 class QueueItem(BaseModel):
     """One upload as a tab shows it. The server only checks what it needs to
     keep the line in order; the rest is passed on for other devices to show."""
@@ -172,6 +180,7 @@ class QueueItem(BaseModel):
     until: float | None = None
     wait: dict[str, Any] | None = None
     error: str | None = Field(None, max_length=1000)
+    group: QueueGroup | None = None
 
 
 ClientId = Annotated[str, Field(min_length=8, max_length=64)]
@@ -236,6 +245,12 @@ class SheetsMake(BaseModel):
     model_config = {"extra": "forbid"}
     levels: int | None = Field(None, ge=1, le=thumbs.SHEET_LEVELS)
     exact: bool = False
+
+
+class SheetsMakeMany(SheetsMake):
+    """`again`: those ffmpeg could make none of before too."""
+    ids: NodeIds
+    again: bool = False
 
 
 class SheetsClaim(BaseModel):
@@ -1234,7 +1249,7 @@ async def drive_faces(drive: Drive = Depends(unlocked_drive), faces: FaceFinder 
     and the photos themselves too, not only thumbnails (`full`),
     and the only `folders` looked in, null for the whole drive.
     Of `total` files, how many are still to be looked at (`missing`), have no
-    picture to look at (`blank`), are videos without preview frames (`unframed`) and have faces (`with_faces`); the `photos` a
+    picture to look at (`blank`), are videos without preview frames that could have them (`unframed`) and have faces (`with_faces`); the `photos` a
     full look has still to read, and their size, on or not; how many `people`
     the faces were put together into, and whether more are about to be
     (`grouping`); and the jobs doing each look, with their ids in /tasks."""
@@ -1301,8 +1316,7 @@ async def make_previews_for_faces(request: Request, drive: Drive = Depends(unloc
     whose frames are then looked through. Each takes a few reads of the video from Telegram."""
     sheets = _server_sheets(request)
     ids = faces.without_frames(drive)
-    for node_id in ids:
-        sheets.ask(drive, node_id, FIRST_LEVELS, False)
+    sheets.ask_many(drive, ids, FIRST_LEVELS, False)
     return {"queued": len(ids)}
 
 
@@ -1465,8 +1479,7 @@ async def make_missing_previews(request: Request, drive: Drive = Depends(unlocke
     are then looked at. Each takes a few reads of the video from Telegram."""
     sheets = _server_sheets(request)
     ids = vision.without_picture(drive)
-    for node_id in ids:
-        sheets.ask(drive, node_id, 1, False)
+    sheets.ask_many(drive, ids, 1, False)
     return {"queued": len(ids)}
 
 
@@ -1752,8 +1765,9 @@ async def start_imports(body: ImportStart, request: Request, name: str,
         magnets = []
     if not sources and not magnets:
         raise HTTPException(400, skipped[0] if len(skipped) == 1 else "no links or curl commands found")
-    started = [imports.describe(j) for j in imports.add(drive, name, body.parent_id, sources, body.mode)]
-    started += [torrents.describe(j) for j in torrents.add_magnets(drive, name, body.parent_id, magnets)]
+    batch = secrets.token_hex(8) if len(sources) + len(magnets) > 1 else None
+    started = [imports.describe(j) for j in imports.add(drive, name, body.parent_id, sources, body.mode, batch)]
+    started += [torrents.describe(j) for j in torrents.add_magnets(drive, name, body.parent_id, magnets, batch)]
     return {"imports": started, "skipped": skipped}
 
 
@@ -1924,6 +1938,23 @@ async def debug_details(node_id: str, request: Request, drive: Drive = Depends(u
     return details
 
 
+@router.get("/drives/{name}/debug")
+async def debug_drive(request: Request, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+    """What the whole drive is made of; see app/drivestats.py. Only when
+    TGDRIVE_DEBUG is on; reads the database and local disk, not Telegram."""
+    if not request.app.state.cfg.debug:
+        raise HTTPException(404, "debug details are off; set TGDRIVE_DEBUG=true")
+    traffic: Traffic = request.app.state.traffic
+    ids, messages = store.chunk_messages(drive, None)
+    return {
+        "drive": {"id": drive.id, "name": drive.name, "protected": drive.protected},
+        **await drive_stats(store, drive),
+        "traffic": {"since": traffic.started, **traffic.of_messages(messages).as_dict(),
+                    "served": sum(traffic.served.get(i, 0) for i in ids)},
+        "reformat": request.app.state.reformat.status(drive),
+    }
+
+
 @router.post("/drives/{name}/traffic")
 async def traffic_of(body: NodeList, request: Request, drive: Drive = Depends(unlocked_drive),
                      store: Storage = Depends(get_store)):
@@ -1970,7 +2001,7 @@ async def list_tasks(request: Request, session: Session = Depends(unlocked_vault
 
 @router.post("/tasks/action", status_code=204)
 async def task_action(body: TaskAction, request: Request, session: Session = Depends(unlocked_vault)):
-    """One of the actions a task lists for itself."""
+    """One of the actions a task lists for itself. With a group's id: that, for each of its tasks that takes it now."""
     await request.app.state.tasks.act(body.id, body.action, _drive_visible(request, session))
     return Response(status_code=204)
 
@@ -2444,6 +2475,26 @@ async def make_sheets(node_id: str, body: SheetsMake, request: Request, drive: D
     if store.stat(drive, node_id).kind != "file":
         raise HTTPException(400, "not a file")
     return sheets.ask(drive, node_id, body.levels, body.exact)
+
+
+@router.post("/drives/{name}/sheets/make", status_code=202)
+async def make_many_sheets(body: SheetsMakeMany, request: Request, drive: Drive = Depends(unlocked_drive),
+                           store: Storage = Depends(get_store)):
+    """The same for many videos, listed in /tasks as one group (`group`: its
+    id there). Leaves out ids not found, those stored in the old format
+    (`legacy`), of which each frame would cost a whole piece from Telegram,
+    and, unless asked for `again`, those ffmpeg could make none of before (`failed`)."""
+    sheets = _server_sheets(request)
+    ids, legacy, failed = [], [], []
+    hopeless = set() if body.again else store.without_sheet_for_good(drive)
+    for node_id in dict.fromkeys(body.ids):
+        try:
+            formats = store.chunk_formats(drive, node_id)
+        except (NotFound, StorageError):
+            continue
+        (failed if node_id in hopeless else legacy if formats["legacy"] else ids).append(node_id)
+    batch = sheets.ask_many(drive, ids, body.levels, body.exact)
+    return {"group": f"group:preview:{batch}", "queued": len(ids), "legacy": legacy, "failed": failed}
 
 
 @router.post("/drives/{name}/sheets/claim", status_code=204)

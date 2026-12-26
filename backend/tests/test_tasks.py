@@ -150,7 +150,7 @@ class TasksApiTest(unittest.TestCase):
         up = listed["upload:tab-aaaa:1"]
         self.assertEqual((up["state"], up["progress"], up["actions"]),
                          ("running", {"done": 40, "total": 100, "unit": "bytes"}, ["cancel"]))
-        self.assertEqual(listed["upload:tab-aaaa:3"]["actions"], ["cancel", "first"])
+        self.assertEqual(listed["upload:tab-aaaa:3"]["actions"], ["pause", "cancel", "first"])
         self.assertEqual([t["id"] for t in self.tasks()["tasks"]][:3],
                          ["upload:tab-aaaa:1", "upload:tab-aaaa:2", "upload:tab-aaaa:3"])
 
@@ -169,6 +169,68 @@ class TasksApiTest(unittest.TestCase):
         self.assertEqual(self.act(imp["id"], "dismiss").status_code, 204)
         self.assertEqual([t for t in self.tasks()["tasks"] if t["kind"] == "import"], [])
         self.assertEqual(self.act("nothing:1", "cancel").status_code, 404)
+
+    def test_uploads_picked_together(self):
+        c = self.c
+        group = {"id": 7, "name": "Trip"}
+        items = [{"id": 1, "status": "uploading", "name": "Trip/a", "size": 9, "group": group},
+                 {"id": 2, "status": "queued", "name": "Trip/b", "size": 9, "group": group},
+                 {"id": 3, "status": "queued", "name": "Trip/c", "size": 9, "group": group},
+                 {"id": 4, "status": "queued", "name": "alone", "size": 9}]
+        sync = lambda **kw: c.post("/api/uploads/sync", json={"client": "tab-aaaa", **kw}).json()
+        sync(items=items)
+        listed = {t["name"]: t for t in self.tasks()["tasks"]}
+        gid = listed["Trip/a"]["group"]["id"]
+        self.assertEqual(listed["Trip/c"]["group"], {"id": gid, "name": "Trip"})
+        self.assertIsNone(listed["alone"]["group"])
+
+        self.assertEqual(self.act(gid, "pause").status_code, 204)
+        states = lambda: {t["name"]: t["state"] for t in self.tasks()["tasks"] if t["kind"] == "upload"}
+        self.assertEqual(states(), {"Trip/a": "running", "Trip/b": "paused", "Trip/c": "paused", "alone": "queued"})
+        self.assertEqual([i["paused"] for i in sync()["items"]], [False, True, True, False])
+        self.assertEqual(self.act(gid, "pause").status_code, 404)   # none left that takes it
+        self.assertEqual(self.act(gid, "resume").status_code, 204)
+        self.assertEqual(states()["Trip/b"], "queued")
+
+        sync(items=[{"id": 5, "status": "queued", "name": "early", "size": 9}])
+        self.act("upload:tab-aaaa:5", "first")
+        self.act(gid, "first")   # before it, in their own order
+        self.assertEqual(sync()["order"], [f"tab-aaaa:{i}" for i in (1, 2, 3, 5, 4)])
+        self.act(gid, "cancel")
+        self.assertEqual([i["id"] for i in sync()["items"] if i["cancel"]], [1, 2, 3])
+
+    def test_links_pasted_together(self):
+        c = self.c
+        gone = asyncio.Event()
+
+        async def answer(request):
+            if "slow" in str(request.url):
+                await gone.wait()
+            return httpx.Response(404)
+
+        self._client.app.state.imports._client = lambda verify: httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        text = "\n".join(f"https://e.example/{n}" for n in ("slow1.bin", "slow2.bin", "c.bin", "d.bin"))
+        self.assertEqual(c.post("/api/drives/main/imports", json={"text": text}).status_code, 201)
+        states = lambda: {t["name"]: t["state"] for t in self.tasks()["tasks"] if t["kind"] == "import"}
+
+        def until(want):
+            for _ in range(250):
+                if states() == want:
+                    return
+                time.sleep(0.02)
+            self.assertEqual(states(), want)
+
+        until({"slow1.bin": "running", "slow2.bin": "running", "c.bin": "queued", "d.bin": "queued"})   # two at a time
+        [gid] = {t["group"]["id"] for t in self.tasks()["tasks"] if t["kind"] == "import"}
+        self.act(gid, "pause")
+        self._client.portal.call(gone.set)
+        until({"slow1.bin": "error", "slow2.bin": "error", "c.bin": "paused", "d.bin": "paused"})
+        time.sleep(0.1)
+        self.assertEqual(states()["c.bin"], "paused")   # though there is room for it
+        self.act(gid, "resume")
+        until(dict.fromkeys(("slow1.bin", "slow2.bin", "c.bin", "d.bin"), "error"))
+        self.act(gid, "dismiss")
+        self.assertEqual(states(), {})
 
     def test_hold(self):
         state = self._client.app.state

@@ -504,6 +504,9 @@ class Job:
     live: Live | None = None       # makes a video's previews while it is streamed
     switching: bool = False        # the attempt was stopped to start over another way
     wake: asyncio.Event = field(default_factory=asyncio.Event)   # ends a wait to try again
+    batch: str | None = None       # those started together
+    paused: bool = False           # waiting its turn, and passed over until resumed
+    unpaused: asyncio.Event = field(default_factory=asyncio.Event)
     run_start: tuple[float, int] | None = None
     finished_at: float | None = None
     task: asyncio.Task | None = None
@@ -558,14 +561,14 @@ class UrlImports:
     # --- what the API asks for
 
     def add(self, drive: Drive, drive_name: str, parent_id: str | None, sources: list[Source],
-            mode: str = "auto") -> list[Job]:
+            mode: str = "auto", batch: str | None = None) -> list[Job]:
         if mode not in MODES:
             raise StorageError(f"mode is one of {', '.join(MODES)}")
         self.store.list(drive, parent_id)   # NotFound, or StorageError if it isn't a folder
         jobs = []
         for source in sources:
             job = Job(secrets.token_hex(8), drive, drive_name, parent_id, source, name_from_url(source.url),
-                      mode=mode)
+                      mode=mode, batch=batch)
             self._jobs[job.id] = job
             self.kept.add(drive, job.id, self._setup(job), self._state(job))
             self._start(job)
@@ -581,6 +584,19 @@ class UrlImports:
         if job.status in ACTIVE and job.task is not None:
             job.task.cancel()
             await asyncio.gather(job.task, return_exceptions=True)
+
+    def pause(self, job_id: str) -> None:
+        """Keeps a download waiting its turn from starting. In memory only: a restart lifts it."""
+        job = self._get(job_id)
+        if job.status != "queued":
+            raise StorageError("only a download that hasn't started can be paused")
+        job.paused = True
+        job.unpaused.clear()
+
+    def resume(self, job_id: str) -> None:
+        job = self._get(job_id)
+        job.paused = False
+        job.unpaused.set()
 
     def retry(self, job_id: str) -> None:
         job = self._get(job_id)
@@ -691,7 +707,7 @@ class UrlImports:
         job = Job(job_id, drive, drive.name, setup.get("parent_id"), source, state["name"],
                   status="error" if state.get("status") == "error" else "queued",
                   size=state.get("size"), error=state.get("error"), named=state.get("named", False),
-                  mode=state.get("mode", "auto"), upload_id=state.get("upload_id"))
+                  mode=state.get("mode", "auto"), upload_id=state.get("upload_id"), batch=setup.get("batch"))
         if job.upload_id:
             try:
                 job.stored = self.store.upload_state(drive, job.upload_id).stored
@@ -719,7 +735,7 @@ class UrlImports:
         src = job.source
         return {"url": src.url, "method": src.method, "headers": [list(h) for h in src.headers],
                 "body": base64.b64encode(src.body).decode() if src.body is not None else None,
-                "verify": src.verify, "parent_id": job.parent_id}
+                "verify": src.verify, "parent_id": job.parent_id, "batch": job.batch}
 
     @staticmethod
     def _state(job: Job) -> dict:
@@ -766,6 +782,7 @@ class UrlImports:
             "wait": wait and {"reason": wait.reason, "attempt": wait.attempt, "attempts": wait.attempts,
                               "until": wait_until * 1000},
             "error": job.error,
+            "paused": job.paused,
             "entry": job.entry_id,
             "mode": job.mode,
             "using": job.using,
@@ -807,8 +824,12 @@ class UrlImports:
     async def _run(self, job: Job) -> None:
         send_priority.set(IMPORT)   # this task's own context: behind uploads people wait on
         try:
-            async with self._gate:
-                await self._tries(job)
+            while True:
+                async with self._gate:
+                    if not job.paused:
+                        await self._tries(job)
+                        break
+                await job.unpaused.wait()   # without holding a turn others could use
         except asyncio.CancelledError:
             if self._stopping:   # the server is stopping: kept as it is, to carry on after
                 raise
@@ -830,6 +851,7 @@ class UrlImports:
             self.kept.remove(job.id)
         finally:
             job.speed = self._speed(job) if job.status == "done" else None
+            job.paused = False
             job.note = job.until = None
             job.wait = None
             job.inner = None

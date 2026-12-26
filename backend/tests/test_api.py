@@ -142,6 +142,58 @@ class ApiTest(unittest.TestCase):
         self.assertEqual((d["thumbnail"]["telegram"], d["sheets"]), (None, []))
         self.assertEqual(c.get(f"/api/drives/main/nodes/{folder['id']}/debug").json()["children"], 1)
 
+    def test_debug_drive(self):
+        c = self.c
+        url = "/api/drives/main/debug"
+        self.assertEqual(c.get(url).status_code, 404)
+        self._client.app.state.cfg.debug = True
+        d = c.get(url).json()   # nothing in it yet
+        self.assertEqual((d["totals"]["files"], d["kinds"], d["telegram"]["messages"]), (0, [], 0))
+
+        def put(name, data, parent=None):
+            params = {"filename": name, **({"parent": parent} if parent else {})}
+            r = c.put("/api/drives/main/files", params=params, content=data)
+            self.assertEqual(r.status_code, 201, r.text)
+            return r.json()["id"]
+        docs, old = (c.post("/api/drives/main/folders", json={"name": n}).json()["id"] for n in ("docs", "old"))
+        big = os.urandom(5000)
+        lost = put("a.bin", big)
+        put("b.BIN", big, docs)
+        put("gone.bin", big, old)
+        c.post("/api/drives/main/nodes/trash", json={"ids": [old]})
+        png = BytesIO()
+        Image.new("RGB", (20, 10), "red").save(png, "PNG")
+        one, two = put("one.png", png.getvalue()), put("two.png", b"not a picture")
+        self.assertEqual(c.put(f"/api/drives/main/files/{one}/thumbnail", content=png.getvalue()).status_code, 204)
+        put("small.ts", b"let x = 1")
+        put("noext", b"")
+        store = self._client.app.state.store
+        with store.conn:
+            store.conn.execute("DELETE FROM chunks WHERE node_id = ? AND idx = 4", (lost,))
+
+        r = c.get(url)
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        t = d["totals"]
+        self.assertEqual((t["files"], t["folders"], t["trashed_files"], t["trashed_folders"]), (6, 1, 1, 1))
+        self.assertEqual((t["bytes"], t["trashed_bytes"], t["deepest"]),
+                         (10000 + len(png.getvalue()) + 13 + 9, 5000, 2))
+        kinds = {k["ext"]: k for k in d["kinds"]}
+        self.assertEqual({e: k["files"] for e, k in kinds.items()}, {"bin": 2, "png": 2, "ts": 1, "": 1})
+        self.assertEqual((kinds["png"]["thumbs"], kinds["png"]["previews"]), (1, 0))
+        self.assertEqual(d["copies"], {"contents": 1, "files": 1, "bytes": 5000})
+        self.assertEqual(sum(s["files"] for s in d["sizes"]), 6)
+        self.assertEqual(sum(m["files"] for m in d["months"]), 6)
+        # The big files' chunks but the one lost. A snapshot may have sent the small files' pack by now, or not.
+        self.assertEqual(d["telegram"]["single"], 14)
+        self.assertEqual(d["here"]["waiting_files"] + d["telegram"]["packed_files"], 4)
+        self.assertEqual(d["trouble"]["broken"], 1)
+        self.assertEqual([(f["id"], f["stored"]) for f in d["trouble"]["files"]], [(lost, 4096)])
+        self.assertGreaterEqual(d["traffic"]["sent"], 14)
+
+        self.assertEqual(c.post("/api/drives/main/lock").status_code, 204)
+        self.assertEqual(c.get(url).status_code, 401)
+
     def test_debug_activity(self):
         c = self.c
         self.assertEqual(c.get("/api/debug/activity").status_code, 404)

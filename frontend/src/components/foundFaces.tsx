@@ -5,13 +5,11 @@ import { useEffect, useRef, useState } from "react";
 import { api, ApiError, type FoundFace } from "../api";
 import { BarButton, SelectionFrame } from "./browserBars";
 import { Empty } from "./galleryBars";
-import { FacePicture, peopleKey, useRefreshPeople, WhoDialog } from "./people";
+import { assignAll, FacePicture, FACES_AT_ONCE as AT_ONCE, peopleKey, useRefreshPeople, WhoDialog } from "./people";
 import { ErrorNote } from "./ui";
 import { Viewer } from "./viewer";
 
 const PAGE = 200;
-/** The most faces one request may say something of. */
-const AT_ONCE = 1000;
 
 const facesText = (n: number) => `${n.toLocaleString()} ${n === 1 ? "face" : "faces"}`;
 
@@ -196,10 +194,7 @@ export function useFoundFaces({ drive, folder, loose, enabled, onNotice }: {
   async function assign(whom: FoundFace[], to: { person: string } | { name: string } | null, name: string) {
     const ids = whom.map((f) => f.id);
     try {
-      for (let i = 0; i < ids.length; i += AT_ONCE) {
-        const { person } = await api.assignFaces(drive, ids.slice(i, i + AT_ONCE), to);
-        if (person) to = { person };   // someone new is made once
-      }
+      await assignAll(drive, ids, to);
       setNaming(null);
       clear();
       onNotice(`${facesText(ids.length)} ${ids.length === 1 ? "is" : "are"} ${name} now`);

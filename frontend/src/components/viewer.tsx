@@ -249,7 +249,7 @@ function VideoPreview({
   known.current = sheets;
   const [started, setStarted] = useState(false);
   useEffect(() => {
-    if (!started || !info.isSuccess || !canSheet(entry)) return;
+    if (!started || !info.isSuccess || !canSheet(entry) || entry.sheet_failed) return;
     const run = new AbortController();
     const timer = setTimeout(() => {
       const have = known.current;

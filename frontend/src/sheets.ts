@@ -54,6 +54,16 @@ export const canSheet = (entry: Entry) =>
   previewKind(entry.name, entry.size) === "video" &&
   (onServer || !isTransportStream(entry.name));
 
+/** Whether a run over many files should make the file's: it has none, and
+ * wasn't found to be one none can be made of. */
+export const lacksSheet = (entry: Entry) => canSheet(entry) && !entry.sheet && !entry.sheet_failed;
+
+/** Whether it has none because the server failed to make any. */
+export const sheetFailed = (entry: Entry) => canSheet(entry) && !entry.sheet && !!entry.sheet_failed;
+
+/** Whether the server makes them (as far as is known yet), and so lists the work itself. */
+export const sheetsOnServer = () => onServer;
+
 const POLL = 1500;
 
 const pause = (ms: number, signal?: AbortSignal) =>
@@ -72,18 +82,51 @@ const pause = (ms: number, signal?: AbortSignal) =>
 export type ServerOptions = Pick<MakeOptions, "upTo" | "exact" | "signal" | "onLevel" | "onProgress"> & {
   /** Let the server carry on when `signal` stops this: a video left, not a run stopped. */
   keep?: boolean;
+  /** Asked for already (see queueSheets): its work is only followed. */
+  queued?: boolean;
+  /** It was cancelled, here or on the Tasks page, before it made any. */
+  onCancelled?: () => void;
 };
+
+/** Videos the server left out of a run, having failed to make any of them before the listing here said so. */
+const hopeless = new Set<string>();
+
+/** The most videos one request may ask for. */
+const ASK_MOST = 10_000;
+
+/** Has the server queue sheets of all these videos at once, so that Tasks shows
+ * them together; makeStoredSheets then follows each (`queued`). When `signal`
+ * stops the run, those not made yet are cancelled. Those it failed to make before are
+ * left out unless `again`. False where the server doesn't make them. */
+export async function queueSheets(
+  drive: string, ids: string[], upTo: number, exact: boolean, again: boolean, signal: AbortSignal,
+): Promise<boolean> {
+  if (!(await serverAnswer)) return false;
+  for (let i = 0; i < ids.length && !signal.aborted; i += ASK_MOST) {
+    const { group, legacy, failed } = await api.askManySheets(drive, ids.slice(i, i + ASK_MOST), upTo, exact, again);
+    if (again) for (const id of ids) hopeless.delete(`${drive}\n${id}`);
+    for (const id of legacy) oldFormat.add(`${drive}\n${id}`);
+    for (const id of failed) hopeless.add(`${drive}\n${id}`);
+    const stop = () => void api.taskAction(group, "cancel").catch(() => undefined);
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+  }
+  return true;
+}
 
 /** Has the server make the video's sheets, and follows its work. Resolves to
  * the details once it is over, or null if it made none. */
 export async function makeSheetsOnServer(
   drive: string,
   id: string,
-  { upTo, exact = false, signal, onLevel, onProgress, keep = false }: ServerOptions = {},
+  { upTo, exact = false, signal, onLevel, onProgress, keep = false, queued = false, onCancelled }: ServerOptions = {},
 ): Promise<FileInfo | null> {
   let job: SheetsJob;
   try {
-    job = await api.askSheets(drive, id, upTo !== undefined && Number.isFinite(upTo) ? upTo : undefined, exact);
+    if (queued && hopeless.has(`${drive}\n${id}`)) return null;   // left out of what was queued
+    job = queued ? await api.sheetsJob(drive, id) : { state: "none" };
+    // Forgotten a while after it was done, or by a restart: asking makes only what is missing.
+    if (job.state === "none") job = await api.askSheets(drive, id, upTo !== undefined && Number.isFinite(upTo) ? upTo : undefined, exact);
   } catch {
     return null;
   }
@@ -102,6 +145,7 @@ export async function makeSheetsOnServer(
         onLevel?.(job.info);
       }
       if (job.progress !== undefined) onProgress?.(job.progress);
+      if (job.state === "cancelled" && !info) onCancelled?.();
       if (job.state !== "queued" && job.state !== "working") return info;
       await pause(POLL, signal);
       job = await api.sheetsJob(drive, id);
@@ -118,7 +162,7 @@ export async function makeSheetsOnServer(
 export async function makeStoredSheets(
   drive: string,
   entry: Entry,
-  options: MakeOptions & { keep?: boolean } = {},
+  options: MakeOptions & Pick<ServerOptions, "keep" | "queued" | "onCancelled"> = {},
 ): Promise<FileInfo | null> {
   if (await serverAnswer) return makeSheetsOnServer(drive, entry.id, options);
   if (isTransportStream(entry.name)) return null;
@@ -642,7 +686,7 @@ export function sheetsAfterRewrite(drive: string, items: Entry[] | null) {
   const files = new Map(w.files.map((f) => [f.id, f]));
   for (const item of items ?? []) {
     if (item.kind === "dir") folders.add(item.id);
-    else if (canSheet(item) && !item.sheet) files.set(item.id, { id: item.id, name: item.name, size: item.size });
+    else if (lacksSheet(item)) files.set(item.id, { id: item.id, name: item.name, size: item.size });
   }
   if (items !== null && folders.size === w.folders.length && files.size === w.files.length) return;
   const next = { all: w.all || items === null, folders: [...folders], files: [...files.values()], since: Date.now() };
@@ -671,7 +715,7 @@ export async function rewrittenVideos(drive: string, w: Waiting): Promise<Entry[
   const found = new Map<string, Entry>();
   for (const folder of w.all ? [null] : w.folders) {
     try {
-      for (const e of (await api.tree(drive, folder)).entries) if (canSheet(e) && !e.sheet) found.set(e.id, e);
+      for (const e of (await api.tree(drive, folder)).entries) if (lacksSheet(e)) found.set(e.id, e);
     } catch {
       /* gone */
     }

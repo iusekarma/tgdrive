@@ -804,6 +804,15 @@ other filters leave out is left out here too.
 it is indexed and with which model, and its technical details show all that is
 stored of it (`debug_details()`).
 
+## drivestats.py
+
+`drive_stats()`, for `GET /api/drives/{name}/debug` (`TGDRIVE_DEBUG`): files by
+extension with how many have a thumbnail, a preview, a date and so on, the
+Telegram messages they are in, copies, files whose chunks don't come to their
+size, and what the drive's photos, music and rows amount to. The
+queries run on the event loop; decrypting every name and file's details is
+done in a thread.
+
 ## passing.py
 
 Reads new files as their chunks pass through on the way to Telegram, so
@@ -1340,6 +1349,15 @@ too, without actions.
   `first` moves it in front of the files waiting (`UploadQueue.first`); the
   tabs start files in the line's order. For a video preview, `first` puts it
   before every other (`ServerSheets.first`).
+- **Groups.** Tasks started together have the same `group` (`id`, `name`):
+  files picked together (the tab sends its `group` with each), links and
+  magnets pasted together (kept with the jobs through a restart), videos asked
+  for with `ask_many`, and a drive's newly stored videos. An action on the group's id
+  is done to each of its tasks that takes it now; 404 when none does.
+- An upload, a link download or a video preview that is still waiting can be
+  paused: the line passes over it (`UploadQueue.pause`, `UrlImports.pause`,
+  `ServerSheets.pause`). One that has started goes on. Torrents can't be: aria2
+  downloads them all at once. These pauses are in memory, so a restart lifts them.
 - Tasks in a drive the session hasn't unlocked are left out, and only
   counted in `hidden`. Acting on one answers 404.
 - **`hold(True)`** pauses background work: `Reformatter`, `TagScanner`, `HashScanner` and
@@ -1463,9 +1481,23 @@ tell who made them.
   `CLAIM` (180) more seconds; if its tab is closed or frozen, the server
   takes over. `ask` (`POST
   /sheets/make`) queues a video ahead of those, to make up to `levels`
-  levels, going on from any it has. One job runs at a time. The queue is in
+  levels, going on from any it has. `ask_many` (`POST
+  /drives/{name}/sheets/make`) does so for a whole run as one batch. There is one job
+  for a video, whoever asks: asked for again while it waits, that job is widened to the most levels
+  asked for, and stays in its first batch; while it is worked on, it stands; once done, only levels it
+  doesn't have are made. One job runs at a time. The queue is in
   memory and holds the keys of the drives it has work in until that work is
   done, as a rewrite does; a restart forgets it.
+- **Videos that can't be done.** When ffmpeg fails on a video itself, it is
+  marked in the database (`Storage.mark_unmakeable`; `sheet_failed` and
+  `thumb_failed` on its entry), for its preview, its thumbnail or both. Runs
+  over many files leave it out: **Make video previews**, **Make thumbnails**,
+  `POST /sheets/make` (which lists it in `failed`, unless told to try `again`), previews for faces and for
+  search by content, and those made during a rewrite. So does opening it in
+  the viewer, for its preview. It isn't marked when part of the file couldn't
+  be fetched, when ffmpeg timed out or was killed, or when exact frames were
+  asked for. Asking for that one file still tries again, and success takes
+  the mark away.
 
 In the UI, a browser still makes a video's sheets from its local copy right
 after uploading it, with WebCodecs (`frontend/src/frames.ts`): a `<video>` in

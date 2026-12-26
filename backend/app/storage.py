@@ -147,6 +147,9 @@ class Entry:
     sheet: bool = False
     #: Starred by the user (see node_stars).
     starred: bool = False
+    #: A video ffmpeg couldn't make one of (see Storage.mark_unmakeable): not to be tried again unasked.
+    thumb_failed: bool = False
+    sheet_failed: bool = False
 
 
 @dataclass
@@ -1053,11 +1056,17 @@ class Storage:
 
     def _entry(self, drive: Drive, r: sqlite3.Row, starred: set[str] | None = None) -> Entry:
         """`starred`, the drive's starred ids, saves a query per entry when there are many."""
-        file = r["kind"] == "file"
         star = r["id"] in starred if starred is not None else self.conn.execute(
             "SELECT 1 FROM node_stars WHERE node_id = ?", (r["id"],)).fetchone() is not None
-        return Entry(r["id"], r["kind"], drive.keys.decrypt_name(r["id"], r["name_enc"]), r["size"],
-                     r["created_at"], file and self.has_thumbnail(r["id"]), file and self.has_sheet(r["id"]), star)
+        return self._made_entry(r, drive.keys.decrypt_name(r["id"], r["name_enc"]), star)
+
+    def _made_entry(self, r: sqlite3.Row, name: str, starred: bool) -> Entry:
+        """The entry of a node, with what has been made of it."""
+        file = r["kind"] == "file"
+        thumb, sheet = file and self.has_thumbnail(r["id"]), file and self.has_sheet(r["id"])
+        failed = self._unmakeable(r["id"]) if file and not (thumb and sheet) else set()
+        return Entry(r["id"], r["kind"], name, r["size"], r["created_at"], thumb, sheet, starred,
+                     not thumb and "thumb" in failed, not sheet and "sheet" in failed)
 
     def stat(self, drive: Drive, node_id: str) -> Entry:
         row = self._node(drive, node_id)
@@ -1157,9 +1166,7 @@ class Storage:
             while parent is not None and parent in names:  # stops at parent_id, which isn't among them
                 crumbs.append((parent, names[parent]))
                 parent = parents[parent]
-            file = r["kind"] == "file"
-            entry = Entry(r["id"], r["kind"], names[r["id"]], r["size"], r["created_at"],
-                          file and self.has_thumbnail(r["id"]), file and self.has_sheet(r["id"]), r["id"] in starred)
+            entry = self._made_entry(r, names[r["id"]], r["id"] in starred)
             results.append((entry, above + crumbs[::-1]))
         return results, len(hits)
 
@@ -1774,7 +1781,8 @@ class Storage:
             watcher = self.watch_stored(name, node["size"], self.info(drive, node_id), wants_thumb,
                                         self.wants_photo(drive, node_id))
             live = None
-            if previews and self.live_video is not None and not self.has_sheet(node_id):
+            if (previews and self.live_video is not None and not self.has_sheet(node_id)
+                    and "sheet" not in self._unmakeable(node_id)):
                 live = self.live_video.start(name, node["size"], lambda a, b: self.peek(drive, node_id, a, b), previews)
         except Exception:   # the read itself matters more
             log.warning("could not look at what is known of %s", node_id, exc_info=True)
@@ -2687,8 +2695,8 @@ class Storage:
         return {"chunks": total["chunks"], "legacy": total["legacy"], "messages": total["messages"],
                 "packed": total["packed"] == 1, "waiting": total["waiting"] == 1, "shared": shared}
 
-    def chunk_messages(self, drive: Drive, node_ids: list[str]) -> tuple[list[str], set[tuple[str, int]]]:
-        """The files among and under the given items, and the Telegram
+    def chunk_messages(self, drive: Drive, node_ids: list[str] | None) -> tuple[list[str], set[tuple[str, int]]]:
+        """The files among and under the given items (or the whole drive), and the Telegram
         messages their chunks are in (a pack once). Reads only the database."""
         prefix, files, params = self._files_in(drive, node_ids)
         ids = [r[0] for r in self.conn.execute(f"{prefix}SELECT n.id {files}", params)]
@@ -3562,6 +3570,7 @@ class Storage:
         blob = crypto.encrypt_thumbnail(file_key, node_id, webp)
         self._write_thumb(self._thumb_path(node_id), blob)
         self._thumb_failed.discard(node_id)
+        self._made(node_id, "thumb")
         old = self._forget_thumb_row(node_id)
         self._queue_thumb(node_id, len(blob))
         self._trim_thumbnails()
@@ -3701,6 +3710,33 @@ class Storage:
         self._trim_thumbnails()
         return removed
 
+    # --- what can't be made -------------------------------------------------
+
+    def _unmakeable(self, node_id: str) -> set[str]:
+        return {r[0] for r in self.conn.execute("SELECT what FROM unmakeable WHERE node_id = ?", (node_id,))}
+
+    def mark_unmakeable(self, node_id: str, what: str) -> None:
+        """ffmpeg can't make the video's thumbnail ("thumb") or preview sheets
+        ("sheet"): runs over many files leave it out from now on. It can still
+        be asked for by itself, and one made takes the mark away."""
+        with self.conn:   # nothing, if the file was deleted meanwhile
+            self.conn.execute("INSERT OR REPLACE INTO unmakeable (node_id, what, found_at) "
+                              "SELECT id, ?, ? FROM nodes WHERE id = ?", (what, int(time.time()), node_id))
+        self.version += 1
+        self.on_change()
+
+    def _made(self, node_id: str, what: str) -> None:
+        with self.conn:
+            gone = self.conn.execute("DELETE FROM unmakeable WHERE node_id = ? AND what = ?", (node_id, what)).rowcount
+        if gone:
+            self.on_change()
+
+    def without_sheet_for_good(self, drive: Drive) -> set[str]:
+        """The drive's videos marked as ones no preview sheets can be made of."""
+        return {r[0] for r in self.conn.execute(
+            "SELECT u.node_id FROM unmakeable u JOIN nodes n ON n.id = u.node_id "
+            "WHERE n.drive_id = ? AND u.what = 'sheet'", (drive.id,))}
+
     # --- video preview sheets ------------------------------------------------
 
     def has_sheet(self, node_id: str) -> bool:
@@ -3724,6 +3760,8 @@ class Storage:
         self._file_key(drive, node_id)   # not deleted meanwhile, or the row couldn't be written
         blob = crypto.encrypt_sheet(file_key, node_id, level, part, webp)
         self._write_thumb(path, blob)
+        if level == 0:
+            self._made(node_id, "sheet")
         old = self._forget_slot_row(slot)
         self._queue_thumb(slot, len(blob))
         self._trim_thumbnails()

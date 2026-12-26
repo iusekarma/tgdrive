@@ -291,8 +291,11 @@ class FaceFinder:
         return out
 
     def without_frames(self, drive: Drive) -> list[str]:
-        """Videos with no preview, of which a thumbnail is all there is to look at, if that."""
-        return [i.id for i in self.gallery.under(drive, self.people.folders(drive)) if i.kind == "video" and not i.sheet]
+        """Videos with no preview, of which a thumbnail is all there is to look
+        at, if that. Not those no preview can be made of."""
+        hopeless = self.store.without_sheet_for_good(drive)
+        return [i.id for i in self.gallery.under(drive, self.people.folders(drive))
+                if i.kind == "video" and not i.sheet and i.id not in hopeless]
 
     def new_picture(self, drive: Drive, node_id: str) -> None:
         """A browser sent the file's thumbnail: it may be one nothing could be made of before."""

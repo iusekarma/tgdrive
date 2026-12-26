@@ -164,6 +164,11 @@ erDiagram
         TEXT node_id PK,FK
         INTEGER added_at
     }
+    unmakeable {
+        TEXT node_id PK,FK
+        TEXT what PK "thumb or sheet"
+        INTEGER found_at
+    }
     node_stars {
         TEXT node_id PK,FK
         TEXT drive_id FK
@@ -268,6 +273,7 @@ erDiagram
     nodes ||--o{ nodes : "parent_id, CASCADE"
     nodes ||--o{ chunks : "ON DELETE CASCADE"
     nodes ||--o| thumbs : "ON DELETE CASCADE"
+    nodes ||--o{ unmakeable : "ON DELETE CASCADE"
 ```
 
 `vault` holds one row. Drives are not linked to it by a foreign key; the link
@@ -446,6 +452,10 @@ thumbnails (see
 [backend.md](backend.md#thumbnail-packs)), at `pack_offset`, sealed with
 the file's key exactly as in the cache. A file whose thumbnail is cached
 but has no row has one waiting to be sent (for up to a minute).
+
+`unmakeable` marks the videos ffmpeg could make no thumbnail (`thumb`) or no
+preview sheets (`sheet`) of, so that runs over many files leave them out
+(see [backend.md](backend.md#videosheetspy)). Making one takes its row away.
 
 ## Node lifecycle
 

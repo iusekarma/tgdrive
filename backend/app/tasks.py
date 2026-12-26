@@ -9,11 +9,15 @@ sends each action back to the queue it belongs to. Each task says which
 actions it takes, so the UI needn't know the rules:
 
     cancel   stop it (a browser upload: ask its tab to)
-    pause    stop after what it is doing now; resume goes on
+    pause    stop after what it is doing now, or not start; resume goes on
     resume
     retry    start a failed or cancelled download again
     dismiss  forget a stopped download
     first    move a waiting task to the front of its line
+
+Those started together (files picked together, links pasted together, videos
+asked for together, a drive's new videos) say so in their `group`, whose id
+takes the same actions, for each of them that takes it now.
 
 `hold(True)` pauses background work, for when Telegram should be left to
 what someone is watching or waiting for: rewriting, tag reading, hashing,
@@ -28,7 +32,7 @@ from collections.abc import Callable
 
 from .storage import NotFound, Storage, StorageError
 from .transport import BACKGROUND
-from .uploadqueue import UploadQueue
+from .uploadqueue import ACTIVE, UploadQueue
 
 log = logging.getLogger("tgdrive.tasks")
 
@@ -87,14 +91,20 @@ class Tasks:
                 hidden += 1
                 return
             tasks.append({"drive": names.get(drive_id) if drive_id else None, "progress": None, "speed": None,
-                          "note": None, "error": None, **task})
+                          "group": None, "note": None, "error": None, **task})
 
         for u in self.uploads.entries():
             state = _LINE_STATES.get(u["status"], "running")
-            actions = (["cancel"] if state in _ACTIVE and not u["cancel"] else []) + (["first"] if state == "queued" else [])
+            actions = ["cancel"] if state in _ACTIVE and not u["cancel"] else []
+            if state == "queued":
+                actions = ["resume", *actions] if u["paused"] else ["pause", *actions, "first"]
+                state = "paused" if u["paused"] else state
+            together = u.get("group")
             add(None, {"id": f"upload:{u['key']}", "kind": "upload", "name": u["name"], "state": state,
                        "progress": _bytes(u.get("stored", 0), u.get("size")), "speed": u.get("speed"),
-                       "note": "Stopping" if u["cancel"] and state in _ACTIVE else u.get("note"),
+                       "note": "Stopping" if u["cancel"] and u["status"] in ACTIVE else u.get("note"),
+                       "group": together and _group("upload", f"{u['client']}:{together['id']}",
+                                                    together["name"] or "Files uploaded together"),
                        "error": u.get("error"), "actions": actions})
         for kind, queue in (("import", self.imports), ("torrent", self.torrents)):
             for job in list(queue._jobs.values()):
@@ -102,9 +112,13 @@ class Tasks:
                 state = _JOB_STATES.get(d["status"], "running")
                 actions = (["cancel"] if state in _ACTIVE else
                            (["retry"] if state in ("error", "cancelled") else []) + ["dismiss"])
+                if kind == "import" and state == "queued":
+                    actions = ["resume" if job.paused else "pause", *actions]
+                    state = "paused" if job.paused else state
                 add(job.drive.id, {"id": f"{kind}:{job.id}", "kind": kind, "name": d["name"], "state": state,
                                    "progress": _bytes(d["stored"], d["size"]), "speed": d["speed"],
-                                   "note": d["note"], "error": d["error"], "actions": actions})
+                                   "note": d["note"], "error": d["error"], "actions": actions,
+                                   "group": job.batch and _group("download", job.batch, "Downloads started together")})
         runners = [("reformat", self.reformat, "pieces"), ("tags", self.scanner, "songs")]
         if self.dates is not None:
             runners.append(("dates", self.dates, "files"))
@@ -151,11 +165,17 @@ class Tasks:
                     name = self.store.stat(job.drive, job.node_id).name
                 except (NotFound, StorageError):
                     continue
-                state = "running" if job.state == "working" else "held" if self.sheets.held else "queued"
+                state = ("running" if job.state == "working" else "paused" if job.paused else
+                         "held" if self.sheets.held else "queued")
+                group = job.batch and _group("preview", job.batch, "Video previews" if job.asked else
+                                             "Previews of new videos")
                 add(job.drive.id, {"id": f"preview:{job.node_id}", "kind": "preview", "name": name, "state": state,
                                    "progress": {"done": round(job.progress * 100), "total": 100, "unit": "%"},
                                    "note": None if job.asked or state != "queued" else "After its upload",
-                                   "actions": ["cancel"] + (["first"] if state == "queued" else [])})
+                                   "group": group,
+                                   "actions": ["pause", "cancel", "first"] if state == "queued" else
+                                              ["pause", "cancel"] if state == "held" else
+                                              ["resume", "cancel"] if state == "paused" else ["cancel"]})
         waiting = self.store.waiting_to_send()
         if waiting["files"]:
             add(None, {"id": "packs", "kind": "pack", "name": "Small files waiting for their pack",
@@ -186,8 +206,11 @@ class Tasks:
 
     async def act(self, task_id: str, action: str, visible: Callable[[str], bool]) -> None:
         kind, _, ref = task_id.partition(":")
+        if kind == "group":
+            return await self._act_together(task_id, action, visible)
         if kind == "upload":
             ok = (self.uploads.cancel(ref) if action == "cancel" else
+                  self.uploads.pause(ref, action == "pause") if action in ("pause", "resume") else
                   self.uploads.first(ref) if action == "first" else None)
             if ok is None:
                 raise TaskError(f"an upload can't {action}")
@@ -203,6 +226,10 @@ class Tasks:
                 await queue.cancel(ref)
             elif action == "retry":
                 queue.retry(ref)
+            elif kind == "import" and action == "pause":
+                queue.pause(ref)
+            elif kind == "import" and action == "resume":
+                queue.resume(ref)
             elif action == "dismiss":
                 await queue.dismiss(ref)
             else:
@@ -230,17 +257,42 @@ class Tasks:
             getattr(runner, action)(ref)
             return
         if kind == "preview" and self.sheets is not None:
-            job = next((j for j in self.sheets.jobs() if j.node_id == ref), None)
+            job = self.sheets.job(ref)
             if job is None or not visible(job.drive.id):
                 raise NotFound("no such task")
             if action == "cancel":
                 self.sheets.cancel(job.drive, ref)
             elif action == "first":
                 self.sheets.first(ref)
+            elif action == "pause":
+                self.sheets.pause(ref)
+            elif action == "resume":
+                self.sheets.resume(ref)
             else:
                 raise TaskError(f"a preview can't {action}")
             return
         raise NotFound("no such task")
+
+    async def _act_together(self, group_id: str, action: str, visible: Callable[[str], bool]) -> None:
+        """The action, on each task in the group that takes it now."""
+        ids = [t["id"] for t in self.list(visible)["tasks"]
+               if t["group"] and t["group"]["id"] == group_id and action in t["actions"]]
+        if not ids:
+            raise NotFound("no task in that group takes that now")
+        if action in ("cancel", "first"):
+            # Cancelled from the back, none starts as the one before it ends;
+            # moved to the front from the back, they keep their order.
+            ids.reverse()
+        failed: Exception | None = None
+        done = 0
+        for task_id in ids:
+            try:
+                await self.act(task_id, action, visible)
+                done += 1
+            except (NotFound, StorageError) as e:   # it ended, or started, meanwhile
+                failed = e
+        if failed is not None and not done:
+            raise failed
 
     def _models(self) -> list:
         """What downloads models."""
@@ -266,6 +318,10 @@ class Tasks:
         gate = getattr(self.store.transport, "sends", None)
         if gate is not None:
             gate.hold(BACKGROUND if held else None)
+
+
+def _group(kind: str, ref: str, name: str) -> dict:
+    return {"id": f"group:{kind}:{ref}", "name": name}
 
 
 def _bytes(done: int, total: int | None) -> dict:

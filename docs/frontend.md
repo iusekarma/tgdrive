@@ -184,8 +184,13 @@ What the server is working on, shown the same way everywhere. The shell asks for
   the look for searching by content and its model in Photos, faces in People, tags in
   Music, hashes in Duplicates. It has the page's own query about the job asked
   again when the task changes, and the other way round.
+- `TaskGroupRow`, on the Tasks page: tasks started together (`grouped`), folded to one line
+  that says how many are in each state, with buttons for all of them.
 - `TaskRow`, on the Tasks page and in the chip's menu; `Progress`, the bar;
   `JobProgress`, how far a job is in the dialog that starts it; `waitText`, why it waits.
+- What this tab itself is making of a folder's files (`useRuns()` in `runs.ts`) is put before the server's tasks by
+  `useTasks`, so it is counted and listed like them, but only in this tab. Video previews the server makes are left
+  out: it lists those itself. `RunKeeper` in the shell stops runs in a drive that is locked, renamed or deleted.
 - `Offer`: something about the page to know or start, like reading songs' tags.
 
 ## components/DriveGate.tsx
@@ -285,6 +290,13 @@ rather than waiting for the next tick; closing the tab sends
 `/uploads/leave` with `sendBeacon` so the next device need not wait for the
 server to time this one out.
 
+**Hidden tabs.** Chromium may freeze a tab that isn't shown, letting it run
+only 5 seconds a minute: the file being sent goes on, but the next one waits
+for the tab. A tab holding a Web Lock isn't frozen, so while this tab has
+anything to upload it holds `tgdrive.uploading` (shared, so several tabs
+can). Browsers have Web Locks only on https and localhost; over plain http
+elsewhere, a long upload needs its tab kept in view.
+
 **Resume and retry.** `run(job)` loops:
 
 ```mermaid
@@ -382,8 +394,10 @@ frame (`preload="metadata"`), a comic or PDF only its index and first page (whic
 saved at the same time. **Read details of N songs** does the same for a folder's songs that
 have none saved (`readSongDetails()`), found with one `POST /files/info`. The folder's **⋯** menu does either for everything
 under it, subfolders included, from `GET /tree`; inside a folder it also hides it from Photos or shows it again, or says which folder it is in hides it. Audio found to have no cover art is
-remembered for as long as the tab is open (`hasNoCover()`) and not looked at again. An `AbortController` stops it when the folder,
-drive or search changes; closing the tab stops it anyway. Files whose
+remembered for as long as the tab is open (`hasNoCover()`) and not looked at again. Videos the server's ffmpeg failed on
+(`thumb_failed`, and `sheet_failed` for previews) are left out too, unless the dialog that then opens first (`MakeDialog`) is told to include them; their own menu can also try again. The run is kept in `runs.ts`, not in the page, so it goes on when the folder is
+left, at most one of each kind to a folder (previews can be asked for while thumbnails are being made): its bar is there again on coming back, and what went wrong is said then. It is a task
+on the Tasks page too. **Stop**, locking the drive or closing the tab stops it. Files whose
 thumbnail is cached on the server count as having one, and the server sends
 those to Telegram itself.
 
@@ -451,7 +465,9 @@ When a drive turns out to be locked (session idle, locked elsewhere), `DriveGate
 navigates here with `state: { unlock, from }`. The page opens the unlock
 dialog straight away and returns to the page afterwards. The sidebar uses
 the same way in: `{ unlock }` for a locked drive, `{ create: true }` for its
-create button.
+create button. After either `unlock`, the drive takes this page's place in the
+browser's history, so Back goes to the page before it; a drive unlocked from its
+card here is a new entry, and Back returns here.
 
 ## pages/SettingsPage.tsx
 
@@ -465,6 +481,14 @@ moves to its new address. Two switches (`Switch`, changed at once) say whether n
 files are looked through for people, and by content, by themselves; while one is
 off and files wait, that feature's row has **Look now**.
 
+## pages/DriveDebugPage.tsx
+
+`/d/:drive/debug`, only with `TGDRIVE_DEBUG`: what the whole drive is made of
+(`GET /api/drives/{name}/debug`), from its settings or the **⋯** menu at its top. The
+server counts by extension; the page groups those with `previewKind()` and says how
+many of the files that could have a thumbnail (`canHaveThumbnail()`) or a preview do. Counted when
+opened and on **Refresh**, not kept or polled. `/d/:drive/debug/:nodeId` (`DebugPage.tsx`) is the one of a file or folder.
+
 ## pages/TasksPage.tsx
 
 `/tasks`, linked from the sidebar: every task in one list
@@ -474,6 +498,10 @@ speed, and a button for each action the server says it takes
 (`POST /api/tasks/action`). **Pause background work** in the top bar
 holds rewriting, tag reading, hashing and video previews (`POST /api/tasks/hold`).
 Tasks in locked drives are only counted.
+
+Tasks started together are one row, which opens to them; its buttons send the action with the
+group's id, and the server does it to each. For that, a run of video previews started in Files is given
+to the server whole (`queueSheets` in `sheets.ts`) and then followed; stopping the run cancels its group.
 
 A big upload has a task for each file, so each list draws its first 50 rows and
 a button for more (`Rows` in `components/more.tsx`; the upload panel does the same,
@@ -693,7 +721,8 @@ those already named or marked as no one; the selection bar can add them. What it
 whole drive or some folders, and later the progress), `WhoDialog` (a name, or someone there is, the closest match first by
 `GET /people/likeness`; choosing
 someone for a whole person merges the two, after asking) and `FilePeople`, the
-faces in one file, which the details show for photos and videos. The tabs and
+faces in one file, which the details show for photos and videos. **Name several** there
+selects faces, those without a name to begin with, to give them one name or mark them as no one. The tabs and
 top bar are in `components/galleryBars.tsx`. The **People** tab is left out
 where `TGDRIVE_VISION` is off.
 

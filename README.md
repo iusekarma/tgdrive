@@ -513,7 +513,9 @@ one place: uploads from every device, downloads from links and torrents,
 rewriting old chunks, reading music tags, video previews, and what is
 waiting to be sent to Telegram. Each task has buttons for what it can do
 (cancel, pause, resume, retry, dismiss, or **Do next** to move it to the
-front of its line). The sidebar shows how many are going on, in red if any
+front of its line). Tasks started together, such as the files of one upload or
+the previews of a folder's videos, are one row that opens to show each, with
+buttons to pause or cancel them all; pausing lets those already being worked on finish. The sidebar shows how many are going on, in red if any
 failed, and the page a job is for shows how far it is under its title: click it to
 pause or stop it there. **Pause background work** stops rewriting, tag reading
 and video previews, so Telegram is left to what you are watching or
@@ -526,7 +528,7 @@ audio's is the cover art in its tags, if it has any. An image, video or PDF (up 
 in the viewer without one gets one then, and images uploaded other ways get one made on the server when
 first shown (up to 50 MB). **Regenerate thumbnail** in a file's menu makes a
 new one, and **Make thumbnails** in a folder makes them, three at a time, for the
-images, videos, comics, PDFs and audio there that have none (it stops when you leave the folder). Thumbnails are encrypted with their file's key and kept in the
+images, videos, comics, PDFs and audio there that have none (it goes on when you open another page, and shows under Tasks in that browser tab; closing the tab stops it). Thumbnails are encrypted with their file's key and kept in the
 channel, a few hundred to a message so they cost almost nothing against
 Telegram's rate limits, and cached on the server.
 
@@ -580,7 +582,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/uploads/sync` | The upload line every device shares: report this tab's uploads, get everyone's |
 | POST | `/api/uploads/leave` | A closing tab leaves the upload line |
 | GET | `/api/tasks` | Every task going on: uploads, downloads, rewriting, tag reading, video previews, and what waits to be sent |
-| POST | `/api/tasks/action` | Act on one task (`{"id", "action"}`: cancel, pause, resume, retry, dismiss, first) |
+| POST | `/api/tasks/action` | Act on one task, or on a `group` of them by its id (`{"id", "action"}`: cancel, pause, resume, retry, dismiss, first) |
 | POST | `/api/tasks/hold` | Pause background work, or let it go on (`{"held": true}`) |
 | POST | `/api/drives/{name}/files/{id}/cache` | Start bringing the whole file into the server's cache (onto disk with a music cache); returns `{size, cached}`, the byte ranges there already |
 | GET | `/api/drives/{name}/files/{id}/cache` | `{size, cached}`: how much of the file is in the server's cache |
@@ -591,6 +593,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · PUT · DELETE | `/api/drives/{name}/files/{id}/thumbnail` | Get, upload, or forget (to make a new one) a 320px WebP thumbnail |
 | GET | `/api/drives/{name}/files/{id}/preview` | A HEIC/HEIF image (up to 50 MB) converted to JPEG for viewing |
 | POST | `/api/drives/{name}/sheets/claim` | A browser is still to make these new videos' preview sheets (`ids`): the server leaves them to it for three more minutes |
+| POST | `/api/drives/{name}/sheets/make` | The same as below for many videos (`ids`, `levels`, `exact`), as one group of tasks; those that failed before are left out unless `again` |
 | POST · GET · DELETE | `/api/drives/{name}/files/{id}/sheets/make` | With `TGDRIVE_FFMPEG`: have the server make a video's preview sheets (up to `levels`, `exact` frames or keyframes) / how that is going (`state`, `progress`, `info`) / stop it |
 | GET · PUT | `/api/drives/{name}/files/{id}/info` | Get or merge a file's details (dimensions, length, dates, camera) |
 | GET | `/api/drives/{name}/files/{id}/chunks` | How many of the file's chunks are still in the old storage format |

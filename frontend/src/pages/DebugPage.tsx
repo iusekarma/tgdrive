@@ -56,7 +56,7 @@ export default function DebugPage() {
   );
 }
 
-function CopyJson({ data }: { data: unknown }) {
+export function CopyJson({ data }: { data: unknown }) {
   const [copied, setCopied] = useState(false);
   return (
     <Button
@@ -74,7 +74,7 @@ function CopyJson({ data }: { data: unknown }) {
   );
 }
 
-function Section({ title, children, aside }: { title: string; children: ReactNode; aside?: ReactNode }) {
+export function Section({ title, children, aside }: { title: string; children: ReactNode; aside?: ReactNode }) {
   return (
     <section className="mt-8">
       <div className="mb-2 flex items-baseline justify-between gap-4">
@@ -91,7 +91,7 @@ type Value = ReactNode | string | number | boolean | null | undefined;
 const show = (v: Value): ReactNode =>
   v === null || v === undefined ? <span className="text-muted">—</span> : typeof v === "boolean" ? (v ? "yes" : "no") : v;
 
-function Pairs({ rows }: { rows: [string, Value][] }) {
+export function Pairs({ rows }: { rows: [string, Value][] }) {
   return (
     <dl className="grid grid-cols-1 gap-x-8 rounded-xl border border-line @2xl:grid-cols-2">
       {rows.map(([k, v]) => (
@@ -104,9 +104,9 @@ function Pairs({ rows }: { rows: [string, Value][] }) {
   );
 }
 
-const bytes = (n: number | null | undefined) =>
+export const bytes = (n: number | null | undefined) =>
   n === null || n === undefined ? null : `${n.toLocaleString()} B${n >= 1024 ? ` (${formatSize(n)})` : ""}`;
-const when = (s: number) => `${formatDateTime(new Date(s * 1000))} (${s})`;
+export const when = (s: number) => `${formatDateTime(new Date(s * 1000))} (${s})`;
 
 function Flag({ on, children }: { on: boolean; children: ReactNode }) {
   if (!on) return null;
@@ -335,7 +335,7 @@ function Details({ drive, d }: { drive: string; d: DebugDetails }) {
   );
 }
 
-function Json({ data, bare = false }: { data: unknown; bare?: boolean }) {
+export function Json({ data, bare = false }: { data: unknown; bare?: boolean }) {
   return (
     <pre className={`overflow-x-auto p-3 font-mono text-xs leading-5 ${bare ? "border-t border-line" : "rounded-xl border border-line"}`}>
       {JSON.stringify(data, null, 2)}

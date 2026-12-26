@@ -1,8 +1,11 @@
+import { useQuery } from "@tanstack/react-query";
 import { Menu as MenuIcon } from "lucide-react";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Outlet, useLocation, useNavigationType } from "react-router-dom";
 
+import { api } from "../api";
 import { PlayerBar } from "../music/PlayerBar";
+import { stopRunsOutside } from "../runs";
 import { useSavedFlag } from "../saved";
 import { MasterPasswordDialog } from "./driveDialogs";
 import Sidebar from "./Sidebar";
@@ -44,6 +47,16 @@ function TaskPolling() {
   return null;
 }
 
+/** Stops what this tab is making in a drive once the drive is locked or gone, and all of it once the vault is locked. */
+function RunKeeper() {
+  const { data, isFetching } = useQuery({ queryKey: ["drives"], queryFn: api.drives });
+  useEffect(() => {
+    if (data && !isFetching) stopRunsOutside((name) => data.some((d) => d.name === name && d.unlocked));
+  }, [data, isFetching]);
+  useEffect(() => () => stopRunsOutside(() => false), []);
+  return null;
+}
+
 /**
  * Around every page: the sidebar, and the panel the page is drawn in. On wide
  * screens the panel scrolls inside the window, so the sidebar stays put;
@@ -61,6 +74,7 @@ export default function Shell() {
       <div className="pb-[var(--player-over)] lg:flex lg:h-dvh lg:flex-col lg:overflow-hidden lg:pb-0">
         <SnapshotBanner />
         <TaskPolling />
+      <RunKeeper />
         <div className="lg:flex lg:min-h-0 lg:flex-1">
           <aside className={`hidden shrink-0 transition-[width] duration-200 lg:block ${rail ? "w-[60px]" : "w-64"}`}>
             <Sidebar rail={rail} onToggleRail={() => setRail(!rail)} onMasterPassword={() => setMasterPassword(true)} />

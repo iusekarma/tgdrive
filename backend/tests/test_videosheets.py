@@ -233,6 +233,40 @@ class ServerSheetsTest(unittest.TestCase):
         self.c.post("/api/drives/main/sheets/claim", json={"ids": [node["id"]]})
         self.assertEqual(sheets._jobs[node["id"]].after, 0.0)
 
+    def test_asked_for_together(self):
+        sheets, call = self._client.app.state.server_sheets, self._client.portal.call
+        call(sheets.hold, True)
+        ids = [self.upload(f"{n}.mp4", b"\0" * (2000 + n))["id"] for n in range(3)]
+        tasks = lambda: {t["id"].partition(":")[2]: t for t in self.c.get("/api/tasks").json()["tasks"] if t["kind"] == "preview"}
+        act = lambda i, action: self.c.post("/api/tasks/action", json={"id": i, "action": action}).status_code
+        self.assertEqual({t["group"]["name"] for t in tasks().values()}, {"Previews of new videos"})
+
+        ask = lambda some: self.c.post("/api/drives/main/sheets/make", json={"ids": some, "levels": 2}).json()
+        one = ask([*ids[:2], ids[0], "gone"])
+        self.assertEqual((one["queued"], one["legacy"]), (2, []))
+        two = ask(ids)   # what is in the first already isn't queued twice, and stays there
+        self.assertEqual([tasks()[i]["group"]["id"] for i in ids], [one["group"], one["group"], two["group"]])
+        self.assertEqual(len(tasks()), 3)
+
+        self.assertEqual(act(one["group"], "pause"), 204)
+        call(sheets.hold, False)
+        job = self.wait(ids[2])   # not a video at all, but it was tried
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual([t["state"] for t in tasks().values()], ["paused", "paused"])
+        self.assertEqual(act(one["group"], "cancel"), 204)
+        self.assertEqual(tasks(), {})
+        self.assertEqual(self.c.get(f"/api/drives/main/files/{ids[0]}/sheets/make").json()["state"], "cancelled")
+
+    def test_one_already_made_isnt_made_again(self):
+        node = self.upload("a.mp4", make_video(os.path.join(self.tmp.name, "a.mp4"), "-c:v", "libx264"))
+        url = f"/api/drives/main/files/{node['id']}/sheets/make"
+        self.c.post(url, json={"levels": 2})
+        self.assertEqual(self.wait(node["id"])["state"], "done")
+        with mock.patch.object(videosheets.FFmpeg, "_run", side_effect=AssertionError("made again")):
+            self.c.post("/api/drives/main/sheets/make", json={"ids": [node["id"]], "levels": 2})
+            job = self.wait(node["id"])
+        self.assertEqual(job["state"], "done", job)
+
     def imported(self, name: str, data: bytes) -> tuple[dict, str]:
         """A download just stored, handed over as torrents and links do; it can't be read back."""
         state = self._client.app.state
@@ -293,6 +327,67 @@ class ServerSheetsTest(unittest.TestCase):
         node = self.upload("trick.mp4", b"#EXTM3U\n#EXTINF:10,\nhttp://example.invalid/x.ts\n" * 10)
         self.c.post(f"/api/drives/main/files/{node['id']}/sheets/make", json={})
         self.assertEqual(self.wait(node["id"])["state"], "failed")
+
+    def entry(self, node_id: str) -> dict:
+        return next(e for e in self.c.get("/api/drives/main/nodes").json()["entries"] if e["id"] == node_id)
+
+    def test_one_that_cant_be_made_is_left_out_of_batches(self):
+        node = self.upload("a.mp4", b"\0" * 5000)
+        one, many = f"/api/drives/main/files/{node['id']}/sheets/make", "/api/drives/main/sheets/make"
+        self.c.post(one, json={"exact": True})
+        self.assertEqual(self.wait(node["id"])["state"], "failed")
+        self.assertFalse(self.entry(node["id"])["sheet_failed"])   # keyframes may still do
+
+        self.assertEqual(self.c.post(many, json={"ids": [node["id"]]}).json()["queued"], 1)
+        self.assertEqual(self.wait(node["id"])["state"], "failed")
+        entry = self.entry(node["id"])
+        self.assertTrue(entry["sheet_failed"] and entry["thumb_failed"])
+        r = self.c.post(many, json={"ids": [node["id"]]}).json()
+        self.assertEqual((r["queued"], r["failed"]), (0, [node["id"]]))
+        r = self.c.post(many, json={"ids": [node["id"]], "again": True}).json()
+        self.assertEqual((r["queued"], r["failed"]), (1, []))
+        self.assertEqual(self.wait(node["id"])["state"], "failed")
+
+        with mock.patch.object(videosheets.FFmpeg, "probe", side_effect=videosheets.FFmpegError("no")) as probe:
+            self.c.post(one, json={})   # asked for by itself, it is tried again
+            self.wait(node["id"])
+            probe.assert_called()
+
+        picture = BytesIO()
+        Image.new("RGB", (960, 540), (1, 2, 3)).save(picture, "PNG")
+        self.c.put(f"/api/drives/main/files/{node['id']}/sheets/0/0", content=picture.getvalue())
+        self.c.put(f"/api/drives/main/files/{node['id']}/thumbnail", content=picture.getvalue())
+        self.assertEqual(self._client.app.state.store.conn.execute("SELECT COUNT(*) FROM unmakeable").fetchone()[0], 0)
+
+    def test_a_thumbnail_alone_can_fail(self):
+        node = self.upload("a.mp4", make_video(os.path.join(self.tmp.name, "a.mp4"), "-c:v", "libx264"))
+        frame = videosheets.FFmpeg.frame
+
+        async def no_thumbnail(self, url, at, w, h, exact):
+            if w == videosheets.THUMB_SIDE:
+                raise videosheets.FFmpegError("no frame there")
+            return await frame(self, url, at, w, h, exact)
+        with mock.patch.object(videosheets.FFmpeg, "frame", no_thumbnail):
+            self.c.post(f"/api/drives/main/files/{node['id']}/sheets/make", json={})
+            self.assertEqual(self.wait(node["id"])["state"], "done")
+        entry = self.entry(node["id"])
+        self.assertEqual((entry["thumb_failed"], entry["sheet"], entry["sheet_failed"]), (True, True, False))
+
+    def test_not_marked_when_it_wasnt_the_video(self):
+        node = self.upload("a.mp4", make_video(os.path.join(self.tmp.name, "a.mp4"), "-c:v", "libx264"))
+        url = f"/api/drives/main/files/{node['id']}/sheets/make"
+
+        async def unreachable(*args, **kw):
+            raise ConnectionError("Telegram is out of reach")
+            yield b""
+        with mock.patch.object(self._client.app.state.store, "download", unreachable):
+            self.c.post(url, json={})
+            self.assertEqual(self.wait(node["id"])["state"], "failed")
+        self.assertFalse(self.entry(node["id"])["sheet_failed"])
+        with mock.patch.object(videosheets.FFmpeg, "_run", side_effect=asyncio.TimeoutError):
+            self.c.post(url, json={})
+            self.assertEqual(self.wait(node["id"])["state"], "failed")
+        self.assertFalse(self.entry(node["id"])["sheet_failed"])
 
     def test_off(self):
         self._client.app.state.server_sheets = None

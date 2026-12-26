@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { FolderPlus, UserRound } from "lucide-react";
+import { Check, FolderPlus, UserRound } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 
@@ -34,6 +34,17 @@ export function useRefreshPeople(drive: string) {
       ]),
     [queryClient, drive],
   );
+}
+
+/** The most faces one request may say something of. */
+export const FACES_AT_ONCE = 1000;
+
+/** Says whose all these faces are, someone new being made once; null: no one's. */
+export async function assignAll(drive: string, ids: string[], to: { person: string } | { name: string } | null) {
+  for (let i = 0; i < ids.length; i += FACES_AT_ONCE) {
+    const { person } = await api.assignFaces(drive, ids.slice(i, i + FACES_AT_ONCE), to);
+    if (person) to = { person };
+  }
 }
 
 /** Whether there is anything to say about people: not where finding faces was
@@ -541,7 +552,8 @@ export function WhoDialog({
 
 // --- the people in one file --------------------------------------------------------
 
-/** The faces found in a file, each to say who it is. Null where there are none. */
+/** The faces found in a file, each to say who it is, or several at once (a video
+ * can have many of one person). Null where there are none. */
 export function FilePeople({ drive, id, onLeave }: { drive: string; id: string; onLeave?: () => void }) {
   const refresh = useRefreshPeople(drive);
   const server = useQuery({ queryKey: facesKey, queryFn: api.faces, staleTime: 60_000 }).data;
@@ -552,9 +564,15 @@ export function FilePeople({ drive, id, onLeave }: { drive: string; id: string; 
     staleTime: 60_000,
   }).data;
   const faces = useQuery({ queryKey: [...peopleKey(drive), "file", id], queryFn: () => api.fileFaces(drive, id), enabled: here?.enabled === true });
-  const [naming, setNaming] = useState<FileFace | null>(null);
+  const [naming, setNaming] = useState<FileFace[] | null>(null);
+  /** The ids selected; null while not selecting. */
+  const [selected, setSelected] = useState<Set<string> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const list = faces.data?.faces ?? [];
+  const chosen = list.filter((f) => selected?.has(f.id));
+  const open = list.filter((f) => !f.name && !f.nobody);
+  // Whom they are like is told by one of them, if any is large enough.
+  const first = naming && (naming.find((f) => f.known) ?? naming[0]);
   if (list.length === 0) return null;
 
   const say = (what: () => Promise<unknown>) => {
@@ -564,49 +582,122 @@ export function FilePeople({ drive, id, onLeave }: { drive: string; id: string; 
       .catch((e: Error) => setError(e.message));
   };
   const save = async (whose: { person: string } | { name: string }) => {
-    if (naming) await api.assignFaces(drive, [naming.id], whose);
-    setNaming(null);
-    await refresh();
+    if (!naming) return;
+    try {
+      await assignAll(drive, naming.map((f) => f.id), whose);
+      setNaming(null);
+      setSelected(null);
+    } finally {
+      await refresh();   // after a failure too: some may have been done
+    }
   };
+  const toggle = (face: string) =>
+    setSelected((was) => {
+      const next = new Set(was);
+      if (!next.delete(face)) next.add(face);
+      return next;
+    });
 
   return (
     <section aria-label="People" className="mt-4">
-      <h4 className="mb-2 text-[13px] text-muted">People</h4>
+      <div className="mb-2 flex min-h-7 items-center justify-between gap-2">
+        <h4 className="text-[13px] text-muted">{selected ? `${chosen.length.toLocaleString()} selected` : "People"}</h4>
+        {list.length > 1 &&
+          (selected ? (
+            <span className="flex gap-1">
+              <Button size="sm" onClick={() => setSelected(new Set(chosen.length === list.length ? [] : list.map((f) => f.id)))}>
+                {chosen.length === list.length ? "Select none" : "Select all"}
+              </Button>
+              <Button size="sm" onClick={() => setSelected(null)}>
+                Cancel
+              </Button>
+            </span>
+          ) : (
+            // Those without a name to begin with: they are what is left to say.
+            <Button size="sm" title="Give several faces one name" onClick={() => (setError(null), setSelected(new Set(open.map((f) => f.id))))}>
+              Name several
+            </Button>
+          ))}
+      </div>
       <ul className="flex flex-wrap gap-2">
         {list.map((f) => (
           <li key={f.id} className="w-16">
-            <Menu
-              label={f.name ?? "Someone without a name"}
-              align="start"
-              buttonClass="block w-full rounded-lg p-1 outline-none hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-accent"
-              trigger={
-                <>
-                  <FacePicture drive={drive} id={f.id} className={`mx-auto h-12 w-12 ${f.nobody ? "opacity-40" : ""}`} />
-                  <span className={`mt-1 block truncate text-center text-xs ${f.name ? "" : "text-muted"}`}>{f.name ?? (f.nobody ? "No one" : "Who?")}</span>
-                </>
-              }
-            >
-              {(close) => (
-                <>
-                  {f.person && (
-                    <Link to={personUrl(drive, f.person)} role="menuitem" onClick={() => (close(), onLeave?.())} className={MENU_ROW}>
-                      See their photos
-                    </Link>
-                  )}
-                  <MenuItem onSelect={() => (close(), setNaming(f))}>{f.name ? "This is someone else…" : "Who is this?…"}</MenuItem>
-                  {(f.person || !f.nobody) && <MenuDivider />}
-                  {f.person && <MenuItem onSelect={() => (close(), say(() => api.rejectFaces(drive, [f.id])))}>Not {f.name ?? "this person"}</MenuItem>}
-                  {!f.nobody && <MenuItem onSelect={() => (close(), say(() => api.assignFaces(drive, [f.id], null)))}>No one to know</MenuItem>}
-                </>
-              )}
-            </Menu>
+            {selected ? (
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={selected.has(f.id)}
+                aria-label={f.name ?? (f.nobody ? "No one" : "Someone without a name")}
+                onClick={() => toggle(f.id)}
+                className="relative block w-full rounded-lg p-1 outline-none hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <FacePicture drive={drive} id={f.id} className={`mx-auto h-12 w-12 ${f.nobody ? "opacity-40" : ""} ${selected.has(f.id) ? "ring-2 ring-accent" : ""}`} />
+                {selected.has(f.id) && (
+                  <span className="absolute right-1.5 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-accent text-paper">
+                    <Check size={11} strokeWidth={3} aria-hidden="true" />
+                  </span>
+                )}
+                <span className={`mt-1 block truncate text-center text-xs ${f.name ? "" : "text-muted"}`}>{f.name ?? (f.nobody ? "No one" : "Who?")}</span>
+              </button>
+            ) : (
+              <Menu
+                label={f.name ?? "Someone without a name"}
+                align="start"
+                buttonClass="block w-full rounded-lg p-1 outline-none hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-accent"
+                trigger={
+                  <>
+                    <FacePicture drive={drive} id={f.id} className={`mx-auto h-12 w-12 ${f.nobody ? "opacity-40" : ""}`} />
+                    <span className={`mt-1 block truncate text-center text-xs ${f.name ? "" : "text-muted"}`}>{f.name ?? (f.nobody ? "No one" : "Who?")}</span>
+                  </>
+                }
+              >
+                {(close) => (
+                  <>
+                    {f.person && (
+                      <Link to={personUrl(drive, f.person)} role="menuitem" onClick={() => (close(), onLeave?.())} className={MENU_ROW}>
+                        See their photos
+                      </Link>
+                    )}
+                    <MenuItem onSelect={() => (close(), setNaming([f]))}>{f.name ? "This is someone else…" : "Who is this?…"}</MenuItem>
+                    {(f.person || !f.nobody) && <MenuDivider />}
+                    {f.person && <MenuItem onSelect={() => (close(), say(() => api.rejectFaces(drive, [f.id])))}>Not {f.name ?? "this person"}</MenuItem>}
+                    {!f.nobody && <MenuItem onSelect={() => (close(), say(() => api.assignFaces(drive, [f.id], null)))}>No one to know</MenuItem>}
+                  </>
+                )}
+              </Menu>
+            )}
           </li>
         ))}
       </ul>
+      {selected && (
+        <div className="mt-2 flex flex-wrap gap-2">
+          <Button size="sm" variant="primary" disabled={chosen.length === 0} onClick={() => setNaming(chosen)}>
+            Who is this?…
+          </Button>
+          <Button
+            size="sm"
+            disabled={chosen.length === 0}
+            title="No one to know, or not a face"
+            onClick={() => say(() => assignAll(drive, chosen.map((f) => f.id), null).then(() => setSelected(null)))}
+          >
+            No one to know
+          </Button>
+        </div>
+      )}
       <ErrorNote>{error}</ErrorNote>
-      {naming && (
-        <WhoDialog drive={drive} title="Who is this?" face={naming.id} of={naming.id} not={naming.person ?? undefined} onClose={() => setNaming(null)}
-          onName={(name) => save({ name })} onPerson={(p) => save({ person: p.id })} />
+      {naming && first && (
+        <WhoDialog
+          drive={drive}
+          title={naming.length === 1 ? "Who is this?" : `Whose are these ${naming.length.toLocaleString()} faces?`}
+          face={first.id}
+          others={naming.filter((f) => f !== first).map((f) => ({ id: f.id, cover: f.id }))}
+          note="Only these faces are put with them, not others of the same people."
+          of={first.id}
+          not={naming.length === 1 ? (first.person ?? undefined) : undefined}
+          onClose={() => setNaming(null)}
+          onName={(name) => save({ name })}
+          onPerson={(p) => save({ person: p.id })}
+        />
       )}
     </section>
   );

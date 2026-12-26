@@ -16,6 +16,7 @@ import {
   Tag,
   Trash2,
   UserRoundPlus,
+  Wrench,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -37,6 +38,7 @@ import { Page, Topbar } from "../components/shell";
 import { Button, ErrorNote, Switch, useSubmit } from "../components/ui";
 import { useUploads } from "../components/uploads";
 import { useWork, WorkChip } from "../components/work";
+import { driveDebugPath, useDebug } from "../debug";
 import { driveUrl, duplicatesUrl, photoFoldersUrl, settingsUrl } from "../format";
 import { LibraryDialog } from "../music/LibraryDialog";
 import { plural } from "../music/pieces";
@@ -104,6 +106,7 @@ export default function SettingsPage() {
   const [open, setOpen] = useState<Open>(null);
   const close = () => setOpen(null);
   const { busy, error, run } = useSubmit();
+  const debug = useDebug();
 
   const info = useQuery({ queryKey: ["drives"], queryFn: api.drives }).data?.find((d) => d.name === drive);
   const faces = useFaces(drive);
@@ -289,6 +292,11 @@ export default function SettingsPage() {
             <Setting Icon={Network} title="WebDAV access" state={info && (info.webdav ? "On: it can be mounted as a network drive" : "Off")}>
               {info && button(info.webdav ? "Change" : "Turn on", "WebDAV access", set("webdav"))}
             </Setting>
+            {debug && (
+              <Setting Icon={Wrench} title="Technical details" state="What the drive is made of, and what its files lack">
+                {button("See them", "Technical details", () => navigate(driveDebugPath(drive)))}
+              </Setting>
+            )}
             <Setting Icon={Trash2} title="Delete drive" state="With everything in it">
               <Button size="sm" variant="danger" onClick={set("delete")}>
                 Delete…

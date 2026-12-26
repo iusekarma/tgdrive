@@ -29,6 +29,9 @@ export type Entry = {
   sheet?: boolean;
   /** Starred by the user (not a music star). */
   starred?: boolean;
+  /** A video the server's ffmpeg couldn't make one of: runs over many files leave it out. */
+  thumb_failed?: boolean;
+  sheet_failed?: boolean;
 };
 /** A photo or video in the gallery. `at` is when it was taken, last modified
  * or added (`source`); `local` means the camera's own time, given as UTC. */
@@ -221,6 +224,45 @@ export type DebugDetails = {
   reformat: unknown;
   /** null for anything but a photo or video. */
   vision: DebugVision | null;
+};
+/** What a drive is made of; only with TGDRIVE_DEBUG. See backend/app/drivestats.py. */
+export type DriveDebug = {
+  drive: { id: string; name: string; protected: boolean };
+  created_at: number;
+  totals: {
+    files: number; folders: number; bytes: number; empty_files: number; empty_folders: number;
+    trashed_files: number; trashed_folders: number; trashed_bytes: number; uploading: number;
+    deepest: number; largest: number; first_added: number | null; last_added: number | null;
+  };
+  /** By extension ("" for none), those in the trash left out. `thumbs` to `timed` count files that have it; a .ts too small to be a video is apart. */
+  kinds: {
+    ext: string; files: number; bytes: number; largest: number; thumbs: number; thumbs_failed: number; previews: number;
+    hashed: number; info: number; taken: number; titled: number; timed: number; seconds: number;
+  }[];
+  sizes: { below: number | null; files: number; bytes: number }[];
+  months: { month: string; files: number; bytes: number }[];
+  preview_levels: { levels: number; videos: number }[];
+  copies: { contents: number; files: number; bytes: number };
+  /** Messages: `single` hold a piece of one file, `packs` small files, `pictures` thumbnails, previews and faces. */
+  telegram: {
+    messages: number; single: number; packs: number; shared_packs: number; pictures: number; chunks: number;
+    formats: Record<string, number>; packed_files: number; sealed_bytes: number; thumb_rows: number; sheet_rows: number;
+    face_rows: number; picture_bytes: number; chats: { chat_id: string; messages: number }[];
+    first_message: number | null; last_message: number | null;
+  };
+  here: { waiting_files: number; waiting_bytes: number; queued_pictures: number; cached_pictures: number; cached_bytes: number };
+  /** `broken`: files whose chunks don't come to their size; the first of them in `files`. */
+  trouble: { broken: number; files: { id: string; name: string; size: number; stored: number }[]; info_unreadable: number };
+  database: { nodes: number; names: number; info: number; vectors: number; faces: number };
+  photos: {
+    search_on: boolean; model: string | null; indexed: { model: string; files: number; blank: number }[];
+    faces_on: boolean; scanned: number; scanned_full: number; unreadable: number; faces: number; faces_known: number;
+    people: number; people_named: number; albums: number; in_albums: number;
+  };
+  music: { library: boolean; plays: number; playlists: number; starred: number; rated: number };
+  starred: number;
+  traffic: Traffic & { since: number; served: number };
+  reformat: unknown;
 };
 /** ChunkFormats summed over many files, folders' contents included, with the
  * distinct Telegram `messages` they're in (a pack counts once), how many files
@@ -707,6 +749,8 @@ export type QueuedUpload = {
   wait?: (UploadWait & { until: number }) | null;
   error?: string | null;
   cancel: boolean;
+  /** Passed over in the line until resumed. */
+  paused: boolean;
 };
 /** A file the server is fetching from a link. `sent` is what it has downloaded and
  * `stored` what is safe in Telegram; `size` is null while the site hasn't said. Times are ms since the epoch. */
@@ -727,6 +771,8 @@ export type LinkImport = {
   until: number | null;
   wait: (Omit<UploadWait, "retry_in"> & { until: number }) | null;
   error: string | null;
+  /** Links only: waiting its turn, and not started until resumed. */
+  paused?: boolean;
   /** The file's id once stored. */
   entry: string | null;
   /** Links only: how it gets to Telegram, as asked (`mode`), and as the server is doing it (`using`) and why. */
@@ -745,7 +791,9 @@ export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss"
 /** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line. */
 export type Task = {
   id: string;
-  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "vision" | "faces" | "fullfaces" | "model" | "preview" | "pack" | "thumbs" | "backup";
+  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "vision" | "faces" | "fullfaces" | "model" | "preview" | "pack" | "thumbs" | "backup"
+    /** What this tab itself is making (runs.ts); the server doesn't know of these. */
+    | "makethumbs" | "makepreviews" | "readsongs";
   /** The drive it is in; null for uploads from browsers and the server's own work. */
   drive: string | null;
   name: string;
@@ -757,6 +805,8 @@ export type Task = {
   note: string | null;
   error: string | null;
   actions: TaskActionName[];
+  /** Those started together. Its id takes the same actions, for each of them that takes it now. */
+  group: { id: string; name: string } | null;
 };
 
 /** `hidden` counts the tasks in locked drives; `held`, whether background work is paused. */
@@ -1140,6 +1190,9 @@ export const api = {
   /** Has the server make a video's sheets, up to `levels` (all when left out). */
   askSheets: (drive: string, id: string, levels?: number, exact = false) =>
     request<SheetsJob>("POST", `${drivePath(drive)}/files/${id}/sheets/make`, { levels: levels ?? null, exact }),
+  /** The same for many, as one group of tasks; `legacy` are those left out, stored in the old format. */
+  askManySheets: (drive: string, ids: string[], levels: number, exact: boolean, again: boolean) =>
+    request<{ group: string; queued: number; legacy: string[]; failed: string[] }>("POST", `${drivePath(drive)}/sheets/make`, { ids, levels, exact, again }),
   sheetsJob: (drive: string, id: string) => request<SheetsJob>("GET", `${drivePath(drive)}/files/${id}/sheets/make`),
   /** This tab is still to make these new videos' sheets: the server leaves them to it for now. */
   claimSheets: (drive: string, ids: string[]) => request<void>("POST", `${drivePath(drive)}/sheets/claim`, { ids }),
@@ -1159,6 +1212,8 @@ export const api = {
   /** Only when the server runs with TGDRIVE_DEBUG; 404 otherwise. */
   debugDetails: (drive: string, id: string) =>
     request<DebugDetails>("GET", `${drivePath(drive)}/nodes/${id}/debug`),
+  /** Only when the server runs with TGDRIVE_DEBUG; 404 otherwise. */
+  debugDrive: (drive: string) => request<DriveDebug>("GET", `${drivePath(drive)}/debug`),
   chunkFormats: (drive: string, id: string) =>
     request<FileChunks>("GET", `${drivePath(drive)}/files/${id}/chunks`),
   reformat: (drive: string) => request<ReformatStatus>("GET", `${drivePath(drive)}/reformat`),

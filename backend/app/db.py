@@ -128,6 +128,16 @@ CREATE TABLE IF NOT EXISTS sheets (
 );
 CREATE INDEX IF NOT EXISTS sheets_by_message ON sheets(chat_id, message_id);
 
+-- Videos ffmpeg could read but make nothing of: what couldn't be made, and
+-- when that was found. Runs over many files leave them out. The row goes
+-- once one is made after all.
+CREATE TABLE IF NOT EXISTS unmakeable (
+    node_id  TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    what     TEXT NOT NULL CHECK (what IN ('thumb', 'sheet')),
+    found_at INTEGER NOT NULL,
+    PRIMARY KEY (node_id, what)
+);
+
 -- A drive's music library: which folders it covers and how songs are
 -- grouped, as JSON sealed with the drive's music key. No row, no library.
 CREATE TABLE IF NOT EXISTS music_library (

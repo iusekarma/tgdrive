@@ -13,6 +13,9 @@ export function useDebug(): boolean {
 /** The technical details page of a file or folder. */
 export const debugPath = (drive: string, id: string) => `/d/${encodeURIComponent(drive)}/debug/${id}`;
 
+/** The one of a whole drive. */
+export const driveDebugPath = (drive: string) => `/d/${encodeURIComponent(drive)}/debug`;
+
 /** Whether a photo or video can be found by content, in words. */
 export const VISION_STATES: Record<DebugVision["state"], string> = {
   done: "Indexed",

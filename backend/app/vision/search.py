@@ -311,8 +311,8 @@ class VisionSearch:
         return self._survey(drive)[0]
 
     def without_picture(self, drive: Drive) -> list[str]:
-        """Videos there is neither a thumbnail nor a preview of yet."""
-        blank = set(self._survey(drive)[1])
+        """Videos there is neither a thumbnail nor a preview of yet, other than those none can be made of."""
+        blank = set(self._survey(drive)[1]) - self.store.without_sheet_for_good(drive)
         return [i.id for i in self.gallery.items(drive) if i.id in blank and i.kind == "video"]
 
     def drive_status(self, drive: Drive) -> dict:

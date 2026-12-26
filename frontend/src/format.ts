@@ -56,6 +56,10 @@ export function previewKind(name: string, size = 0): PreviewKind | null {
   return KIND_OF.get(ext) ?? null;
 }
 
+/** Whether there is anything to draw a thumbnail from: a picture, a frame, a first page, or cover art. */
+export const canHaveThumbnail = (name: string, size: number) =>
+  ["image", "video", "comic", "pdf", "audio"].includes(previewKind(name, size) ?? "");
+
 /** Images browsers can't show (HEIC): the server converts them to JPEG for viewing. */
 export const isConvertedImage = (name: string) => ["heic", "heif", "hif"].includes(extension(name));
 

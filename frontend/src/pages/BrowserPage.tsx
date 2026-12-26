@@ -25,6 +25,7 @@ import {
   Upload,
   Users,
   X,
+  Wrench,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
@@ -44,7 +45,7 @@ import { DeleteMenuItem, Menu, MENU_ROW, MenuDivider, MenuItem } from "../compon
 import { Dock, Page, Toast, Topbar } from "../components/shell";
 import { SortMenu } from "../components/SortMenu";
 import { Viewer } from "../components/viewer";
-import { Button, ErrorNote, ICON_BUTTON, TileSizeToggle, useSavedTileSize, useSavedView, ViewToggle } from "../components/ui";
+import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, TileSizeToggle, useSavedTileSize, useSavedView, ViewToggle } from "../components/ui";
 import { LinksDialog } from "../components/LinksDialog";
 import { Progress, useWork, WorkChip } from "../components/work";
 import { pickedFromInput, readDropped, useUploads, type Picked } from "../components/uploads";
@@ -56,12 +57,13 @@ import { refreshSoon } from "../refresh";
 import type { RenameItem } from "../rename";
 import { useFuzzySearch, useSavedFlag } from "../saved";
 import {
-  canSheet, checkOldFormat, doneWaiting, FIRST_LEVELS, forgetSheets, isOldFormat, makeStoredSheets, rewrittenVideos,
-  sheetsAfterRewrite, useWaitingForRewrite, type Waiting,
+  canSheet, checkOldFormat, doneWaiting, FIRST_LEVELS, forgetSheets, isOldFormat, lacksSheet, makeStoredSheets, queueSheets, rewrittenVideos, sheetFailed,
+  sheetsAfterRewrite, sheetsOnServer, useWaitingForRewrite, type Waiting,
 } from "../sheets";
-import { startMeasuring, useDebug } from "../debug";
+import { beginRun, endRun, stopRun, takeNote, updateRun, useRuns, type Run, type RunKind } from "../runs";
+import { driveDebugPath, startMeasuring, useDebug } from "../debug";
 import { DEFAULT_SORT, sortByColumn, sortEntries, useSavedSort, type Sort } from "../sorting";
-import { driveUrl, duplicatesUrl, formatSize, peopleUrl, previewKind, settingsUrl, trashUrl } from "../format";
+import { canHaveThumbnail, driveUrl, duplicatesUrl, formatSize, peopleUrl, previewKind, settingsUrl, trashUrl } from "../format";
 import {
   forgetThumbnails, hasNoCover, hasNoTags, hasSongInfo, inMakeLane, makeThumbnail, MAKE_PARALLEL, readSongDetails,
   regenerateThumbnail,
@@ -76,6 +78,8 @@ type Open =
   | { type: "delete"; entries: Entry[] }
   | { type: "preview"; entry: Entry }
   | { type: "details"; entry: Entry }
+  /** Whether to go over `failed` too, which couldn't be done before. */
+  | { type: "make"; what: "thumbnail" | "video preview"; todo: Entry[]; failed: Entry[]; start: (files: Entry[]) => void }
   | { type: "reformat" }
   | { type: "shortcuts" }
   | { type: "addToAlbum"; entries: Entry[] }
@@ -239,10 +243,23 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     if (opened) adopt(drive);
   }, [opened, drive, adopt]);
 
-  // Making a folder's thumbnails or video previews, or reading its songs' tags, a few files at a time. Leaving the folder stops it.
-  // `progress` is files finished plus how far along those being worked on are, out of `total`.
-  const [making, setMaking] = useState<{ what: string; Icon: LucideIcon; done: number; total: number; progress: number } | null>(null);
-  const makingRun = useRef<AbortController | null>(null);
+  // Making a folder's thumbnails or video previews, or reading its songs' tags, a few files at a time (see runs.ts).
+  // It goes on when the folder is left, and shows here again on coming back.
+  const page = JSON.stringify([drive, parent, gathered]);
+  const runs = useRuns();
+  /** At most one of each kind: thumbnails being made don't keep previews from being asked for. */
+  const making = runs.filter((r) => r.page === page);
+  const busy = (kind: RunKind) => making.some((r) => r.kind === kind);
+  const makingPreviews = busy("makepreviews");
+  const allBusy = busy("makethumbs") && makingPreviews && busy("readsongs");
+  /** The page on screen, for what finishes after it was left. */
+  const shownPage = useRef<string | null>(page);
+  useEffect(() => {
+    shownPage.current = page;
+    return () => void (shownPage.current = null);
+  }, [page]);
+  /** Making previews of rewritten videos: that belongs to no folder, so the next one opened takes it over. */
+  const afterRewrite = useRef<{ run: Run; waiting: Waiting } | null>(null);
 
   useEffect(() => {
     setNotice(null);
@@ -254,11 +271,14 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     returnTo.current = lastFolder.current;
     lastFolder.current = parent;
     return () => {
-      makingRun.current?.abort();
-      makingRun.current = null;
-      setMaking(null);
+      if (afterRewrite.current) stopRun(afterRewrite.current.run.id);
     };
   }, [drive, parent, query, scope]);
+  // How a run went, once it is over: now, or on coming back to its folder.
+  useEffect(() => {
+    const note = takeNote(page);
+    if (note) setNotice(note);
+  }, [page, runs]);
 
   // While searching, results stand in for the folder: selection and actions work the same.
   const results = useMemo(
@@ -636,9 +656,11 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
 
   /** Images, videos, comics, PDFs and audio (its cover art); others have nothing to draw one from. */
   const canThumbnail = (entry: Entry) =>
-    entry.kind === "file" && ["image", "video", "comic", "pdf", "audio"].includes(previewKind(entry.name, entry.size) ?? "");
+    entry.kind === "file" && canHaveThumbnail(entry.name, entry.size);
 
-  const missingThumbnails = gathered ? [] : everything.filter((e) => canThumbnail(e) && !e.thumb && !hasNoCover(drive, e.id));
+  const thumbnailFailed = (entry: Entry) => canThumbnail(entry) && !entry.thumb && !!entry.thumb_failed;
+  const failedThumbnails = gathered ? [] : everything.filter(thumbnailFailed);
+  const missingThumbnails = gathered ? [] : everything.filter((e) => canThumbnail(e) && !e.thumb && !e.thumb_failed && !hasNoCover(drive, e.id));
 
   // What is known of the songs here, in one request, to tell which have no details yet.
   const songIds = useMemo(
@@ -663,19 +685,25 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   };
 
   /** Videos with no preview sheets yet, other than those waiting to be rewritten. */
-  const missingPreviews = gathered ? [] : everything.filter((e) => canSheet(e) && !e.sheet && !isOldFormat(drive, e.id));
+  const missingPreviews = gathered ? [] : everything.filter((e) => lacksSheet(e) && !isOldFormat(drive, e.id));
+  const failedPreviews = gathered ? [] : everything.filter((e) => sheetFailed(e) && !isOldFormat(drive, e.id));
 
-  type Outcome = "done" | "bare" | "failed";
+  type Outcome = "done" | "bare" | "failed" | "cancelled";
   type Job = {
+    kind: RunKind;
     what: string;
     Icon: LucideIcon;
     /** Works on one file; "bare" when it has nothing to give (no cover art, no tags). */
     /** `progress` says how far along the file is, 0 to 1, for files that take a while. */
-    step: (entry: Entry, signal: AbortSignal, progress: (fraction: number) => void) => Promise<Outcome>;
+    /** `queued`: whether `queue` gave them all to the server already. */
+    step: (entry: Entry, signal: AbortSignal, progress: (fraction: number) => void, queued: boolean) => Promise<Outcome>;
+    /** Gives the whole run to the server at once, if it does this work. */
+    queue?: (todo: Entry[], signal: AbortSignal) => Promise<boolean>;
     notes: (failed: number, bare: number, total: number) => string[];
   };
 
   const THUMBNAILS: Job = {
+    kind: "makethumbs",
     what: "Making thumbnails",
     Icon: Images,
     step: async (entry, signal) => {
@@ -692,6 +720,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   };
 
   const SONGS: Job = {
+    kind: "readsongs",
     what: "Reading song details",
     Icon: Music,
     step: async (entry, signal) => {
@@ -710,23 +739,35 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
    * the old format is left for when it is rewritten: each frame would cost a
    * whole piece of it from Telegram. */
   const previewJob = (exact: boolean): Job => ({
+    kind: "makepreviews",
     what: exact ? "Making exact video previews" : "Making video previews",
     Icon: Film,
-    step: (entry, signal, progress) =>
-      inMakeLane(async (): Promise<Outcome> => {
+    queue: (todo, signal) => queueSheets(drive, todo.map((e) => e.id), FIRST_LEVELS, exact, todo.some((e) => e.sheet_failed), signal),
+    step: (entry, signal, progress, queued) => {
+      const make = async (): Promise<Outcome> => {
         if (signal.aborted) return "failed";
-        if (await checkOldFormat(drive, entry)) return "bare";
+        if (queued ? isOldFormat(drive, entry.id) : await checkOldFormat(drive, entry)) return "bare";
+        let cancelled = false;
         const info = await makeStoredSheets(drive, entry, {
           upTo: FIRST_LEVELS,
           exact,
           signal,
           onProgress: progress,
+          queued,
+          keep: queued,   // stopping the run cancels them together
+          onCancelled: () => (cancelled = true),
         });
-        if (!info) return "failed";
+        if (!info) {
+          refreshSoon(queryClient, drive);   // it may be marked now, as one to leave out
+          return cancelled ? "cancelled" : "failed";
+        }
         queryClient.setQueryData(infoKey(drive, entry.id), info);
         refreshSoon(queryClient, drive);
         return "done";
-      }),
+      };
+      // Only followed while the server makes it, which mustn't hold up thumbnails being made here.
+      return queued || sheetsOnServer() ? make() : inMakeLane(make);
+    },
     notes: (failed, bare, total) => [
       failed ? `${failed} of ${total} videos couldn't get a preview.` : "",
       bare === 1 ? "1 video is stored in the old format: it gets its preview once it's rewritten." : "",
@@ -735,49 +776,43 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   });
   const PREVIEWS = previewJob(false);
 
-  /** Starts a run, unless one is going. Leaving the folder or Stop aborts it. */
-  function startRun(job: Job, what = job.what): AbortController | null {
-    if (makingRun.current) return null;
-    const run = new AbortController();
-    makingRun.current = run;
-    setNotice(null);
-    setMaking({ what, Icon: job.Icon, done: 0, total: 0, progress: 0 });
+  /** Starts a run, unless this folder has one of the kind going. */
+  function startRun(job: Job, what = job.what): Run | null {
+    const run = beginRun({ drive, page, where: gathered ? drive : here, kind: job.kind, what, Icon: job.Icon });
+    if (run) setNotice(null);
     return run;
   }
 
-  function endRun(run: AbortController, note?: string) {
-    if (run.signal.aborted) return;
-    makingRun.current = null;
-    setMaking(null);
-    if (note) setNotice(note);
-  }
-
   /** A few files at a time, so Telegram and the browser's connections stay free for browsing. */
-  async function work(job: Job, todo: Entry[], run: AbortController) {
+  async function work(job: Job, todo: Entry[], run: Run) {
+    const { signal } = run.abort;
     // With TGDRIVE_DEBUG, what the run took and moved is said when it's over.
     const measured = debug ? await startMeasuring(drive, todo.map((e) => e.id)) : null;
-    if (run.signal.aborted) return;
+    if (signal.aborted) return;
     const total = todo.length;
-    const count = { done: 0, bare: 0, failed: 0 };
+    const count = { done: 0, bare: 0, failed: 0, cancelled: 0 };
     let finished = 0;
     // How far along each file being worked on is.
     const partly = new Map<string, number>();
     const show = () => {
-      if (run.signal.aborted) return;
+      if (signal.aborted) return;
       const progress = finished + [...partly.values()].reduce((a, b) => a + b, 0);
-      setMaking({ what: job.what, Icon: job.Icon, done: finished, total, progress });
+      updateRun(run.id, { what: job.what, done: finished, total, progress });
     };
     show();
+    if (job.kind === "makepreviews" && sheetsOnServer()) updateRun(run.id, { onServer: true });
+    const queued = todo.length > 1 && !!(await job.queue?.(todo, signal).catch(() => false));
+    if (signal.aborted) return;
     const rest = todo.values();   // shared: each worker takes the next file
     async function worker() {
       for (const entry of rest) {
-        if (run.signal.aborted) return;
-        const outcome = await job.step(entry, run.signal, (fraction) => {
+        if (signal.aborted) return;
+        const outcome = await job.step(entry, signal, (fraction) => {
           partly.set(entry.id, Math.min(1, Math.max(0, fraction)));
           show();
-        });
+        }, queued);
         partly.delete(entry.id);
-        if (run.signal.aborted) return;
+        if (signal.aborted) return;
         count[outcome] += 1;
         finished += 1;
         show();
@@ -785,8 +820,8 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     }
     await Promise.all(Array.from({ length: MAKE_PARALLEL }, worker));
     const notes = job.notes(count.failed, count.bare, total).filter(Boolean);
-    if (measured && !run.signal.aborted) notes.push(await measured(total));
-    endRun(run, notes.join(" ") || undefined);
+    if (measured && !signal.aborted) notes.push(await measured(total));
+    endRun(run.id, notes.join(" ") || undefined);
   }
 
   function runHere(job: Job, todo: Entry[]) {
@@ -795,48 +830,66 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     if (run) void work(job, todo, run);
   }
 
+  /** The same for many, asking first whether to try those that `failed` before too, if any did. */
+  function runMany(job: Job, todo: Entry[], failed: Entry[]) {
+    if (failed.length === 0) return runHere(job, todo);
+    setOpen({
+      type: "make",
+      what: job.kind === "makethumbs" ? "thumbnail" : "video preview",
+      todo,
+      failed,
+      start: (files) => runHere(job, files),
+    });
+  }
+
   /** The same for every file under this folder, subfolders included. */
   async function runDeep(job: Job) {
     const run = startRun(job, "Looking through subfolders…");
     if (!run) return;
     let todo: Entry[];
+    let failed: Entry[] = [];
     try {
       const { entries: files } = await api.tree(drive, parent);
-      if (run.signal.aborted) return;
+      if (run.abort.signal.aborted) return;
       if (job === THUMBNAILS) {
-        todo = files.filter((e) => canThumbnail(e) && !e.thumb && !hasNoCover(drive, e.id));
+        todo = files.filter((e) => canThumbnail(e) && !e.thumb && !e.thumb_failed && !hasNoCover(drive, e.id));
+        failed = files.filter(thumbnailFailed);
       } else if (job === PREVIEWS) {
-        todo = files.filter((e) => canSheet(e) && !e.sheet && !isOldFormat(drive, e.id));
+        todo = files.filter((e) => lacksSheet(e) && !isOldFormat(drive, e.id));
+        failed = files.filter((e) => sheetFailed(e) && !isOldFormat(drive, e.id));
       } else {
         const songs = files.filter((e) => previewKind(e.name, e.size) === "audio" && !hasNoTags(drive, e.id));
         const known: Record<string, FileInfo> = {};
         for (let i = 0; i < songs.length; i += 5000) {
           Object.assign(known, await api.filesInfo(drive, songs.slice(i, i + 5000).map((e) => e.id)));
-          if (run.signal.aborted) return;
+          if (run.abort.signal.aborted) return;
         }
         todo = songs.filter((e) => e.id in known && !hasSongInfo(known[e.id]));
       }
     } catch {
-      return endRun(run, "The subfolders couldn't be looked through.");
+      return endRun(run.id, "The subfolders couldn't be looked through.");
+    }
+    // Left meanwhile, there is nobody to ask: those that failed are left out.
+    if (failed.length > 0 && shownPage.current === page) {
+      endRun(run.id);
+      return runMany(job, todo, failed);
     }
     if (todo.length === 0) {
-      return endRun(run, job === THUMBNAILS
-        ? "Everything here and in the subfolders already has a thumbnail."
+      return endRun(run.id, job === THUMBNAILS
+        ? "Everything here and in the subfolders that can have a thumbnail already has one."
         : job === PREVIEWS
-          ? "Every video here and in the subfolders already has a preview."
+          ? "Every video here and in the subfolders that can have a preview already has one."
           : "Every song here and in the subfolders already has its details.");
     }
     await work(job, todo, run);
   }
 
-  function stopMakingThumbnails() {
-    if (afterRewrite.current && afterRewrite.current.run === makingRun.current) {
+  function stopMaking(run: Run) {
+    if (afterRewrite.current?.run.id === run.id) {
       doneWaiting(drive, afterRewrite.current.waiting);
       afterRewrite.current = null;
     }
-    makingRun.current?.abort();
-    makingRun.current = null;
-    setMaking(null);
+    stopRun(run.id);
   }
 
   async function remakeThumbnail(entry: Entry) {
@@ -876,12 +929,11 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   const waitingVideos = useWaitingForRewrite(drive);
   const rewriting = older.unfinished;
   const rewriteSettled = !older.fetching && older.updatedAt > (waitingVideos?.since ?? 0);
-  const afterRewrite = useRef<{ run: AbortController; waiting: Waiting } | null>(null);
   useEffect(() => {
-    if (!waitingVideos || rewriting || !rewriteSettled || making) return;
+    if (!waitingVideos || rewriting || !rewriteSettled || makingPreviews) return;
     void previewsAfterRewrite(waitingVideos);
     // previewsAfterRewrite is new each render; these say when to run.
-  }, [waitingVideos, rewriting, rewriteSettled, making]);
+  }, [waitingVideos, rewriting, rewriteSettled, makingPreviews]);
 
   async function previewsAfterRewrite(waiting: Waiting) {
     const run = startRun(PREVIEWS, "Looking for rewritten videos…");
@@ -893,15 +945,15 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     } catch {
       /* the server can't be reached: tried again the next time */
     }
-    if (run.signal.aborted) return;
+    if (run.abort.signal.aborted) return;
     // Most got theirs from the server as they were rewritten: that isn't known here yet.
     void queryClient.invalidateQueries({ queryKey: ["info", drive] });
     refreshSoon(queryClient, drive);
-    if (todo === null) return endRun(run, "Rewritten videos couldn't be looked for; their previews will be made later.");
+    if (todo === null) return endRun(run.id, "Rewritten videos couldn't be looked for; their previews will be made later.");
     if (todo.length > 0) await work(PREVIEWS, todo, run);
-    else endRun(run);
+    else endRun(run.id);
     // Leaving the folder stops it and it starts again in the next; Stop gives up on them.
-    if (!run.signal.aborted) doneWaiting(drive, waiting);
+    if (!run.abort.signal.aborted) doneWaiting(drive, waiting);
     if (afterRewrite.current?.run === run) afterRewrite.current = null;
   }
 
@@ -1022,7 +1074,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                   Regenerate thumbnail
                 </MenuItem>
               )}
-              {canSheet(entry) && !making && (
+              {canSheet(entry) && !makingPreviews && (
                 <MenuItem
                   onSelect={() => {
                     closeMenu();
@@ -1034,7 +1086,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                   {entry.sheet ? "Regenerate video preview" : "Make video preview"}
                 </MenuItem>
               )}
-              {canSheet(entry) && !making && (
+              {canSheet(entry) && !makingPreviews && (
                 <MenuItem
                   onSelect={() => {
                     closeMenu();
@@ -1273,31 +1325,29 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                     {wide ? "Search this folder only" : "Search whole drive"}
                   </button>
                 )}
-                {!making && missingThumbnails.length > 0 && (
+                {!busy("makethumbs") && missingThumbnails.length + failedThumbnails.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => runHere(THUMBNAILS, missingThumbnails)}
-                    title={`${missingThumbnails.length} images, videos, comics, PDFs and audio files here have no thumbnail`}
+                    onClick={() => runMany(THUMBNAILS, missingThumbnails, failedThumbnails)}
+                    title={`${missingThumbnails.length + failedThumbnails.length} images, videos, comics, PDFs and audio files here have no thumbnail${failedThumbnails.length ? `; ${failedThumbnails.length} couldn't get one before` : ""}`}
                     className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-ink/6 px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/10"
                   >
                     <Images size={14} aria-hidden="true" />
-                    Make {missingThumbnails.length.toLocaleString()}{" "}
-                    {missingThumbnails.length === 1 ? "thumbnail" : "thumbnails"}
+                    {makeLabel(missingThumbnails.length, failedThumbnails.length, "thumbnail")}
                   </button>
                 )}
-                {!making && missingPreviews.length > 0 && (
+                {!makingPreviews && missingPreviews.length + failedPreviews.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => runHere(PREVIEWS, missingPreviews)}
-                    title={`Make frames to scrub through for ${missingPreviews.length} ${missingPreviews.length === 1 ? "video" : "videos"} here that don't have them yet`}
+                    onClick={() => runMany(PREVIEWS, missingPreviews, failedPreviews)}
+                    title={`Make frames to scrub through for the videos here that don't have them yet${failedPreviews.length ? `; ${failedPreviews.length} couldn't get them before` : ""}`}
                     className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-ink/6 px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/10"
                   >
                     <Film size={14} aria-hidden="true" />
-                    Make {missingPreviews.length.toLocaleString()} video{" "}
-                    {missingPreviews.length === 1 ? "preview" : "previews"}
+                    {makeLabel(missingPreviews.length, failedPreviews.length, "video preview")}
                   </button>
                 )}
-                {!making && unreadSongs.length > 0 && (
+                {!busy("readsongs") && unreadSongs.length > 0 && (
                   <button
                     type="button"
                     onClick={() => runHere(SONGS, unreadSongs)}
@@ -1309,7 +1359,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                   </button>
                 )}
                 <WorkChip tasks={rewriteWork} onDetails={() => setOpen({ type: "reformat" })} />
-                {!gathered && (!making || parent !== null) && (
+                {!gathered && (!allBusy || parent !== null || debug) && (
                   <Menu label="More for this folder" trigger={<MoreHorizontal size={16} />} buttonClass={`${ICON_BUTTON} !h-7 !w-7`} width="w-72">
                     {(close) => (
                       <>
@@ -1340,22 +1390,33 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                                   {hereHidden ? "Show in Photos" : "Hide from Photos"}
                                 </MenuItem>
                               ))}
-                            {!making && <MenuDivider />}
+                            {!allBusy && <MenuDivider />}
                           </>
                         )}
-                        {!making && (
+                        {!busy("makethumbs") && (
+                          <MenuItem onSelect={() => (close(), void runDeep(THUMBNAILS))}>
+                            <Images size={16} />
+                            Make thumbnails, subfolders too
+                          </MenuItem>
+                        )}
+                        {!makingPreviews && (
+                          <MenuItem onSelect={() => (close(), void runDeep(PREVIEWS))}>
+                            <Film size={16} />
+                            Make video previews, subfolders too
+                          </MenuItem>
+                        )}
+                        {!busy("readsongs") && (
+                          <MenuItem onSelect={() => (close(), void runDeep(SONGS))}>
+                            <Music size={16} />
+                            Read song details, subfolders too
+                          </MenuItem>
+                        )}
+                        {parent === null && debug && (
                           <>
-                            <MenuItem onSelect={() => (close(), void runDeep(THUMBNAILS))}>
-                              <Images size={16} />
-                              Make thumbnails, subfolders too
-                            </MenuItem>
-                            <MenuItem onSelect={() => (close(), void runDeep(PREVIEWS))}>
-                              <Film size={16} />
-                              Make video previews, subfolders too
-                            </MenuItem>
-                            <MenuItem onSelect={() => (close(), void runDeep(SONGS))}>
-                              <Music size={16} />
-                              Read song details, subfolders too
+                            {!allBusy && <MenuDivider />}
+                            <MenuItem onSelect={() => (close(), navigate(driveDebugPath(drive)))}>
+                              <Wrench size={16} />
+                              Technical details
                             </MenuItem>
                           </>
                         )}
@@ -1507,20 +1568,20 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
               </span>
             </Toast>
           )}
-          {making && (
-            <Toast>
-              <making.Icon size={16} className="shrink-0 text-muted" aria-hidden="true" />
+          {making.map((run) => (
+            <Toast key={run.id}>
+              <run.Icon size={16} className="shrink-0 text-muted" aria-hidden="true" />
               <span className="min-w-0 truncate tabular-nums">
-                {making.total ? `${making.what}, ${making.done} of ${making.total}` : making.what}
+                {run.total ? `${run.what}, ${run.done} of ${run.total}` : run.what}
               </span>
-              {making.total > 0 && (
-                <Progress done={making.progress} total={making.total} label={making.what} className="hidden w-28 shrink-0 @lg:block" />
+              {run.total > 0 && (
+                <Progress done={run.progress} total={run.total} label={run.what} className="hidden w-28 shrink-0 @lg:block" />
               )}
-              <Button size="sm" onClick={stopMakingThumbnails}>
+              <Button size="sm" onClick={() => stopMaking(run)}>
                 Stop
               </Button>
             </Toast>
-          )}
+          ))}
           {selecting ? (
             <SelectionBar
               drive={drive}
@@ -1684,8 +1745,57 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
       {open?.type === "details" && (
         <DetailsDialog drive={drive} entry={open.entry} path={pathOf(open.entry)} onClose={close} />
       )}
+      {open?.type === "make" && <MakeDialog {...open} onClose={close} />}
       {open?.type === "reformat" && <ReformatDialog drive={drive} onClose={close} />}
       {open?.type === "shortcuts" && <ShortcutsDialog onClose={close} />}
     </>
+  );
+}
+
+/** What the button for a folder's files without one says; `failed` are those it couldn't be made for before. */
+function makeLabel(missing: number, failed: number, what: string) {
+  const n = missing || failed;
+  return `${missing ? "Make" : "Retry"} ${n.toLocaleString()} ${missing ? "" : "failed "}${what}${n === 1 ? "" : "s"}`;
+}
+
+/** Before a run over many files, some of which it failed on before: whether to try those again. */
+function MakeDialog({ what, todo, failed, start, onClose }: {
+  what: "thumbnail" | "video preview";
+  todo: Entry[];
+  failed: Entry[];
+  start: (files: Entry[]) => void;
+  onClose: () => void;
+}) {
+  const [again, setAgain] = useState(todo.length === 0);
+  const count = todo.length + (again ? failed.length : 0);
+  const files = (n: number) => `${n.toLocaleString()} ${what === "thumbnail" ? "file" : "video"}${n === 1 ? "" : "s"}`;
+  return (
+    <Dialog title={`Make ${what}s`} onClose={onClose}>
+      <p className="text-sm text-muted">
+        {todo.length > 0
+          ? `${files(todo.length)} here ${todo.length === 1 ? "has" : "have"} no ${what} yet.`
+          : `The only files here without a ${what} are ones it couldn't be made for.`}
+      </p>
+      <label className="mt-4 flex items-start gap-2.5 text-sm">
+        <input type="checkbox" className="mt-0.5" checked={again} onChange={(e) => setAgain(e.target.checked)} />
+        <span>
+          <span className="font-medium">Include {files(failed.length)} that failed before</span>
+          <span className="block text-muted">Each is read again, and will most likely fail again.</span>
+        </span>
+      </label>
+      <DialogActions>
+        <Button onClick={onClose}>Cancel</Button>
+        <Button
+          variant="primary"
+          disabled={count === 0}
+          onClick={() => {
+            onClose();
+            start(again ? [...todo, ...failed] : todo);
+          }}
+        >
+          Make {count.toLocaleString()} {what}{count === 1 ? "" : "s"}
+        </Button>
+      </DialogActions>
+    </Dialog>
   );
 }
