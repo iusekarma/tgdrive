@@ -170,6 +170,26 @@ class TasksApiTest(unittest.TestCase):
         self.assertEqual([t for t in self.tasks()["tasks"] if t["kind"] == "import"], [])
         self.assertEqual(self.act("nothing:1", "cancel").status_code, 404)
 
+    def test_a_snapshot_now(self):
+        backup = self._client.app.state.backup
+        backup.debounce = 60
+        find = lambda: next((t for t in self.tasks()["tasks"] if t["id"] == "backup"), None)
+        for _ in range(100):   # the ones from setting up
+            if find() is None:
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.act("backup", "now").status_code, 400)   # nothing to save
+        self.assertEqual(self.c.post("/api/drives", json={"name": "two", "password": "password2"}).status_code, 201)
+        self.assertEqual((find()["state"], find()["actions"]), ("queued", ["now"]))
+        self.assertEqual(self.act("backup", "cancel").status_code, 400)
+        self.assertEqual(self.act("backup", "now").status_code, 204)
+        for _ in range(100):
+            if find() is None:
+                break
+            time.sleep(0.02)
+        self.assertIsNone(find())
+        self.assertIsNone(backup.last_error)
+
     def test_uploads_picked_together(self):
         c = self.c
         group = {"id": 7, "name": "Trip"}

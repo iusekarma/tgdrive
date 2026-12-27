@@ -75,6 +75,7 @@ const STATES: Record<Task["state"], string> = {
 
 const ACTIONS: Record<TaskActionName, { icon: LucideIcon; label: string }> = {
   first: { icon: ChevronsUp, label: "Do next" },
+  now: { icon: Upload, label: "Save now" },
   pause: { icon: Pause, label: "Pause" },
   resume: { icon: Play, label: "Resume" },
   retry: { icon: RotateCw, label: "Retry" },

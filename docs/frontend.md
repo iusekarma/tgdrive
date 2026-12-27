@@ -395,7 +395,8 @@ frame (`preload="metadata"`), a comic or PDF only its index and first page (whic
 saved at the same time. **Read details of N songs** does the same for a folder's songs that
 have none saved (`readSongDetails()`), found with one `POST /files/info`. The folder's **⋯** menu does either for everything
 under it, subfolders included, from `GET /tree`; inside a folder it also hides it from Photos or shows it again, or says which folder it is in hides it. Audio found to have no cover art is
-remembered for as long as the tab is open (`hasNoCover()`) and not looked at again. Videos the server's ffmpeg failed on
+remembered for as long as the tab is open (`hasNoCover()`), and marked on the server like any other file none can be made of: an
+image the server can't read, a video its ffmpeg or this browser's player can't show, a damaged or locked PDF or comic. One that couldn't be fetched, or took too long, isn't marked. Those marked
 (`thumb_failed`, and `sheet_failed` for previews) are left out too, unless the dialog that then opens first (`MakeDialog`) is told to include them; their own menu can also try again. The run is kept in `runs.ts`, not in the page, so it goes on when the folder is
 left, at most one of each kind to a folder (previews can be asked for while thumbnails are being made): its bar is there again on coming back, and what went wrong is said then. It is a task
 on the Tasks page too. **Stop**, locking the drive or closing the tab stops it. Files whose
@@ -712,7 +713,7 @@ side); the choice is remembered in the browser. **People here** in a folder's
 menu, in the drive or in Photos, opens it for that folder and those in it
 (`/photos/folders/:folderId/people`, and `/:personId` for their photos there). Anyone without a name can be
 given one there. Several can be selected, as photos are, and given one name or
-merged into someone there is (**Same person…**). With
+merged into someone there is (**Same person…**). `?show=named` leaves out those without a name. With
 `?show=faces` it lists every face found instead, and with `?show=loose` those of
 no one yet (`useFoundFaces` in `components/foundFaces.tsx`), to open the photo or
 say whose they are. **Select all** there, and **Everyone here is…** on a
@@ -723,7 +724,20 @@ whole drive or some folders, and later the progress), `WhoDialog` (a name, or so
 `GET /people/likeness`; choosing
 someone for a whole person merges the two, after asking) and `FilePeople`, the
 faces in one file, which the details show for photos and videos. **Name several** there
-selects faces, those without a name to begin with, to give them one name or mark them as no one. The tabs and
+selects faces, those without a name to begin with, to give them one name or mark them as no one.
+A blurry face looks the same everywhere: `FacePicture` with `maybe` has a dashed ring and a
+"?", its label is "Maybe Ayush" (`faceName`), and `whyMaybe` says where it was seen. `PersonPicture`
+shows someone by their cover, as a maybe if they are in no photo for sure.
+The People page lists whoever is less certain (`sure: false`) in a section of their own. A person's
+photos are those they are in for sure, below a row of the faces that are maybe theirs, each with ✓ and ✗
+(`MaybeStrip` in `components/maybeFaces.tsx`). A toast can undo each answer, the last first
+(`useUndo`, `POST /faces/maybe`). **Choose their picture…** (`ChoosePictureDialog`) lists their faces to show them by one. For one in a video,
+`FrameDialog` asks whether to get the frame, where the server has ffmpeg. Naming someone
+by a blurry face makes that face theirs for sure (`confirmShown`).
+**Review all** (`?show=maybe`, `MaybeReview`) lists them all
+with `useFoundFaces`, to say yes or no to several, or to have the photos read in full
+(`POST /faces/check`). Someone less certain has no such row: all their files show. Both lists'
+queries are under `["people", drive, "found"]`, so `useRefreshPeople` refreshes them. The tabs and
 top bar are in `components/galleryBars.tsx`. The **People** tab is left out
 where `TGDRIVE_VISION` is off.
 

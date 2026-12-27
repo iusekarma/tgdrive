@@ -131,6 +131,7 @@ erDiagram
         TEXT folders "JSON list of the only folders looked in; NULL: the whole drive"
         INTEGER created_at
         INTEGER auto "0: new files wait to be asked for"
+        INTEGER grouped "version of the rules people were last put together by"
     }
     face_scans {
         TEXT node_id PK,FK
@@ -152,8 +153,14 @@ erDiagram
         TEXT node_id FK
         TEXT person_id FK "NULL: nobody known"
         INTEGER by_hand "someone said whose it is"
-        INTEGER full
+        INTEGER full "seen in the photo itself, not a thumbnail or video"
         BLOB face_enc "place and vector, sealed with the file's key"
+        INTEGER merged "blurry, and theirs by merging people: stays, as a maybe"
+    }
+    people_covers {
+        TEXT person_id PK,FK
+        TEXT face_id FK
+        BLOB picture_enc "the face chosen, cut from its photo; sealed with the key for people"
     }
     faces_apart {
         TEXT face_id PK,FK
@@ -260,6 +267,8 @@ erDiagram
     people ||--o{ faces : "ON DELETE SET NULL"
     faces ||--o{ people : "cover_face_id, ON DELETE SET NULL"
     faces ||--o{ faces_apart : "ON DELETE CASCADE"
+    people ||--o| people_covers : "ON DELETE CASCADE"
+    faces ||--o{ people_covers : "ON DELETE CASCADE"
     people ||--o{ faces_apart : "ON DELETE CASCADE"
     albums ||--o{ album_items : "ON DELETE CASCADE"
     nodes ||--o{ album_items : "ON DELETE CASCADE"
@@ -420,9 +429,11 @@ picture looked at ([backend.md](backend.md#vision)). They say something about wh
 shows, so they are sealed with the file's key, and deleted when it is turned
 off in the drive. Rows of another model than **`vision`** names are made again.
 **`faces`** are those found in photos and videos, about 300 bytes each, and
-**`people`** whose they are. **`face_scans`** says which files were looked
+**`people`** whose they are. **`people_covers`** has a sharper picture, about 25 KB, of whoever
+someone chose one for. **`face_scans`** says which files were looked
 through, with a face in them or not, and **`faces_apart`** whom a face was
-said not to be. Where a face is, its vector and people's names are sealed. Which faces
+said not to be. A face with neither `full` nor `by_hand` is blurry, and only maybe of
+its person. Where a face is, its vector and people's names are sealed. Which faces
 are of one person isn't, so the database (not its snapshot, which is sealed
 whole) shows which files have someone in common, but not whom. All of it is
 deleted when it is turned off in the drive (**`face_drives`**). Its `folders`
@@ -453,8 +464,9 @@ thumbnails (see
 the file's key exactly as in the cache. A file whose thumbnail is cached
 but has no row has one waiting to be sent (for up to a minute).
 
-`unmakeable` marks the videos ffmpeg could make no thumbnail (`thumb`) or no
-preview sheets (`sheet`) of, so that runs over many files leave them out
+`unmakeable` marks the files no thumbnail (`thumb`) could be made of, by the
+server, its ffmpeg or a browser (`POST /files/{id}/thumbnail/failed`), and the
+videos ffmpeg could make no preview sheets (`sheet`) of, so that runs over many files leave them out
 (see [backend.md](backend.md#videosheetspy)). Making one takes its row away.
 
 ## Node lifecycle
@@ -494,7 +506,6 @@ Two ordering rules keep the database and the channel consistent:
 | The upload line every device shares | `UploadQueue` | Tabs report their uploads again (`resend`) |
 | Resumable upload progress (`UploadState`) | `Storage._uploads` | Nothing: built again from `uploads` and `chunks`; the browser resumes from `stored` |
 | Wrong-password counters | `LoginThrottle._fails` | Counters reset |
-| "Thumbnail could not be made" set | `Storage._thumb_failed` | One more attempt per image |
 | Thumbnails waiting for their pack | `Storage._thumb_queue` | Nothing: `resume_thumbnails()` finds them in the cache again |
 | Each drive's music index | `Library._cache` | Nothing: built again on first use |
 | Each drive's gallery index (photos and videos, by date) | `Gallery._cache` | Nothing: built again on first use |

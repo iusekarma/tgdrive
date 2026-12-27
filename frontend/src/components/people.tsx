@@ -47,6 +47,69 @@ export async function assignAll(drive: string, ids: string[], to: { person: stri
   }
 }
 
+/** Says of all these faces that they aren't of who they are with. */
+export async function rejectAll(drive: string, ids: string[]) {
+  for (let i = 0; i < ids.length; i += FACES_AT_ONCE) await api.rejectFaces(drive, ids.slice(i, i + FACES_AT_ONCE));
+}
+
+/** Takes back what was said of all these faces: they are only maybe this person's again. */
+export async function unsayAll(drive: string, ids: string[], person: string) {
+  for (let i = 0; i < ids.length; i += FACES_AT_ONCE) await api.unsayFaces(drive, ids.slice(i, i + FACES_AT_ONCE), person);
+}
+
+/** Whether the server can get a frame of a video, to ask whether it should. */
+export const useFrames = () => useQuery({ queryKey: ["features"], queryFn: api.features, staleTime: Infinity }).data?.ffmpeg === true;
+
+/** Shows someone by a face in a video: by the small picture there is of it, or by the frame itself? */
+export function FrameDialog({ drive, person, name, face, onClose, onDone }: {
+  drive: string;
+  /** Their id. */
+  person: string;
+  name: string | null;
+  face: FileFace;
+  /** Neither, after all. */
+  onClose: () => void;
+  /** It is chosen. Told what there is to say, if the frame couldn't be had. */
+  onDone: (notice: string | null) => void;
+}) {
+  const refresh = useRefreshPeople(drive);
+  const { busy, error, run } = useSubmit();
+  const [getting, setGetting] = useState(false);
+  const choose = (frame: boolean) => {
+    setGetting(frame);
+    void run(async () => {
+      try {
+        const { sharp } = await api.chooseCover(drive, person, face.id, frame);
+        onDone(frame && !sharp ? "The frame couldn’t be read from the video, or the face isn’t clear in it, so the small picture is used" : null);
+      } finally {
+        await refresh();
+      }
+    });
+  };
+  return (
+    <Dialog title="Get the frame from the video?" onClose={onClose}>
+      <div className="flex items-center gap-4">
+        <FacePicture drive={drive} id={face.id} className="h-20 w-20" />
+        <p className="min-w-0 flex-1 text-pretty text-sm text-muted">
+          This face is from a video’s small preview. The frame itself gives a sharper picture of {name ?? "them"}. For that, part of the video is read
+          from Telegram, which can take a minute.
+        </p>
+      </div>
+      <div className="mt-4">
+        <ErrorNote>{error}</ErrorNote>
+      </div>
+      <DialogActions>
+        <Button disabled={busy} onClick={() => choose(false)}>
+          Use the small picture
+        </Button>
+        <Button variant="primary" disabled={busy} onClick={() => choose(true)}>
+          {busy && getting ? "Getting the frame…" : "Get the frame"}
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
 /** Whether there is anything to say about people: not where finding faces was
  * turned off for the whole server. */
 export function usePeopleHere(): boolean {
@@ -94,18 +157,61 @@ export const usePeople = (drive: string, enabled = true, { alike = false, folder
   });
 
 /** A face, round. `id` null, or no picture of it: an outline. */
-export function FacePicture({ drive, id, className = "" }: { drive: string; id: string | null; className?: string }) {
+export function FacePicture({ drive, id, maybe = false, sharp = false, title, className = "" }: {
+  drive: string;
+  id: string | null;
+  /** Only maybe theirs. Whatever names it has to say so too. */
+  maybe?: boolean;
+  /** The larger picture there is of a face chosen to show someone by. */
+  sharp?: boolean;
+  title?: string;
+  className?: string;
+}) {
   const [failed, setFailed] = useState<string | null>(null);
+  // The dashes take their room from the picture, so what is put around it (selected) stays apart from them.
   return (
-    <span className={`flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-ink/6 ${className}`}>
-      {id && failed !== id ? (
-        <img src={api.facePictureUrl(drive, id)} alt="" loading="lazy" draggable={false} onError={() => setFailed(id)} className="h-full w-full object-cover" />
-      ) : (
-        <UserRound className="h-1/2 w-1/2 text-muted" aria-hidden="true" />
+    <span title={title} className={`relative flex shrink-0 rounded-full ${maybe ? "border-2 border-dashed border-muted p-0.5" : ""} ${className}`}>
+      <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-full bg-ink/6">
+        {id && failed !== id ? (
+          <img src={api.facePictureUrl(drive, id, sharp)} alt="" loading="lazy" draggable={false} onError={() => setFailed(id)} className="h-full w-full object-cover" />
+        ) : (
+          <UserRound className="h-1/2 w-1/2 text-muted" aria-hidden="true" />
+        )}
+      </span>
+      {maybe && (
+        <span aria-hidden="true" className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-ink text-[11px] font-bold leading-none text-paper">
+          ?
+        </span>
       )}
     </span>
   );
 }
+
+const blurryCover = (p: Person) => p.files === 0 && p.maybe > 0;
+
+/** Someone was named, or said to be `to`, by the face they are shown by: that face is `to`'s for sure. */
+export const confirmShown = async (drive: string, shown: Person, to: string) => {
+  if (blurryCover(shown) && shown.cover) await api.assignFaces(drive, [shown.cover], { person: to });
+};
+
+/** Someone, by the face they are shown by: a blurry one only if they have no other. */
+export const PersonPicture = ({ drive, person, className }: { drive: string; person: Person; className?: string }) => (
+  <FacePicture drive={drive} id={person.cover} sharp={person.sharp} maybe={blurryCover(person)} className={className} />
+);
+
+/** How many photos and videos someone is in, for sure or maybe. */
+export const personCount = (p: Person) =>
+  p.maybe === 0 ? countText(p.files) : p.files === 0 ? `Maybe in ${countText(p.maybe)}` : `${p.files.toLocaleString()} · ${p.maybe.toLocaleString()} maybe`;
+
+/** The name of who a face is, or is maybe; null without one. */
+export const faceName = (f: FileFace) => (f.name && f.maybe ? `Maybe ${f.name}` : f.name);
+
+/** Why it is only maybe theirs. */
+export const whyMaybe = (f: FileFace) =>
+  f.maybe ? (f.seen === "video" ? "Seen only in a video preview" : "Seen only in a thumbnail") : undefined;
+
+/** `label`, and why it is only maybe so, for whoever can't see the picture. */
+export const withWhy = (f: FileFace, label: string) => (f.maybe ? `${label} (${whyMaybe(f)?.toLowerCase()})` : label);
 
 // --- setting it up ---------------------------------------------------------------
 
@@ -453,7 +559,7 @@ export function WhoDialog({
   // Not before their order is known, for no one to move away from under the pointer.
   const shown = (near.isPending ? [] : others)
     .filter((p) => (wanted ? p.name?.toLocaleLowerCase().includes(wanted) : p.name || !onName))
-    .sort((a, b) => likeness(b) - likeness(a) || (a.name && b.name ? compareNames(a.name, b.name) : a.name ? -1 : b.name ? 1 : b.files - a.files));
+    .sort((a, b) => likeness(b) - likeness(a) || (a.name && b.name ? compareNames(a.name, b.name) : a.name ? -1 : b.name ? 1 : b.files - a.files || b.maybe - a.maybe));
 
   const choose = (person: Person) => (confirm ? setSame(person) : void run(() => onPerson(person)));
 
@@ -473,7 +579,7 @@ export function WhoDialog({
         <div className="flex items-center justify-center gap-4 py-2">
           <FacePicture drive={drive} id={face} className="h-24 w-24" />
           {also.length > 0 && <span className="text-sm text-muted">+{also.length.toLocaleString()}</span>}
-          <FacePicture drive={drive} id={same.cover} className="h-24 w-24" />
+          <PersonPicture drive={drive} person={same} className="h-24 w-24" />
         </div>
         <p className="mt-3 text-pretty text-center text-sm text-muted">
           Their photos are put together{(keeps ?? same.name) ? `, as ${keeps ?? same.name}` : ""}. To undo it later, their faces have to be
@@ -530,10 +636,10 @@ export function WhoDialog({
               {shown.map((p) => (
                 <li key={p.id}>
                   <button type="button" disabled={busy} onClick={() => choose(p)} className="flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left hover:bg-ink/6 disabled:opacity-50">
-                    <FacePicture drive={drive} id={p.cover} className="h-10 w-10" />
+                    <PersonPicture drive={drive} person={p} className="h-10 w-10" />
                     <span className="min-w-0">
                       <span className={`block truncate text-sm ${p.name ? "" : "text-muted"}`}>{p.name ?? "No name"}</span>
-                      <span className="block text-xs text-muted">{countText(p.files)}</span>
+                      <span className="block text-xs text-muted">{personCount(p)}</span>
                     </span>
                   </button>
                 </li>
@@ -554,7 +660,10 @@ export function WhoDialog({
 
 /** The faces found in a file, each to say who it is, or several at once (a video
  * can have many of one person). Null where there are none. */
-export function FilePeople({ drive, id, onLeave }: { drive: string; id: string; onLeave?: () => void }) {
+export function FilePeople({ drive, id, video, onLeave }: { drive: string; id: string; video: boolean; onLeave?: () => void }) {
+  const frames = useFrames();
+  /** One in a video to show its person by. */
+  const [framing, setFraming] = useState<FileFace | null>(null);
   const refresh = useRefreshPeople(drive);
   const server = useQuery({ queryKey: facesKey, queryFn: api.faces, staleTime: 60_000 }).data;
   const here = useQuery({
@@ -620,54 +729,67 @@ export function FilePeople({ drive, id, onLeave }: { drive: string; id: string; 
           ))}
       </div>
       <ul className="flex flex-wrap gap-2">
-        {list.map((f) => (
-          <li key={f.id} className="w-16">
-            {selected ? (
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={selected.has(f.id)}
-                aria-label={f.name ?? (f.nobody ? "No one" : "Someone without a name")}
-                onClick={() => toggle(f.id)}
-                className="relative block w-full rounded-lg p-1 outline-none hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-accent"
-              >
-                <FacePicture drive={drive} id={f.id} className={`mx-auto h-12 w-12 ${f.nobody ? "opacity-40" : ""} ${selected.has(f.id) ? "ring-2 ring-accent" : ""}`} />
-                {selected.has(f.id) && (
-                  <span className="absolute right-1.5 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-accent text-paper">
-                    <Check size={11} strokeWidth={3} aria-hidden="true" />
-                  </span>
-                )}
-                <span className={`mt-1 block truncate text-center text-xs ${f.name ? "" : "text-muted"}`}>{f.name ?? (f.nobody ? "No one" : "Who?")}</span>
-              </button>
-            ) : (
-              <Menu
-                label={f.name ?? "Someone without a name"}
-                align="start"
-                buttonClass="block w-full rounded-lg p-1 outline-none hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-accent"
-                trigger={
-                  <>
-                    <FacePicture drive={drive} id={f.id} className={`mx-auto h-12 w-12 ${f.nobody ? "opacity-40" : ""}`} />
-                    <span className={`mt-1 block truncate text-center text-xs ${f.name ? "" : "text-muted"}`}>{f.name ?? (f.nobody ? "No one" : "Who?")}</span>
-                  </>
-                }
-              >
-                {(close) => (
-                  <>
-                    {f.person && (
-                      <Link to={personUrl(drive, f.person)} role="menuitem" onClick={() => (close(), onLeave?.())} className={MENU_ROW}>
-                        See their photos
-                      </Link>
-                    )}
+        {list.map((f) => {
+          const label = faceName(f) ?? (f.nobody ? "No one" : "Someone without a name");
+          // On two lines if need be, for the name not to be lost after "Maybe".
+          const caption = (
+            <span className={`mt-1 text-center text-xs ${f.maybe && f.name ? "line-clamp-2 break-words" : "block truncate"} ${f.name ? "" : "text-muted"}`}>
+              {faceName(f) ?? (f.nobody ? "No one" : "Who?")}
+            </span>
+          );
+          return (
+            <li key={f.id} className="w-16">
+              {selected ? (
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={selected.has(f.id)}
+                  aria-label={withWhy(f, label)}
+                  onClick={() => toggle(f.id)}
+                  className="relative block w-full rounded-lg p-1 outline-none hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  <FacePicture drive={drive} id={f.id} maybe={f.maybe} title={whyMaybe(f)} className={`mx-auto h-12 w-12 ${f.nobody ? "opacity-40" : ""} ${selected.has(f.id) ? "ring-2 ring-accent" : ""}`} />
+                  {selected.has(f.id) && (
+                    <span className="absolute right-1.5 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-accent text-paper">
+                      <Check size={11} strokeWidth={3} aria-hidden="true" />
+                    </span>
+                  )}
+                  {caption}
+                </button>
+              ) : (
+                <Menu
+                  label={withWhy(f, label)}
+                  align="start"
+                  buttonClass="block w-full rounded-lg p-1 outline-none hover:bg-ink/6 focus-visible:ring-2 focus-visible:ring-accent"
+                  trigger={
+                    <>
+                      <FacePicture drive={drive} id={f.id} maybe={f.maybe} className={`mx-auto h-12 w-12 ${f.nobody ? "opacity-40" : ""}`} />
+                      {caption}
+                    </>
+                  }
+                >
+                  {(close) => (
+                    <>
+                      {f.maybe && f.name && (
+                        <MenuItem onSelect={() => (close(), say(() => api.assignFaces(drive, [f.id], { person: f.person! })))}>Yes, this is {f.name}</MenuItem>
+                      )}
+                      {f.person && (
+                        <Link to={personUrl(drive, f.person)} role="menuitem" onClick={() => (close(), onLeave?.())} className={MENU_ROW}>
+                          See their photos
+                        </Link>
+                      )}
+                      {f.person && <MenuItem onSelect={() => (close(), video && frames ? setFraming(f) : say(() => api.chooseCover(drive, f.person!, f.id)))}>Use as their picture</MenuItem>}
                     <MenuItem onSelect={() => (close(), setNaming([f]))}>{f.name ? "This is someone else…" : "Who is this?…"}</MenuItem>
-                    {(f.person || !f.nobody) && <MenuDivider />}
-                    {f.person && <MenuItem onSelect={() => (close(), say(() => api.rejectFaces(drive, [f.id])))}>Not {f.name ?? "this person"}</MenuItem>}
-                    {!f.nobody && <MenuItem onSelect={() => (close(), say(() => api.assignFaces(drive, [f.id], null)))}>No one to know</MenuItem>}
-                  </>
-                )}
-              </Menu>
-            )}
-          </li>
-        ))}
+                      {(f.person || !f.nobody) && <MenuDivider />}
+                      {f.person && <MenuItem onSelect={() => (close(), say(() => api.rejectFaces(drive, [f.id])))}>Not {f.name ?? "this person"}</MenuItem>}
+                      {!f.nobody && <MenuItem onSelect={() => (close(), say(() => api.assignFaces(drive, [f.id], null)))}>No one to know</MenuItem>}
+                    </>
+                  )}
+                </Menu>
+              )}
+            </li>
+          );
+        })}
       </ul>
       {selected && (
         <div className="mt-2 flex flex-wrap gap-2">
@@ -685,6 +807,16 @@ export function FilePeople({ drive, id, onLeave }: { drive: string; id: string; 
         </div>
       )}
       <ErrorNote>{error}</ErrorNote>
+      {framing?.person && (
+        <FrameDialog
+          drive={drive}
+          person={framing.person}
+          name={framing.name}
+          face={framing}
+          onClose={() => setFraming(null)}
+          onDone={(notice) => (setFraming(null), setError(notice))}
+        />
+      )}
       {naming && first && (
         <WhoDialog
           drive={drive}
@@ -693,7 +825,7 @@ export function FilePeople({ drive, id, onLeave }: { drive: string; id: string; 
           others={naming.filter((f) => f !== first).map((f) => ({ id: f.id, cover: f.id }))}
           note="Only these faces are put with them, not others of the same people."
           of={first.id}
-          not={naming.length === 1 ? (first.person ?? undefined) : undefined}
+          not={naming.length === 1 && !first.maybe ? (first.person ?? undefined) : undefined}
           onClose={() => setNaming(null)}
           onName={(name) => save({ name })}
           onPerson={(p) => save({ person: p.id })}

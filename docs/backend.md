@@ -479,8 +479,8 @@ on failure.
 | Method | Does |
 |---|---|
 | `set_thumbnail(drive, id, image)` | Re-encodes any image to a 320px WebP (`thumbs.make`, in a thread), seals it with the file key, writes it to the cache atomically and queues it to be sent. A thumbnail it replaces loses its `thumbs` row, and its pack's message goes if nothing else is in it |
-| `remove_thumbnail(drive, id)` | Forgets it in the cache, the queue and `thumbs`, and clears `_thumb_failed`, so a new one can be made (`DELETE /files/{id}/thumbnail`) |
-| `thumbnail(drive, id)` | Returns the decrypted WebP: from the cache, else from its pack in Telegram (`_thumb_from_pack`), else, for an image of a known type up to 50 MB, made by downloading the file once. A per-node lock stops two requests making the same thumbnail; failures are remembered in `_thumb_failed` |
+| `remove_thumbnail(drive, id)` | Forgets it in the cache, the queue and `thumbs`, and takes away its mark in `unmakeable`, so a new one can be made (`DELETE /files/{id}/thumbnail`) |
+| `thumbnail(drive, id)` | Returns the decrypted WebP: from the cache, else from its pack in Telegram (`_thumb_from_pack`), else, for an image of a known type up to 50 MB, made by downloading the file once. A per-node lock stops two requests making the same thumbnail; an image that can't be read is marked (`mark_unmakeable`) and not tried again |
 | `sweep_thumbnails()` | At startup: deletes thumbnails whose node no longer exists (after a restore) and leftover `.tmp` files |
 | `resume_thumbnails()` | At startup, after the sweep: queues cached thumbnails with no `thumbs` row, most recently shown first. Thumbnails cached before they were kept in Telegram go this way |
 
@@ -761,24 +761,42 @@ server (`vision`), as vectors of different models can't be compared.
   go on and leave the photo to the jobs. In a video, each person is kept once.
   With `folders`, only what is in them, at any depth, is looked through, and
   passing photos too (`People.looks_in`); what was found elsewhere stays.
+  `check()` queues a few photos for the full look where it is off. Turning it off
+  drops them with the rest, and so does a restart.
 - **`grouping.py`**: `group`, which puts faces together into people, with no
-  database. It takes the most alike pairs first, and joins what they belong to
+  database. Clear faces (`KnownFace.clear`: seen in the photo itself, or said by
+  hand) decide who someone is, and blurry ones, from thumbnails and videos, only
+  suggest. So it goes in three passes. The first has only clear faces. It takes the most alike pairs first, and joins what they belong to
   if that is alike on average too. Linking all that is alike (DBSCAN) mixed up
   3.8% of 7,912 faces of the LFW set; this does 0.06%, and still finds 97.5% of
   a person's. Someone new takes three faces. People with a name (or
-  hidden, or with faces put there by hand) are never made one, and nothing is taken
-  from anyone. `FaceFinder` runs it when a job ends, a minute after new faces, and
+  hidden, or with faces put there by hand) are never made one, and no clear face is taken
+  from them. The second takes each blurry face by itself: it is suggested for the
+  established person (`People.established`: someone said something of them, or they have
+  three clear faces) it is most like on average, if it is at least `MAYBE_ALIKE` so and
+  `MAYBE_CLEAR` ahead of the next, and otherwise is nobody's again. One already with them
+  stays down to `MAYBE_STAYS`, and with someone of under three clear faces always, so that
+  confirming one blurry face doesn't scatter the others. The third puts what
+  is left together with stricter limits into less certain people, never two of them into one.
+  These limits are guesses, not measured yet. After a change to the rules, raise `VERSION`:
+  each drive is then grouped once by `afresh`, which starts over but for the people
+  someone said something of, and keeps the ids of those who come out much the same.
+  `FaceFinder` runs it when a job ends, a minute after new faces, and
   after unlocking and 3 s after a correction, and begins again if someone corrects
   something meanwhile. `in_line` orders people for `GET /people?order=alike`:
   the one in the most photos, then whoever is most like them, then whoever left
-  is most like that one, and so on, by the average of each one's faces.
+  is most like that one, and so on, by the average of each one's clear faces.
 - **`people.py`**: `People`, which keeps the faces found and the people they are
   of (see [data-model.md](data-model.md)). `keep()` stores what was found in a
   file in place of what was there. A face in the same place keeps its id, so a
-  look at the photo in full after one at its thumbnail doesn't lose whose it is.
+  look at the photo in full after one at its thumbnail doesn't lose what was said of it;
+  one only grouped is grouped afresh, as it is seen better now. `merge()` makes the clear
+  faces theirs by hand, and the blurry ones stay as maybes (`merged`).
   One someone knew stays even if it isn't found again. `assign()` and `reject()`
-  are what someone says of a face, `group()` what grouping makes of it, which
-  never changes the former. Faces are cut out into grids kept as preview sheets
+  are what someone says of a face, `unsay()` takes it back to a maybe, `group()` what grouping makes of it, which
+  never changes the former. `sharpen_cover()` reads the photo a chosen cover is in, only then, and
+  keeps the face at up to 512 pixels in `people_covers`. For a face in a video, if asked to, `FaceFinder.still()`
+  has ffmpeg get the whole frame (`ServerSheets.still()`), and looks for the face in it again. Faces are cut out into grids kept as preview sheets
   are, at level 99, so they don't add to the database.
 
 **What is looked at.** A photo's thumbnail; one without gets it first, as when
@@ -1345,8 +1363,9 @@ too, without actions.
   `kind`, `drive`, `name`, a `state` (`running`, `waiting` to try again,
   `queued`, `held`, `paused`, `error`, `done`, `cancelled`), `progress`
   (`done`, `total`, `unit`), `speed`, `note`, `error`, and the `actions` it
-  takes now: `cancel`, `pause`, `resume`, `retry`, `dismiss` and `first`
-  (to the front of its line). The UI shows those and knows no rules.
+  takes now: `cancel`, `pause`, `resume`, `retry`, `dismiss`, `first`
+  (to the front of its line) and `now` (a waiting snapshot, taken at once:
+  `BackupScheduler.now`). The UI shows those and knows no rules.
 - Cancelling a browser upload marks it in the line (`UploadQueue.cancel`),
   and the tab sending it stops it, as when another device cancels it.
   `first` moves it in front of the files waiting (`UploadQueue.first`); the
@@ -1714,10 +1733,10 @@ runs against `LocalTransport` in a temporary folder.
 | `test_hashing.py` | One whole read of a stored file learning its hash, date, details and thumbnail (a plain read, a thumbnail, a rewrite of its old chunks), nothing from part of a file, what is known kept; the hashing job: twins, trash, damaged and deleted files, stopping part-way; duplicates grouped, the last copy never trashed; folders with files in common paired, merged and put back; the API |
 | `test_vision.py` | Searching by content: from choosing a model to a search, new files, filters, similar photos, a video's moment, sealed vectors, another model, restarts, a model that stops; model downloads (cut off, resumed, changed files refused, cancelled); the worker process |
 | `test_faces.py` | Faces: straightening, one box a face, pictures as looked at, the worker's answers read, the model downloaded, retried and deleted through the API |
-| `test_finding.py` | Looking for faces: files there already, new ones, the full look, photos hashed, opened or read for a thumbnail (each fetched once), videos, little room, a model that stops, unreadable photos, pausing, a restart, turning it off meanwhile |
-| `test_grouping.py` | Putting faces together: strangers alike by chance, passers-by, new faces, two that are one, names and corrections kept to, changes meanwhile |
+| `test_finding.py` | Looking for faces: files there already, new ones, the full look, photos hashed, opened or read for a thumbnail (each fetched once), only a few photos asked for, videos, little room, a model that stops, unreadable photos, pausing, a restart, turning it off meanwhile |
+| `test_grouping.py` | Putting faces together: strangers alike by chance, passers-by, new faces, two that are one, blurry faces only suggested, less certain people, starting over once after the rules change, names and corrections kept to, changes meanwhile |
 | `test_vectorbackup.py` | The vectors' own backup: left out of the snapshot only once they have one, restoring, old parts kept until the next snapshot, one that fails halfway, a snapshot or a change meanwhile, missing or damaged parts, restarts, older snapshots |
-| `test_people.py` | Faces and people kept: a better look, what is said by hand, merging, only the drive's own, sealing, pictures of faces, turning it off, deleted files, snapshots and older databases |
+| `test_people.py` | Faces and people kept: a better look, sure and maybe, what is said by hand, merging, only the drive's own, sealing, pictures of faces, turning it off, deleted files, snapshots and older databases |
 | `test_duplicates.py` | Copies posted by sends that seemed to fail (a lost answer, a gateway error, every try failing) found and deleted, others' messages left alone, nothing looked into when the connection never opened; a check during a backup not taking its new snapshot for another server's, and only a newer pin counting |
 | `test_tasks.py` | The one list of tasks: browser uploads (cancel, to the front), a failed download (retry, dismiss), tasks in a locked drive hidden; holding background work (held sends wait, others pass; tag reading waits) |
 | `test_restart.py` | Restarts: a resumable upload carries on (chunks out of order, every chunk stored, a changed chunk size), a job's upload is its own; link downloads carry on from what is stored and from the `.part` file, with their cookies, failed ones stay failed, cancelled ones go; torrents carry on storing and downloading; snapshots leave jobs out |

@@ -147,7 +147,7 @@ class Entry:
     sheet: bool = False
     #: Starred by the user (see node_stars).
     starred: bool = False
-    #: A video ffmpeg couldn't make one of (see Storage.mark_unmakeable): not to be tried again unasked.
+    #: One couldn't be made of the file (see Storage.mark_unmakeable): not to be tried again unasked.
     thumb_failed: bool = False
     sheet_failed: bool = False
 
@@ -760,7 +760,6 @@ class Storage:
         self.resumed_uploads = 0   # how many cleanup_incomplete picked up again
         #: Called with each drive opened (by password, recovery key or the vault).
         self.on_drive_opened: list[Callable[[Drive], None]] = []
-        self._thumb_failed: set[str] = set()
         self.blob_cache_bytes = blob_cache_bytes
         #: Keyed by (chat id, message id, where the chunk starts in the message).
         self._blobs: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
@@ -1365,7 +1364,7 @@ class Storage:
             if learned.thumb is not None:
                 self._put_thumbnail(self._file_key(drive, node_id), node_id, learned.thumb)
             elif learned.unreadable:
-                self._thumb_failed.add(node_id)
+                self.mark_unmakeable(node_id, "thumb")
             if learned.photo is not None:
                 self.on_photo(drive, node_id, learned.photo)
         except Exception:
@@ -1779,7 +1778,7 @@ class Storage:
                 return None
             hasher = _ContentHash(drive.keys) if node["content_hash"] is None else None
             name = drive.keys.decrypt_name(node_id, node["name_enc"])
-            wants_thumb = (self.thumb_dir is not None and node_id not in self._thumb_failed
+            wants_thumb = (self.thumb_dir is not None and "thumb" not in self._unmakeable(node_id)
                            and not self.has_thumbnail(node_id))
             watcher = self.watch_stored(name, node["size"], self.info(drive, node_id), wants_thumb,
                                         self.wants_photo(drive, node_id))
@@ -2774,7 +2773,7 @@ class Storage:
 
         out["thumbnail"] = slot_state(node_id, self.conn.execute(
             "SELECT * FROM thumbs WHERE node_id = ?", (node_id,)).fetchone())
-        out["thumbnail"]["failed"] = node_id in self._thumb_failed
+        out["thumbnail"]["failed"] = "thumb" in self._unmakeable(node_id)
         sheets = {}
         for r in self.conn.execute("SELECT * FROM sheets WHERE node_id = ? ORDER BY level, part", (node_id,)):
             sheets[(r["level"], r["part"])] = r
@@ -3565,6 +3564,11 @@ class Storage:
         async with self._thumb_gate:
             return await asyncio.to_thread(thumbs.make, image)
 
+    async def cut_photo(self, image: bytes, box: Callable[[int, int], tuple[int, int, int, int]], side: int) -> bytes:
+        """See thumbs.cut. Raises thumbs.BadImage."""
+        async with self._thumb_gate:
+            return await asyncio.to_thread(thumbs.cut, image, box, side)
+
     async def shrink_photo(self, image: bytes) -> bytes:
         """A photo no larger than faces are looked for at. Raises thumbs.BadImage."""
         async with self._thumb_gate:
@@ -3575,7 +3579,6 @@ class Storage:
         it replaced one that was the last in its message."""
         blob = crypto.encrypt_thumbnail(file_key, node_id, webp)
         self._write_thumb(self._thumb_path(node_id), blob)
-        self._thumb_failed.discard(node_id)
         self._made(node_id, "thumb")
         old = self._forget_thumb_row(node_id)
         self._queue_thumb(node_id, len(blob))
@@ -3588,7 +3591,7 @@ class Storage:
         (an image's is made again on its next request)."""
         self._file_key(drive, node_id)
         self._remove_thumbnail(node_id)
-        self._thumb_failed.discard(node_id)
+        self._made(node_id, "thumb")   # not known to be impossible any more
         old = self._forget_thumb_row(node_id)
         self.version += 1
         if old:
@@ -3624,7 +3627,7 @@ class Storage:
             blob = await self._from_pack(node_id)
         if blob is None:
             entry = self.stat(drive, node_id)
-            if node_id in self._thumb_failed or not thumbs.can_generate(entry.name, entry.size):
+            if "thumb" in self._unmakeable(node_id) or not thumbs.can_generate(entry.name, entry.size):
                 return None
             lock = self._thumb_locks.setdefault(node_id, asyncio.Lock())
             try:
@@ -3632,7 +3635,7 @@ class Storage:
                     if not os.path.exists(path):
                         async with self._thumb_fetch_gate:
                             data = b"".join([c async for c in self.download(drive, node_id)])
-                            if node_id in self._thumb_failed:
+                            if "thumb" in self._unmakeable(node_id):
                                 return None
                             if not os.path.exists(path):   # else made as it was read (see study)
                                 async with self._thumb_gate:
@@ -3643,7 +3646,7 @@ class Storage:
                                     try:
                                         await self.set_thumbnail(drive, node_id, data)
                                     except thumbs.BadImage:
-                                        self._thumb_failed.add(node_id)
+                                        self.mark_unmakeable(node_id, "thumb")
                                         return None
             finally:
                 if not lock.locked():
@@ -3722,9 +3725,10 @@ class Storage:
         return {r[0] for r in self.conn.execute("SELECT what FROM unmakeable WHERE node_id = ?", (node_id,))}
 
     def mark_unmakeable(self, node_id: str, what: str) -> None:
-        """ffmpeg can't make the video's thumbnail ("thumb") or preview sheets
-        ("sheet"): runs over many files leave it out from now on. It can still
-        be asked for by itself, and one made takes the mark away."""
+        """The file's thumbnail ("thumb") or a video's preview sheets ("sheet")
+        can't be made, because of the file itself: runs over many files leave it
+        out from now on. It can still be asked for by itself, and one made takes
+        the mark away."""
         with self.conn:   # nothing, if the file was deleted meanwhile
             self.conn.execute("INSERT OR REPLACE INTO unmakeable (node_id, what, found_at) "
                               "SELECT id, ?, ? FROM nodes WHERE id = ?", (what, int(time.time()), node_id))

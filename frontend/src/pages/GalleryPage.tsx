@@ -25,7 +25,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { api, ApiError, type PhotoAlbum, type Entry, type GalleryEntry, type GalleryFolder, type GalleryPage as GalleryResults, type Task } from "../api";
+import { api, ApiError, type PhotoAlbum, type Entry, type FileFace, type GalleryEntry, type GalleryFolder, type GalleryPage as GalleryResults, type Task } from "../api";
 import {
   AddToAlbumDialog, albumsKey, countText, DeleteAlbumDialog, foldersKey, hiddenKey, Picture, useHideFolder,
 } from "../components/albums";
@@ -38,7 +38,9 @@ import { Menu, MENU_ROW, MenuChoice, MenuDivider, MenuHeading, MenuItem } from "
 import { ShowMenu } from "../components/pageBars";
 import { Bar, Empty, Tabs } from "../components/galleryBars";
 import { FolderName } from "../components/FolderPicker";
-import { FacePicture, usePeople, usePeopleHere, useFaces, useRefreshPeople, WhoDialog } from "../components/people";
+import { MaybeReview, MaybeStrip, useUndo } from "../components/maybeFaces";
+import { ChoosePictureDialog } from "../components/ChoosePicture";
+import { confirmShown, FrameDialog, PersonPicture, useFrames, usePeople, usePeopleHere, useFaces, useRefreshPeople, WhoDialog } from "../components/people";
 import { Dock, Page, Toast } from "../components/shell";
 import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, Segmented, TileSizeToggle, useSavedTileSize, type TileSize } from "../components/ui";
 import { Viewer } from "../components/viewer";
@@ -74,11 +76,13 @@ const monthOf = (at: number) => new Date(at * 1000).toISOString().slice(0, 7);
 /**
  * Every photo and video in a drive, newest first and by month (`photos`),
  * the folders they are in (`folders`) and one of them (`folder`), one
- * person's (`person`), the
+ * person's (`person`; with ?show=maybe the faces that are only maybe theirs), the
  * drive's albums (`albums`) or one album (`album`).
  */
 export default function GalleryPage({ view }: { view: "photos" | "folders" | "folder" | "person" | "albums" | "album" }) {
   const { drive = "", albumId = "", folderId = "", personId = "" } = useParams();
+  const [params] = useSearchParams();
+  if (view === "person" && params.get("show") === "maybe") return <MaybeReview key={`${folderId}:${personId}`} />;
   if (view === "albums") return <AlbumsView drive={drive} />;
   if (view === "folders") return <FoldersView drive={drive} />;
   return (
@@ -134,7 +138,7 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<number | null>(null);
   const [viewing, setViewing] = useState<Entry | null>(null);
-  const [dialog, setDialog] = useState<"add" | "rename" | "delete" | "content" | "who" | "merge" | "regroup" | "renameFiles" | "bulkRename" | "move" | "deleteFiles" | null>(null);
+  const [dialog, setDialog] = useState<"add" | "rename" | "delete" | "content" | "who" | "merge" | "picture" | "regroup" | "renameFiles" | "bulkRename" | "move" | "deleteFiles" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [trashed, setTrashed] = useState<string[] | null>(null);
   const [renamed, setRenamed] = useState<Renamed[] | null>(null);
@@ -153,6 +157,10 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
   const people = usePeople(drive, personId !== null);
   const person = people.data?.people.find((p) => p.id === personId);
   const refreshPeople = useRefreshPeople(drive);
+  const maybes = useUndo();
+  const frames = useFrames();
+  /** A face in a video to show this person by, to ask whether to get its frame. */
+  const [framing, setFraming] = useState<FileFace | null>(null);
   const peopleHere = usePeopleHere();
   useFaces(drive);   // refreshes the photos when faces were grouped
 
@@ -363,12 +371,14 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
     }
   }
 
-  async function showThemBy(entry: Entry) {
+  async function showThemBy(entry: GalleryEntry) {
     if (!personId) return;
     const done = await say(async () => {
       const { faces } = await api.fileFaces(drive, entry.id);
-      const face = faces.find((f) => f.person === personId);
-      if (face) await api.updatePerson(drive, personId, { cover: face.id });
+      const theirs = faces.filter((f) => f.person === personId);
+      const face = theirs.find((f) => !f.maybe) ?? theirs[0];
+      if (face && entry.media === "video" && frames) setFraming(face);
+      else if (face) await api.chooseCover(drive, personId, face.id);
     }, "Couldn't change their picture.");
     if (done) setSelected(new Set());
   }
@@ -436,7 +446,7 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
         </Bar>
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
           <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
-            {person && <FacePicture drive={drive} id={person.cover} className="h-16 w-16" />}
+            {person && <PersonPicture drive={drive} person={person} className="h-16 w-16" />}
             <div className="min-w-0 flex-1">
               <h1 className="truncate text-2xl font-semibold tracking-tight">{title}</h1>
               <p className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
@@ -509,6 +519,10 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
                     <MenuItem onSelect={() => (close(), setDialog("who"))}>
                       <Pencil size={16} />
                       {person.name ? "Rename…" : "Add a name…"}
+                    </MenuItem>
+                    <MenuItem onSelect={() => (close(), setDialog("picture"))}>
+                      <ImageIcon size={16} />
+                      Choose their picture…
                     </MenuItem>
                     <MenuItem onSelect={() => (close(), setDialog("merge"))}>
                       <Users size={16} />
@@ -649,6 +663,13 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
             <ErrorNote>{gallery.error ? gallery.error.message : null}</ErrorNote>
           )}
 
+          {person && !person.sure && (
+            <p className="mt-4 text-pretty text-sm text-muted">
+              These faces are blurry, seen mostly in thumbnails and video previews, so some may be someone else’s.
+            </p>
+          )}
+          {person?.sure && !q && !like && <MaybeStrip drive={drive} person={person} folder={within} onSaid={maybes.said} />}
+
           {gallery.isSuccess && !gallery.isPlaceholderData && entries.length === 0 && !missing &&
             (like ? (
               <Empty title="Nothing else looks like it">Only photos and videos that look a lot like it are shown.</Empty>
@@ -673,6 +694,8 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
               <Empty title="This album is empty">
                 Select photos or videos in Photos or in a folder, then choose Add to album.
               </Empty>
+            ) : person?.sure && person.maybe > 0 ? (
+              <Empty title="None for sure yet">Photos and videos show up here once you say which of the faces above are {person.name ?? "theirs"}.</Empty>
             ) : personId ? (
               <Empty title="No photos or videos of them">They may be in the trash, or in a folder hidden from Photos.</Empty>
             ) : folderId ? (
@@ -721,6 +744,7 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
               </button>
             </Toast>
           )}
+          {maybes.toast}
           {renamed && (
             <Toast>
               <span className="min-w-0 truncate">
@@ -841,16 +865,29 @@ function PhotosView({ drive, albumId, folderId, personId, within }: {
           onClose={() => setDialog(null)}
           onName={async (name) => {
             await api.updatePerson(drive, person.id, { name });
+            await confirmShown(drive, person, person.id);
             await refreshPeople();
             setDialog(null);
           }}
           onPerson={async (p) => {
             await api.mergePeople(drive, p.id, [person.id]);
+            await confirmShown(drive, person, p.id);
             navigate(personUrl(drive, p.id, within), { replace: true });
             await refreshPeople();
           }}
         />
       )}
+      {person && framing && (
+        <FrameDialog
+          drive={drive}
+          person={person.id}
+          name={person.name}
+          face={framing}
+          onClose={() => setFraming(null)}
+          onDone={(notice) => (setFraming(null), setNotice(notice))}
+        />
+      )}
+      {person && dialog === "picture" && <ChoosePictureDialog drive={drive} person={person} onClose={() => setDialog(null)} onDone={setNotice} />}
       {person && dialog === "merge" && (
         <WhoDialog
           drive={drive}

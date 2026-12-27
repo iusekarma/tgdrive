@@ -14,6 +14,7 @@ actions it takes, so the UI needn't know the rules:
     retry    start a failed or cancelled download again
     dismiss  forget a stopped download
     first    move a waiting task to the front of its line
+    now      do what waits for its time (a snapshot) at once
 
 Those started together (files picked together, links pasted together, videos
 asked for together, a drive's new videos) say so in their `group`, whose id
@@ -193,10 +194,12 @@ class Tasks:
                 continue
             due = backup.due_in
             error = backup.last_error[1] if backup.last_error else None
+            # The vectors are sent as background work: held, they would only wait.
+            can = backup.dirty and not backup.running and not (self.held and backup is self.vector_backup)
             add(None, {"id": task_id, "kind": "backup", "name": name,
                        "state": "running" if backup.running else "waiting" if error else "queued",
                        "note": None if backup.running or due is None else _due_note(due),
-                       "error": error, "actions": []})
+                       "error": error, "actions": ["now"] if can else []})
         order = {"running": 0, "waiting": 1, "queued": 2, "held": 3, "paused": 4, "error": 5, "cancelled": 6,
                  "done": 7}
         tasks.sort(key=lambda t: order.get(t["state"], 8))   # stable: each line keeps its order
@@ -234,6 +237,15 @@ class Tasks:
                 await queue.dismiss(ref)
             else:
                 raise TaskError(f"a download can't {action}")
+            return
+        if kind == "backup":
+            backup = {"": self.backup, "vectors": self.vector_backup}.get(ref)
+            if backup is None:
+                raise NotFound("no such task")
+            if action != "now":
+                raise TaskError(f"a snapshot can't {action}")
+            if not backup.now() and not backup.running:
+                raise TaskError("there is nothing left to save")
             return
         if kind == "model":
             models = next((m for m in self._models() if ref in m.downloads), None)

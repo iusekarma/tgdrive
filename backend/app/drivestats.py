@@ -54,7 +54,8 @@ async def drive_stats(store: Storage, drive: Drive) -> dict:
     ids = {r["id"] for r in nodes}
     waiting = {i: (w.size, len(w.blob)) for i, w in store._waiting.items() if i in ids}
     queued = [slot for slot in store._thumb_queue if slot.partition(".")[0] in ids]
-    failed = store._thumb_failed & ids
+    failed = {r["node_id"] for r in rows("SELECT u.node_id FROM unmakeable u JOIN nodes n ON n.id = u.node_id "
+                                         "WHERE n.drive_id = ? AND u.what = 'thumb'")}
 
     vision = one("SELECT (SELECT COUNT(*) FROM vision_drives WHERE drive_id = ?1) AS on_here, "
                  "(SELECT model FROM vision) AS model")

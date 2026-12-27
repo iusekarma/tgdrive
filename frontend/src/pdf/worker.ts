@@ -32,6 +32,8 @@ class Reader {
   private total = 0;
   /** Set once any read failed: what is drawn after that has holes in it. */
   failed = false;
+  /** It failed because the page takes more than READ_MAX. */
+  tooMuch = false;
 
   constructor(
     private source: Blob | string,
@@ -67,7 +69,10 @@ class Reader {
     let end = Math.min(start + this.lastRun * BLOCK, boundary, this.size);
     for (let j = i + 1; j * BLOCK < end; j += 1) if (this.blocks.has(j)) end = j * BLOCK;
     this.total += end - start;
-    if (this.total > READ_MAX) throw new Error("too much to read");
+    if (this.total > READ_MAX) {
+      this.tooMuch = true;
+      throw new Error("too much to read");
+    }
     const data = this.fetch(start, end);
     for (let at = 0; at < data.length; at += BLOCK) {
       this.blocks.set((start + at) / BLOCK, data.subarray(at, at + BLOCK));
@@ -120,13 +125,16 @@ async function draw({ source, opening, size, side }: PageRequest): Promise<PageR
   runtime.setValue(access + 4, getBlock, "i32");
   runtime.setValue(access + 8, 0, "i32");
 
+  // Undrawable, unless that is only because part of the file couldn't be fetched.
+  const none = (): PageReply => (reader.failed && !reader.tooMuch ? null : "undrawable");
+
   // Nothing is closed or freed: the worker ends with this one page.
   const doc = lib.FPDF_LoadCustomDocument(access, "");
   const page = doc && lib.FPDF_LoadPage(doc, 0);
-  if (!page) return null;   // damaged, or needs a password
+  if (!page) return none();   // damaged, or needs a password
   const w = lib.FPDF_GetPageWidthF(page);
   const h = lib.FPDF_GetPageHeightF(page);
-  if (!(w > 0 && h > 0)) return null;
+  if (!(w > 0 && h > 0)) return none();
   const scale = side / Math.max(w, h);
   const width = Math.max(1, Math.round(w * scale));
   const height = Math.max(1, Math.round(h * scale));
@@ -134,7 +142,7 @@ async function draw({ source, opening, size, side }: PageRequest): Promise<PageR
   if (!bitmap) return null;
   lib.FPDFBitmap_FillRect(bitmap, 0, 0, width, height, 0xffffffff);
   lib.FPDF_RenderPageBitmap(bitmap, page, 0, 0, width, height, 0, RENDER_FLAGS);
-  if (reader.failed) return null;
+  if (reader.failed) return none();
 
   const from = lib.FPDFBitmap_GetBuffer(bitmap);
   const stride = lib.FPDFBitmap_GetStride(bitmap);
@@ -148,7 +156,7 @@ async function draw({ source, opening, size, side }: PageRequest): Promise<PageR
 
 scope.onmessage = (e) => {
   draw(e.data).then(
-    (reply) => scope.postMessage(reply, reply ? [reply.pixels.buffer] : []),
+    (reply) => scope.postMessage(reply, reply && reply !== "undrawable" ? [reply.pixels.buffer] : []),
     () => scope.postMessage(null),
   );
 };

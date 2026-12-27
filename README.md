@@ -583,7 +583,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/uploads/sync` | The upload line every device shares: report this tab's uploads, get everyone's |
 | POST | `/api/uploads/leave` | A closing tab leaves the upload line |
 | GET | `/api/tasks` | Every task going on: uploads, downloads, rewriting, tag reading, video previews, and what waits to be sent |
-| POST | `/api/tasks/action` | Act on one task, or on a `group` of them by its id (`{"id", "action"}`: cancel, pause, resume, retry, dismiss, first) |
+| POST | `/api/tasks/action` | Act on one task, or on a `group` of them by its id (`{"id", "action"}`: cancel, pause, resume, retry, dismiss, first, now) |
 | POST | `/api/tasks/hold` | Pause background work, or let it go on (`{"held": true}`) |
 | POST | `/api/drives/{name}/files/{id}/cache` | Start bringing the whole file into the server's cache (onto disk with a music cache); returns `{size, cached}`, the byte ranges there already |
 | GET | `/api/drives/{name}/files/{id}/cache` | `{size, cached}`: how much of the file is in the server's cache |
@@ -592,6 +592,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/drives/{name}/zips` | Start a zip of `ids` (folders included); answers with the `url` to fetch it from |
 | GET | `/api/drives/{name}/zips/{id}` | The zip, streamed as it is built (stored, not compressed; length known up front) |
 | GET · PUT · DELETE | `/api/drives/{name}/files/{id}/thumbnail` | Get, upload, or forget (to make a new one) a 320px WebP thumbnail |
+| POST | `/api/drives/{name}/files/{id}/thumbnail/failed` | A browser found that none can be made of the file: runs over many files leave it out |
 | GET | `/api/drives/{name}/files/{id}/preview` | A HEIC/HEIF image (up to 50 MB) converted to JPEG for viewing |
 | POST | `/api/drives/{name}/sheets/claim` | A browser is still to make these new videos' preview sheets (`ids`): the server leaves them to it for three more minutes |
 | POST | `/api/drives/{name}/sheets/make` | The same as below for many videos (`ids`, `levels`, `exact`), as one group of tasks; those that failed before are left out unless `again` |
@@ -615,14 +616,17 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET | `/api/drives/{name}/faces/photos?folder=ID` | How many photos a full look would have to read there (`folder` can be repeated; without `folder`: in the whole drive), and their size |
 | PATCH · POST | `/api/drives/{name}/faces` · `/faces/look` | `auto`: whether new files are looked through by themselves / look through all that wait |
 | POST | `/api/drives/{name}/faces/previews` | With `TGDRIVE_FFMPEG`: make previews of the videos without one, to look for faces in |
-| GET | `/api/drives/{name}/people` | Everyone found, those in the most photos first: `name`, `hidden`, `files`, and `cover`, a face's id. With `?order=alike`, each is followed by whoever left looks most like them; with `folder=ID`, only who is in it, at any depth |
+| GET | `/api/drives/{name}/people` | Everyone found, those in the most photos first: `name`, `hidden`, `files`, how many more they are `maybe` in (only blurry faces there), `sure` (false: made of blurry faces mostly), and `cover`, a face's id (`chosen` by someone or not, `sharp` with a larger picture). With `?order=alike`, each is followed by whoever left looks most like them; with `folder=ID`, only who is in it, at any depth |
 | GET | `/api/drives/{name}/people/likeness?of=ID` | How much each person looks like a face or person, up to 1, by their ids |
 | PATCH · DELETE | `/api/drives/{name}/people/{id}` | Change `name`, `hidden` or `cover` / forget them, and group their faces afresh |
+| PUT | `/api/drives/{name}/people/{id}/cover` | Show them by `face`, and read its photo for a sharper picture (`sharp`: whether there is one). For a face in a video, only with `frame: true` and `TGDRIVE_FFMPEG`, from the frame it is in |
 | POST | `/api/drives/{name}/people/{id}/merge` · `/remove` | `ids` are the same person / the person isn't in the files `ids` |
-| GET | `/api/drives/{name}/faces/found?folder=ID` | Every face found there (without `folder`: in the drive), in pages (`offset`, `limit`), with the file each is in; with `loose=true`, only those of no one yet |
-| GET | `/api/drives/{name}/files/{id}/faces` · `/faces/{face}/picture` | The faces in a file and whose they are / one face, a small WebP |
-| POST | `/api/drives/{name}/faces/assign` · `/faces/reject` | Say whose `faces` are (`person`, a new `name`, or neither: no one) / that they aren't of who they are with |
-| GET | `/api/drives/{name}/gallery?person=ID` | Photos and videos someone is in; with `within=ID`, only those in that folder, at any depth. `q` finds people's names too |
+| GET | `/api/drives/{name}/faces/found?folder=ID` | Every face found there (without `folder`: in the drive), in pages (`offset`, `limit`), with the file each is in; with `loose=true`, only those of no one yet; with `person=ID`, theirs; with `maybe=true`, those only maybe of who they are with |
+| POST | `/api/drives/{name}/faces/maybe` | Take back what was said of `faces`: they are only maybe `person`'s again |
+| POST | `/api/drives/{name}/faces/check` | Read the photos `files` in full now, to see their faces better, even with `full` off; `queued` says how many |
+| GET | `/api/drives/{name}/files/{id}/faces` · `/faces/{face}/picture` | The faces in a file and whose they are, `maybe` or not, and where each was `seen` (`photo`, `thumbnail`, `video`) / one face, a small WebP (`?sharp=true`: the larger one of a chosen cover) |
+| POST | `/api/drives/{name}/faces/assign` · `/faces/reject` | Say whose `faces` are (`person`, a `name`, new or someone's there is, or neither: no one) / that they aren't of who they are with |
+| GET | `/api/drives/{name}/gallery?person=ID` | Photos and videos someone is in (not those they are only maybe in, unless they aren't `sure`); with `within=ID`, only those in that folder, at any depth. `q` finds people's names too |
 | GET · PUT | `/api/drives/{name}/vision` | Whether it is on in the drive, the files still to look at (`missing`), those with no picture (`blank`) and the job / turn it on or off (`enabled`; off deletes what was made) |
 | PATCH · POST | `/api/drives/{name}/vision` · `/vision/look` | `auto`: whether new files are looked at by themselves / look at all that wait |
 | POST | `/api/drives/{name}/vision/previews` | With `TGDRIVE_FFMPEG`: make previews of the videos with no picture, to be looked at |

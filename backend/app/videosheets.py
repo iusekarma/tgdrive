@@ -74,6 +74,7 @@ SHORT = 30           # videos shorter than this get 8 frames, not 16, and no mor
 MISSES = 3           # frames missed in a row, after some came, before giving up
 FIRST_LEVELS = 2     # what a video gets without being opened
 THUMB_SIDE = 320     # as thumbs.SIZE
+STILL_SIDE = 4096    # longest side of one frame taken whole (ServerSheets.still)
 
 
 def sheet_levels(base: int, span: float) -> int:
@@ -103,6 +104,17 @@ def frame_time(plan: dict, level: int, m: int) -> float:
     """When that is, in seconds. The very first frame is a moment in, past a black first frame."""
     place = frame_place(plan["base"], level, m)
     return min(2, plan["span"] / (4 * plan["base"])) if place == 0 else place * plan["span"]
+
+
+def nearest_frame(plan: dict, at: float) -> tuple[float, bool]:
+    """Of the frames a video's sheets have, the one at about `at` seconds: when
+    it is, precisely, and whether it is the frame then, not the keyframe before."""
+    frames = [(frame_time(plan, level, m), frame_place(plan["base"], level, m) == 0)
+              for level in range(plan["levels"]) for m in range(level_frames(plan["base"], level))]
+    if not frames:
+        return at, False
+    time_, first = min(frames, key=lambda f: abs(f[0] - at))
+    return time_, first or not plan.get("keyframes")
 
 
 def new_plan(duration: float, width: int, height: int) -> dict:
@@ -478,6 +490,7 @@ class ServerSheets:
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._current: tuple[_Job, asyncio.Task] | None = None
+        self._stills = asyncio.Lock()   # one at a time, beside the job
         #: Background work is held (see Tasks): none starts; the one working goes on.
         self.held = False
         #: Called with the drive when a video in it got its first sheet.
@@ -690,6 +703,28 @@ class ServerSheets:
             if job.after <= now:
                 return job, None
         return None, (min(j.after for j in waiting) - now if waiting else None)
+
+    async def still(self, drive: Drive, node_id: str, at: float | None, other: bool = False) -> bytes:
+        """The frame at `at` seconds, one of the video's sheets, or that of its thumbnail (None), as large as
+        it is, as a BMP. Reads only what it takes of the video. `other`: the
+        keyframe instead of the frame at that very moment, or the other way
+        round, for sheets that were made differently. Raises FFmpegError."""
+        entry = self.store.stat(drive, node_id)
+        plan = self.store.info(drive, node_id).get("sheets") or {}
+        async with self._stills:
+            with self.source.serve(entry.size, lambda a, b: self.store.download(drive, node_id, a, b)) as url:
+                duration, width, height = await self.ffmpeg.probe(url)
+                if at is None:
+                    at, exact = thumb_time(duration), False
+                elif plan:
+                    at, exact = nearest_frame(plan, at)
+                else:
+                    exact = False
+                scale = min(1, STILL_SIDE / max(width, height))
+                im = await self.ffmpeg.frame(url, at, max(1, round(width * scale)), max(1, round(height * scale)), exact != other)
+        buf = BytesIO()
+        await asyncio.to_thread(im.save, buf, "BMP")
+        return buf.getvalue()
 
     # --- working ----------------------------------------------------------
 

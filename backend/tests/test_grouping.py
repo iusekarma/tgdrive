@@ -1,8 +1,7 @@
-"""Which faces are put together: strangers alike by chance, what was said by hand, new faces, changes meanwhile."""
+"""Which faces are put together: strangers alike by chance, blurry faces only maybe someone's, what was said by hand, new faces, changes meanwhile."""
 from __future__ import annotations
 
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 try:
@@ -12,7 +11,7 @@ except ImportError:
 
 from app.vision import finding, grouping
 from app.vision.finding import FaceFinder
-from app.vision.people import Found
+from app.vision.people import Found, KnownFace
 from tests import test_people
 
 RNG = np.random.default_rng(5)
@@ -48,8 +47,9 @@ class GroupTest(unittest.TestCase):
     def setUp(self):
         self.faces = []
 
-    def add(self, vector, person=None, by_hand=False):
-        self.faces.append(SimpleNamespace(id=f"f{len(self.faces)}", vector=vector, person_id=person, by_hand=by_hand))
+    def add(self, vector, person=None, by_hand=False, full=True, merged=False):
+        self.faces.append(KnownFace(f"f{len(self.faces)}", "node", person, by_hand, full, (0, 0, 1, 1), 80.0, .9,
+                                    None, None, vector, merged))
         return self.faces[-1].id
 
     def group(self, apart=(), kept=()):
@@ -135,6 +135,119 @@ class GroupTest(unittest.TestCase):
         self.assertEqual({len({plan.whose[f"f{i}"] for i in range(k, 40, 4)}) for k in range(4)}, {1})
 
 
+class MaybeTest(GroupTest):
+    """Blurry faces: they suggest, and decide nothing."""
+
+    def blurry(self, vector, person=None, **more):
+        return self.add(vector, person, full=False, **more)
+
+    def test_a_blurry_bridge_joins_nobody(self):
+        a = direction()
+        few, many = [[self.add(near(a), p) for _ in range(n)] for p, n in (("few", 3), ("many", 5))]
+        between = self.blurry(near(a, .97))
+        plan = self.group()
+        self.assertEqual((plan.same, plan.new, plan.whose), ({}, set(), {}))   # as like the one as the other
+        # Nor less certain people with each other.
+        self.faces.clear()
+        for person in ("x", "y"):
+            for _ in range(3):
+                self.blurry(near(a), person)
+        self.blurry(near(a, .97))
+        plan = self.group()
+        self.assertEqual((plan.same, plan.new, set(plan.whose.values()) <= {"x", "y"}), ({}, set(), True))
+
+    def test_to_the_clear_winner(self):
+        a, b = direction(), direction()
+        for _ in range(3):
+            self.add(near(a), "ann")
+            self.add(near(b), "ben")
+        of_a, of_b = self.blurry(near(a, .75)), self.blurry(near(b, .75))
+        both, far = self.blurry(unit(a + b)), self.blurry(near(a, .3))
+        self.assertEqual(self.group().whose, {of_a: "ann", of_b: "ben"})
+        self.assertFalse({both, far} & set(self.group(kept={"ann", "ben"}).whose))
+        self.assertEqual(self.group(apart={(of_a, "ann")}).whose, {of_b: "ben"})
+
+    def test_it_moves_once_there_is_better(self):
+        a, b = direction(), direction()
+        for _ in range(3):
+            self.add(near(a), "ann")
+        wrong, far = self.blurry(near(b), "ann"), self.blurry(direction(), "ann")
+        merged, said = self.blurry(near(b), "ann", merged=True), self.blurry(near(b), "ann", by_hand=True)
+        self.assertEqual(self.group().whose, {wrong: None, far: None})
+        ben = [self.add(near(b)) for _ in range(3)]
+        plan = self.group()
+        [new] = plan.new
+        self.assertEqual(plan.whose, {wrong: new, far: None} | dict.fromkeys(ben, new))
+        self.assertFalse({merged, said} & set(plan.whose))
+
+    def test_a_few_confirmed_faces_lose_no_others(self):
+        """Blurry faces of one person are often not much alike: one ✓ mustn't scatter the rest."""
+        a = direction()
+        self.blurry(near(a, .6), "ann", by_hand=True)
+        others = [self.blurry(near(a, .6), "ann") for _ in range(6)]
+        self.assertLess(np.mean([self.faces[0].vector @ f.vector for f in self.faces[1:]]), grouping.MAYBE_ALIKE)
+        self.assertEqual(self.group(kept={"ann"}).whose, {})
+        # Clear ones come: the others stay while they are like them, though too little to have come.
+        for _ in range(5):
+            self.add(near(a, .8), "ann")
+        self.faces[1] = self.faces[1].__class__(**{**self.faces[1].__dict__, "vector": near(a, .52)})
+        stranger = self.blurry(direction(), "ann")
+        whose = self.group(kept={"ann"}).whose
+        self.assertEqual(whose.get(stranger, 0), None)
+        self.assertNotIn(others[0], whose)
+
+    def test_less_certain_people(self):
+        a = direction()
+        ids = [self.blurry(near(a)) for _ in range(3)]
+        plan = self.group()
+        self.assertEqual((len(plan.new), set(plan.whose)), (1, set(ids)))
+        self.faces.clear()
+        for _ in range(3):
+            self.blurry(near(a), "x")
+        more = self.blurry(near(a))
+        self.assertEqual(self.group().whose, {more: "x"})
+        self.assertEqual(self.group(apart={(more, "x")}).whose, {})
+        # Clear ones come: they are someone, and those blurry ones are maybe of them.
+        clear = [self.add(near(a)) for _ in range(3)]
+        plan = self.group()
+        [new] = plan.new
+        self.assertEqual(plan.whose, dict.fromkeys(["f0", "f1", "f2", more, *clear], new))
+
+    def test_blurry_faces_make_no_one_established(self):
+        a = direction()
+        self.add(near(a), "x")
+        for _ in range(3):
+            self.blurry(near(a), "x")
+        apart = [near(a, .7), near(a, .7)]
+        for v in apart:   # clear, but too unlike the clear one to join it
+            self.add(v)
+        self.assertLess(max(v @ self.faces[0].vector for v in apart), .64)
+        with mock.patch.object(grouping, "ALIKE", .99), mock.patch.object(grouping, "REST", .4):
+            whose = self.group().whose
+        self.assertLess(sum(who == "x" for who in whose.values()), 2)
+
+    def test_a_name_on_blurry_faces(self):
+        a, b = direction(), direction()
+        for _ in range(2):
+            self.blurry(near(a), "ann")
+        stranger = self.blurry(near(b), "ann")
+        self.assertEqual(self.group(kept={"ann"}).whose, {})        # they keep them, whatever those look like
+        clear = [self.add(near(a)) for _ in range(3)]
+        with mock.patch.object(grouping, "ON_AVERAGE", .4):          # one in three is a stranger
+            plan = self.group(kept={"ann"})
+        self.assertEqual((plan.new, plan.whose), (set(), dict.fromkeys(clear, "ann") | {stranger: None}))
+
+    def test_afresh(self):
+        a, b, c = direction(), direction(), direction()
+        named = [self.add(near(c), "ann") for _ in range(3)]
+        of_a, of_b = [self.blurry(near(a), "x") for _ in range(5)], [self.blurry(near(b), "x") for _ in range(4)]
+        alone = self.blurry(direction(), "x")
+        plan = grouping.afresh(self.faces, (), {"ann"})
+        [new] = plan.new
+        self.assertEqual(plan.whose, dict.fromkeys(of_b, new) | {alone: None})   # the most of x are still x
+        self.assertFalse(set(named + of_a) & set(plan.whose))
+
+
 class StoredTest(test_people.PeopleCase):
     """With the database, and someone saying who is who meanwhile."""
 
@@ -146,11 +259,11 @@ class StoredTest(test_people.PeopleCase):
         self.who = [direction(), direction()]
         self.n = 0
 
-    async def photo(self, *who):
+    async def photo(self, *who, full=False):
         self.n += 1
         node_id = await self.store.upload(self.drive, None, f"p{self.n}.jpg", test_people.gen(b"x"))
         self.people.keep(self.drive, node_id, [
-            Found(test_people.Face((.1 + .3 * w, .1, .2, .3), 80.0, .9, near(self.who[w]))) for w in who], False)
+            Found(test_people.Face((.1 + .3 * w, .1, .2, .3), 80.0, .9, near(self.who[w]))) for w in who], full)
         return node_id
 
     def owners(self):
@@ -179,12 +292,42 @@ class StoredTest(test_people.PeopleCase):
         self.assertNotEqual(new, ben)
 
     async def test_two_become_one(self):
-        ids = [await self.photo(0) for _ in range(6)]
+        ids = [await self.photo(0, full=True) for _ in range(6)]
         faces = [self.people.of_file(self.drive, i)[0].id for i in ids]
         self.people.group(self.drive, dict.fromkeys(faces[:2], "x" * 32) | dict.fromkeys(faces[2:5], "y" * 32),
                           {"x" * 32, "y" * 32})
         self.assertEqual(await self.grouped(), [("y" * 32, 6)])
         self.assertEqual(self.people.count(self.drive), 1)
+
+    async def test_once_by_new_rules(self):
+        photos = [await self.photo(w) for w in (0, 0, 0, 0, 1, 1, 1)]
+        faces = [self.people.of_file(self.drive, i)[0].id for i in photos]
+        ann = self.people.create(self.drive, "Ann")
+        self.people.assign(self.drive, faces[:1], ann)
+        x = "x" * 32
+        self.people.group(self.drive, dict.fromkeys(faces[2:], x), {x})
+        self.people.reject(self.drive, faces[1:2])   # of no one
+        with self.store.conn as conn:
+            conn.execute("UPDATE people SET cover_face_id = ? WHERE id = ?", (faces[0], ann))
+            conn.execute("UPDATE face_drives SET grouped = 0")
+        did = mock.Mock(side_effect=grouping.afresh)
+        with mock.patch.object(grouping, "afresh", did):
+            now = await self.grouped()
+            self.assertEqual(await self.grouped(), now)
+        self.assertEqual((did.call_count, self.people.outdated(self.drive)), (1, False))
+        self.assertEqual(dict(now), {ann: 4, x: 3})
+        self.assertEqual([p.name for p in self.people.people(self.drive, set(photos))], ["Ann", None])
+
+    async def test_a_name_outlives_the_full_look(self):
+        """Every photo of someone named by thumbnails is read in full before the next grouping."""
+        photos = [await self.photo(0) for _ in range(4)]
+        [(ann, _)] = await self.grouped()
+        self.people.rename(self.drive, ann, "Ann")
+        for node_id in photos:
+            self.people.keep(self.drive, node_id, [
+                Found(test_people.Face((.1, .1, .2, .3), 200.0, .9, near(self.who[0])))], True)
+        self.assertEqual(await self.grouped(), [(ann, 4)])
+        self.assertEqual([(p.name, p.files, p.maybe) for p in self.people.people(self.drive, set(photos))], [("Ann", 4, 0)])
 
     async def test_said_meanwhile(self):
         for _ in range(3):

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -94,11 +96,11 @@ class FindingTest(unittest.TestCase):
         v[list(COLOURS).index(colour)] = 1
         return [Face((.4, .2, .2, .2), min(size) * .2 * (2 if small else 1), .9, v, bytes(COLOURS[colour]) * CUT ** 2)]
 
-    def start(self, vision="on"):
+    def start(self, vision="on", ffmpeg="off"):
         cfg = Config(
             db_path=os.path.join(self.tmp.name, "db", "t.db"), transport="local", bot_token=None, chat_id=None,
             local_dir=os.path.join(self.tmp.name, "blobs"), backup_passphrase=None, chunk_size=1024 * 1024,
-            backup_debounce=30, thumb_dir=os.path.join(self.tmp.name, "thumbs"), vision=vision, chunk_cache_mb=0,
+            backup_debounce=30, thumb_dir=os.path.join(self.tmp.name, "thumbs"), vision=vision, chunk_cache_mb=0, ffmpeg=ffmpeg,
             model_dir=os.path.join(self.tmp.name, "models"))
         self.running = TestClient(create_app(cfg))
         self.c = self.running.__enter__()
@@ -203,7 +205,7 @@ class FindingTest(unittest.TestCase):
     def test_people(self):
         red = [self.upload(f"red{i}.png", picture("red", (400 + i, 300))) for i in range(4)]
         green = [self.upload(f"green{i}.png", picture("green", (400 + i, 300))) for i in range(3)]
-        self.turn_on()
+        self.turn_on(full=True)
         settled = lambda: not self.status()["grouping"]
         self.wait(lambda: self.status()["people"] == 2 and settled())
         people = lambda: self.c.get(f"{DRIVE}/people").json()["people"]
@@ -283,13 +285,13 @@ class FindingTest(unittest.TestCase):
         # Who is in a folder, and their photos there; one hidden from Photos shows them too.
         self.finder.group_now(next(iter(self.finder.rough.jobs.values())).drive)
         self.wait(lambda: self.status()["people"] == 1 and not self.status()["grouping"])
-        people = lambda **q: [(p["files"], p["cover"] is not None) for p in self.c.get(f"{DRIVE}/people", params=q).json()["people"]]
+        people = lambda **q: [(p["files"] + p["maybe"], p["cover"] is not None) for p in self.c.get(f"{DRIVE}/people", params=q).json()["people"]]
         [who] = self.c.get(f"{DRIVE}/people").json()["people"]
         theirs = lambda **q: {e["id"] for e in self.c.get(f"{DRIVE}/gallery", params={"person": who["id"], **q}).json()["entries"]}
         empty = folder("empty")
         self.assertEqual((people(), people(folder=trip), people(folder=day), people(folder=empty)), ([(4, True)], [(4, True)], [(3, True)], []))
         self.assertEqual((theirs(within=trip), theirs(within=day), theirs(within=empty)), ({in_, deep, new_in, new}, {deep, new_in, new}, set()))
-        self.assertEqual(self.c.get(f"{DRIVE}/people", params={"folder": day, "order": "alike"}).json()["people"][0]["files"], 3)
+        self.assertEqual(self.c.get(f"{DRIVE}/people", params={"folder": day, "order": "alike"}).json()["people"][0]["maybe"], 2)
         self.assertEqual(self.c.get(f"{DRIVE}/people").json()["people"][0]["cover"], who["cover"])   # not a folder's
         library = lambda **q: self.c.get(f"{DRIVE}/search/library", params=q).json()
         self.assertEqual(library(q="ann")["totals"]["people"], 0)   # no name yet
@@ -321,7 +323,7 @@ class FindingTest(unittest.TestCase):
         self.assertEqual(people(folder=empty), [])
         self.assertEqual([self.c.get(f"{DRIVE}/{u}").status_code for u in ("people?folder=nope", "gallery?within=nope")], [404, 404])
         self.assertEqual(self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [day]}).status_code, 200)
-        self.assertEqual((people(), people(folder=day), theirs(within=day)), ([(1, True)], [(3, True)], {deep, new_in, new}))
+        self.assertEqual((people(), people(folder=day), theirs(within=day)), ([(1, True)], [(3, True)], {new_in}))   # named now: only where they are for sure
         self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": []})
         # Another folder keeps what was found; the whole drive looks at the rest; the folder gone, nothing is.
         put(folders=[day], full=True)
@@ -346,6 +348,81 @@ class FindingTest(unittest.TestCase):
         put()
         self.settled()
         self.assertEqual((looked(out), self.status()["folders"]), ([True], None))
+
+    def test_checking_some_photos(self):
+        """Thumbnails only, but for the few someone asked about."""
+        red = [self.upload(f"red{i}.png", picture("red", (400 + i, 300), noise=True)) for i in range(3)]
+        video, text = self.upload("clip.mp4", b"not really a video"), self.upload("a.txt")
+        check = lambda *ids: self.c.post(f"{DRIVE}/faces/check", json={"files": ids})
+        self.assertEqual(check(red[0]).status_code, 409)   # off in the drive
+        self.turn_on()
+        self.wait(lambda: self.status()["people"] == 1 and not self.status()["grouping"])
+        [who] = self.c.get(f"{DRIVE}/people").json()["people"]
+        self.assertEqual((who["files"], who["maybe"], who["sure"]), (0, 3, False))
+        self.c.patch(f"{DRIVE}/people/{who['id']}", json={"name": "Ann"})
+        shown = lambda **q: {e["id"] for e in self.c.get(f"{DRIVE}/gallery", params=q).json()["entries"]}
+        found = lambda **q: self.c.get(f"{DRIVE}/faces/found", params={"person": who["id"], **q}).json()
+        self.assertEqual((shown(person=who["id"]), found(maybe=True)["total"]), (set(), 3))
+        self.assertEqual(self.c.get(f"{DRIVE}/faces/found?person=nope").status_code, 404)
+        [named] = self.c.get(f"{DRIVE}/search/library?q=ann").json()["people"]   # found, if only maybe anywhere
+        self.assertEqual((named["maybe"], named["cover"] is not None), (3, True))
+        one = found(maybe=True)["faces"][0]["id"]
+        named = self.c.post(f"{DRIVE}/faces/assign", json={"faces": [one], "name": " ann "})   # who is Ann already
+        self.assertEqual((named.json()["person"], found(maybe=True)["total"]), (who["id"], 2))
+        self.c.post(f"{DRIVE}/faces/maybe", json={"faces": [one], "person": who["id"]})
+        for what in ("assign", "reject"):   # said, and taken back
+            self.assertLess(self.c.post(f"{DRIVE}/faces/{what}", json={"faces": [one]} | ({"person": who["id"]} if what == "assign" else {})).status_code, 300)
+            self.assertEqual(found(maybe=True)["total"], 2)
+            self.assertEqual(self.c.post(f"{DRIVE}/faces/maybe", json={"faces": [one], "person": who["id"]}).status_code, 204)
+            self.assertEqual(found(maybe=True)["total"], 3)
+        self.looks.clear()
+        r = check(red[0], red[0], red[1], video, text)
+        self.assertEqual((r.status_code, r.json()), (202, {"queued": 2}))
+        self.wait(lambda: [self.rows(i)[0][0] for i in red] == [1, 1, 0])
+        self.assertEqual(self.looks, [("red", False)] * 2)
+        self.wait(lambda: self.status()["full_job"]["state"] == "done")
+        self.finder.group_now(self.finder.full.jobs[next(iter(self.finder.full.jobs))].drive)
+        self.wait(lambda: not self.status()["grouping"] and shown(person=who["id"]) == set(red[:2]))
+        self.assertEqual([(f["file"], f["maybe"], f["seen"]) for f in found(maybe=True)["faces"]], [(red[2], True, "thumbnail")])
+        sure = next(f for f in found()["faces"] if not f["maybe"])
+        r = self.c.put(f"{DRIVE}/people/{who['id']}/cover", json={"face": sure["id"]})
+        self.assertEqual((r.status_code, r.json()), (200, {"sharp": True}))
+        [now] = self.c.get(f"{DRIVE}/people").json()["people"]
+        self.assertEqual((now["cover"], now["chosen"], now["sharp"]), (sure["id"], True, True))
+        self.assertEqual(self.c.get(f"{DRIVE}/faces/{sure['id']}/picture?sharp=true").headers["content-type"], "image/webp")
+        self.assertEqual(self.c.put(f"{DRIVE}/people/{who['id']}/cover", json={"face": "nope"}).status_code, 404)
+        self.c.patch(f"{DRIVE}/people/{who['id']}", json={"cover": None})
+        self.assertFalse(self.c.get(f"{DRIVE}/people").json()["people"][0]["chosen"])
+        self.assertEqual((check(red[0]).json(), check("nope").status_code, self.status()["full"]), ({"queued": 0}, 404, False))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg is not installed")
+    def test_a_picture_from_a_videos_frame(self):
+        self.stop()
+        self.start(ffmpeg="on")
+        self.c.post("/api/vault/unlock", json={"password": "master-pw"})
+        path = os.path.join(self.tmp.name, "clip.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:size=640x360:rate=5:duration=20", "-f", "lavfi",
+                        "-i", "color=blue:size=640x360:rate=5:duration=20", "-filter_complex", "concat=n=2:v=1", "-g", "10", path], check=True)
+        self.turn_on()
+        with open(path, "rb") as f:
+            video = self.upload("clip.mp4", f.read())
+        self.c.post(f"{DRIVE}/files/{video}/sheets/make", json={"levels": 1})
+        self.wait(lambda: self.rows(video)[1] == 2, 30)
+        faces = {round(f["moment"] or 0): f["id"] for f in self.c.get(f"{DRIVE}/files/{video}/faces").json()["faces"]}
+        late = faces[max(faces)]
+        self.assertGreaterEqual(max(faces), 20)
+        ann = self.c.post(f"{DRIVE}/faces/assign", json={"faces": [late], "name": "Ann"}).json()["person"]
+        choose = lambda **more: self.c.put(f"{DRIVE}/people/{ann}/cover", json={"face": late, **more})
+        shown = lambda: Image.open(io.BytesIO(self.c.get(f"{DRIVE}/faces/{late}/picture?sharp=true").content)).convert("RGB")
+        self.assertEqual((choose().json(), shown().width), ({"sharp": False}, CUT))     # not asked for
+        with mock.patch.object(self, "see", lambda data, small: []):                    # the face isn't in that frame
+            self.assertEqual(choose(frame=True).json(), {"sharp": False})
+        self.assertEqual(choose(frame=True).json(), {"sharp": True})
+        self.assertGreater(shown().width, CUT)
+        self.assertGreater(shown().getpixel((50, 50))[2], 200)                          # from its own moment
+        self.assertEqual((choose().json(), shown().width), ({"sharp": False}, CUT))     # back to the small one
+        with mock.patch.object(self.c.app.state, "server_sheets", None):
+            self.assertEqual(choose(frame=True).status_code, 409)
 
     def test_the_full_look(self):
         """Photos with a face go first, each is fetched once, and that teaches the rest too."""

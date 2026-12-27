@@ -4,6 +4,7 @@ plain pixels with no metadata and no way to carry script."""
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from io import BytesIO
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -85,6 +86,24 @@ def shrink(data: bytes, side: int) -> bytes:
             out.thumbnail((side, side))
             buf = BytesIO()
             out.convert("RGB").save(buf, "JPEG", quality=92)
+            return buf.getvalue()
+    except BadImage:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError):
+        raise BadImage("not a readable image") from None
+
+
+def cut(data: bytes, box: Callable[[int, int], tuple[int, int, int, int]], side: int) -> bytes:
+    """A square cut from an image, upright, at most `side` pixels wide. `box`
+    says where it is in one of this width and height."""
+    try:
+        with _open(data) as im:
+            whole = ImageOps.exif_transpose(im)
+            out = whole.crop(box(*whole.size)).convert("RGB")
+            if out.width > side:
+                out = out.resize((side, side), Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            out.save(buf, "WEBP", quality=82, method=4)
             return buf.getvalue()
     except BadImage:
         raise

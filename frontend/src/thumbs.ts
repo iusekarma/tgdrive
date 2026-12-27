@@ -4,9 +4,9 @@ import { api, type Entry, type FileInfo } from "./api";
 import { readExif, seconds } from "./fileinfo";
 import { previewKind } from "./format";
 import { canDecodeFrames, openDecoded, whileShown } from "./frames";
-import { firstPage } from "./pdf/page";
+import { firstPage, UndrawablePage } from "./pdf/page";
 import { forgetSheets } from "./sheets";
-import { comicPages, listZip, pageType, readZipEntry, type ZipSource } from "./zip";
+import { comicPages, listZip, pageType, readZipEntry, ZipError, type ZipSource } from "./zip";
 
 /** Matches the server: larger images are not fetched from Telegram just to thumbnail them. */
 const SERVER_SOURCE_MAX = 50 * 1024 * 1024;
@@ -152,8 +152,9 @@ function toBlob(source: CanvasImageSource, width: number, height: number): Promi
   return new Promise((resolve) => canvas.toBlob(resolve, "image/webp", 0.8));
 }
 
-/** A thumbnail (when one can be drawn) and what was learned while decoding. */
-type Look = { image: Blob | null; info: FileInfo };
+/** A thumbnail (when one can be drawn) and what was learned while decoding.
+ * `refused`: the player can't show it, rather than took too long or was stopped. */
+type Look = { image: Blob | null; info: FileInfo; refused?: boolean };
 
 async function fromImage(file: Blob): Promise<Look> {
   const bitmap = await createImageBitmap(file);
@@ -243,7 +244,10 @@ function fromMedia(
     media.muted = true;
     // From the server, only what the seek needs: each byte read may first come from Telegram.
     media.preload = tag === "video" && local ? "auto" : "metadata";
-    media.onerror = () => done({ image: null, info });
+    media.onerror = () => {
+      const code = media.error?.code;
+      done({ image: null, info, refused: code === MediaError.MEDIA_ERR_DECODE || code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED });
+    };
     read(media, done, info);
     media.src = url;
   });
@@ -287,7 +291,8 @@ const fromPlayer = (source: Blob | string, signal?: AbortSignal) =>
     };
     video.onseeked = () =>
       void captureFrame(video).then(
-        (image) => done({ image, info }),
+        // Loaded, but with no picture: only its sound can be played here.
+        (image) => done({ image, info, refused: !image && !video.videoWidth }),
         () => done({ image: null, info }),
       );
   }, signal);
@@ -454,10 +459,27 @@ export async function regenerateThumbnail(
   }
   forget(k);
   try {
-    return await makeThumbnail(drive, { ...entry, thumb: false }, new AbortController().signal, onInfo);
+    return await makeThumbnail(drive, { ...entry, thumb: false, thumb_failed: false }, new AbortController().signal, onInfo);
   } finally {
     changed(k);   // whatever shows it loads the new one, or the icon
   }
+}
+
+/** Whether reading the file failed because of what is in it, not because it couldn't be fetched. */
+const filesFault = (err: unknown) =>
+  err instanceof ZipError || err instanceof UndrawablePage ||
+  // What createImageBitmap() says of a picture it can't decode.
+  (err instanceof DOMException && (err.name === "InvalidStateError" || err.name === "EncodingError"));
+
+/** Whether the server can hand out the file's start and end now. A player says
+ * the same of a file it can't fetch as of one it can't play. */
+async function readable(url: string, size: number, signal: AbortSignal): Promise<boolean> {
+  if (size === 0) return true;
+  for (const at of new Set([0, size - 1])) {
+    const res = await fetch(url, { headers: { Range: `bytes=${at}-${at}` }, signal });
+    if (res.status !== 206 || (await res.arrayBuffer()).byteLength !== 1) return false;
+  }
+  return true;
 }
 
 /** For a file that has no thumbnail: images the server can thumbnail are left
@@ -465,7 +487,8 @@ export async function regenerateThumbnail(
  * PDFs and audio are drawn here from the server's copy (a video only as far as
  * the frame, a comic or PDF only its index and first page, audio only its tags).
  * Resolves to whether there is one now; if not, hasNoCover() says whether that
- * is because the file has none. Stops early when `signal` aborts. A song's
+ * is because the file has none. When it is the file's own fault, the server
+ * marks it (`thumb_failed`), so runs over many leave it out. Stops early when `signal` aborts. A song's
  * tags are saved on the way, and `onInfo` gets the details as the server now has them. */
 export async function makeThumbnail(
   drive: string,
@@ -475,11 +498,21 @@ export async function makeThumbnail(
 ): Promise<boolean> {
   const kind = previewKind(entry.name, entry.size);
   if (kind === "image" && entry.size <= SERVER_SOURCE_MAX) {
+    if (entry.thumb_failed) {
+      // Asked to try again: the server doesn't while it is marked.
+      try {
+        await api.deleteThumbnail(drive, entry.id);
+      } catch {
+        return false;
+      }
+      forget(key(drive, entry.id));
+    }
     return (await loadThumbnail(drive, entry.id, "make")) !== null;
   }
   return slot("make", async () => {
     if (signal.aborted) return false;
     let image: Blob | null = null;
+    let impossible = false;
     try {
       const url = api.fileUrl(drive, entry.id);
       const inline = api.fileUrl(drive, entry.id, true);
@@ -487,10 +520,13 @@ export async function makeThumbnail(
         const res = await fetch(inline, { signal });
         if (res.ok) image = (await fromImage(await res.blob())).image;
       } else if (kind === "video") {
-        image = (await fromVideo(inline, signal)).image;
+        const look = await fromVideo(inline, signal);
+        image = look.image;
+        impossible = !image && !!look.refused && (await readable(inline, entry.size, signal));
       } else if (kind === "comic") {
         // The index is at the end and the first page usually at the start: have the server fetch both at once.
         image = await fromComic(url, entry.size, signal, api.fileUrlAhead(drive, entry.id, 0));
+        impossible = !image;   // no pages in it
       } else if (kind === "pdf") {
         // The same for its index, and what the first page is made of.
         image = await fromPdf(url, entry.size, signal, api.fileUrlAhead(drive, entry.id, entry.size - 1));
@@ -504,10 +540,13 @@ export async function makeThumbnail(
         } else tagless.add(key(drive, entry.id));
         image = await firstDrawable(tags.images);
         if (!image) coverless.add(key(drive, entry.id));
+        impossible = !image;
       }
-    } catch {
-      return false;   // not decodable here, or stopped
+    } catch (err) {
+      impossible = filesFault(err);   // else it couldn't be fetched, or was stopped
     }
-    return !signal.aborted && send(drive, entry.id, image);
+    if (signal.aborted) return false;
+    if (impossible) await api.thumbnailFailed(drive, entry.id).catch(() => undefined);
+    return send(drive, entry.id, image);
   });
 }

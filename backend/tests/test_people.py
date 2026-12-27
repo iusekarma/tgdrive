@@ -143,26 +143,102 @@ class PeopleTest(PeopleCase):
         (one, two), [three] = self.faces(self.a), self.faces(self.b)
         x, y, z = (p.create(d) for _ in range(3))
         self.assertEqual(p.group(d, {one.id: x, two.id: y, three.id: z}), 3)
-        self.assertEqual(self.names(), [(None, 1)] * 3)
+        self.assertEqual(self.names(), [(None, 0)] * 3)     # only maybe in them, as these are thumbnails
+        self.assertEqual({(q.maybe, q.sure) for q in p.people(d, {self.a, self.b})}, {(1, False)})
         p.rename(d, z, "  Anna   Maria ")
         p.reject(d, [two.id])                     # not y, who had no one else and so is gone
         self.assertEqual(len(self.names()), 2)
         p.group(d, {two.id: x})
         self.soon.reset_mock()
         p.merge(d, x, [z, x])
-        self.assertEqual(self.names(), [("Anna Maria", 2)])
+        self.assertEqual([(q.name, q.files, q.maybe, q.sure) for q in p.people(d, {self.a, self.b})],
+                         [("Anna Maria", 0, 2, True)])      # that doesn't make each face theirs for sure
+        self.assertEqual({(f.by_hand, f.clear) for f in p.of_person(d, x)}, {(False, False)})
         self.assertTrue(self.soon.called)         # what someone said is saved soon
         self.assertEqual(p.group(d, {three.id: p.create(d)}), 0)   # merged by hand: not parted again
         self.assertEqual([len(p.of_person(d, x)), p.people(d, {self.b})[0].faces], [3, 1])
         p.hide(d, x, True)
         self.assertTrue(p.people(d, {self.a})[0].hidden)
         p.rename(d, x, " ")
-        self.assertEqual(self.names(), [(None, 2)])
+        self.assertEqual(self.names(), [(None, 0)])
+        self.assertEqual(p.kept(d), {x})                    # still known to be one
         with self.assertRaises(Conflict):
             p.rename(d, x, "a" * 101)
         p.delete(d, x)
         self.assertEqual(self.names(), [])
         self.assertEqual({(f.person_id, f.by_hand) for f in self.faces(self.a) + self.faces(self.b)}, {(None, False)})
+
+    async def test_sure_and_maybe(self):
+        p, d = self.people, self.drive
+        c = await self.store.upload(d, None, "c.mp4", gen(b"x"))
+        self.keep(self.a, face(LEFT, 1), full=True)
+        self.keep(self.b, face(LEFT, 2, 300.0))
+        self.keep(c, Found(face(LEFT, 3), 4.0))
+        among = {self.a, self.b, c}
+        ids = [self.faces(i)[0].id for i in (self.a, self.b, c)]
+        ann = p.create(d)
+        p.group(d, dict.fromkeys(ids, ann))
+        told = lambda: [(q.files, q.maybe, q.sure) for q in p.people(d, among)]
+        self.assertEqual((told(), p.files_of(d, ann)), ([(1, 2, False)], among))
+        self.assertEqual(await p.covers(d, among), {ann: ids[0]})     # clear, though another is larger
+        np.testing.assert_allclose((await p._sums(d, among))[ann], self.faces(self.a)[0].vector)
+        p.rename(d, ann, "Ann")
+        self.assertEqual((told(), p.files_of(d, ann), p.files_of(d, ann, maybe=True)), ([(1, 2, True)], {self.a}, among))
+        self.assertEqual(p.names(d), {self.a: ["Ann"]})
+        self.assertEqual([(f["maybe"], f["seen"]) for i in (self.a, self.b, c) for f in p.in_file(d, i)],
+                         [(False, "photo"), (True, "thumbnail"), (True, "video")])
+        files = [self.a, self.b, c]
+        self.assertEqual([f["id"] for f in p.listed(d, files, False, 0, 9, ann, True)[1]], ids[1:])
+        self.assertEqual(p.listed(d, files, False, 0, 9, ann)[0], 3)
+        p.assign(d, [ids[1]], ann)
+        self.assertEqual((told(), p.listed(d, files, False, 0, 9, maybe=True)[0]), ([(2, 1, True)], 1))
+        p.set_cover(d, ann, ids[2])                                   # which says it is theirs
+        self.assertEqual(told(), [(3, 0, True)])
+        with self.assertRaises(NotFound):
+            p.listed(d, files, False, 0, 9, "nope")
+
+    async def test_taking_back_what_was_said(self):
+        p, d = self.people, self.drive
+        self.keep(self.a, face(LEFT, 1), face(RIGHT, 2))
+        one, two = [f.id for f in self.faces(self.a)]
+        ann, ben = p.create(d, "Ann"), p.create(d, "Ben")
+        p.group(d, {one: ann})
+        p.group(d, {two: ben})
+        p.merge(d, ann, [ben])                                # so two stays with Ann, still a maybe
+        was = [(f.person_id, f.by_hand, f.merged) for f in self.faces(self.a)]
+        self.assertEqual(was, [(ann, False, False), (ann, False, True)])
+        p.assign(d, [one, two], ann)
+        self.assertTrue(all(f.clear for f in self.faces(self.a)))
+        p.unsay(d, [one, two], ann)
+        self.assertEqual([(f.person_id, f.by_hand, f.merged) for f in self.faces(self.a)], was)
+        p.reject(d, [one])
+        other = p.create(d)
+        p.group(d, {one: other})                              # grouped with someone else meanwhile
+        p.unsay(d, [one], ann)
+        self.assertEqual((self.faces(self.a)[0].person_id, self.faces(self.a)[0].clear, p.apart(d)), (ann, False, set()))
+        self.assertEqual({q.name for q in p.people(d, {self.a})}, {"Ann"})
+        p.assign(d, [one], ann)
+        self.keep(self.a, face(LEFT, 1), face(RIGHT, 2), full=True)
+        p.unsay(d, [one], ann)                                # seen better since: for grouping to say
+        self.assertIsNone(self.faces(self.a)[0].person_id)
+        with self.assertRaises(NotFound):
+            p.unsay(d, [one], "nope")
+        with self.assertRaises(NotFound):
+            p.unsay(self.other, [one], ann)
+
+    async def test_seen_in_full_it_is_grouped_afresh(self):
+        p, d = self.people, self.drive
+        self.keep(self.a, face(LEFT, 1), face(RIGHT, 2))
+        auto, said = self.faces(self.a)
+        x, ann = p.create(d), p.create(d, "Ann")
+        p.group(d, {auto.id: x})
+        p.assign(d, [said.id], ann)
+        self.keep(self.a, face(LEFT, 1), face(RIGHT, 2))              # another thumbnail: nothing new
+        self.assertEqual([f.person_id for f in self.faces(self.a)], [x, ann])
+        self.keep(self.a, face(LEFT, 1), face(RIGHT, 2), full=True)
+        self.assertEqual([(f.id, f.person_id, f.full) for f in self.faces(self.a)],
+                         [(auto.id, None, True), (said.id, ann, True)])
+        self.assertEqual([q.id for q in p.people(d, {self.a})], [ann])   # x had no other
 
     async def test_those_alike_next_to_each_other(self):
         p, d = self.people, self.drive
@@ -288,6 +364,47 @@ class PeopleTest(PeopleCase):
         await self.store.set_thumbnail(self.drive, self.a, buf.getvalue())
         self.assertEqual(colour_of(await self.people.picture(self.drive, f.id)), "blue")
 
+    async def test_a_sharper_picture_of_the_one_chosen(self):
+        p, d = self.people, self.drive
+        im = Image.new("RGB", (3000, 2000), "red")
+        im.paste((0, 0, 255), (1500, 0, 3000, 2000))
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        big = await self.store.upload(d, None, "big.png", gen(buf.getvalue()))
+        self.keep(big, face((.7, .3, .2, .3)), full=False)
+        self.keep(self.b, Found(face(), 3.0))
+        [one], [other] = self.faces(big), self.faces(self.b)
+        ann = p.create(d, "Ann")
+        p.group(d, {one.id: ann, other.id: ann})
+        among = {big, self.b}
+        told = lambda: [(q.cover, q.sharp) for q in p.people(d, among)]
+        self.assertFalse(await p.sharpen_cover(d, ann))             # none chosen
+        p.set_cover(d, ann, one.id)
+        with mock.patch.object(self.store, "download", side_effect=self.store.download) as read:
+            self.assertTrue(await p.sharpen_cover(d, ann))
+            self.assertTrue(await p.sharpen_cover(d, ann))
+        self.assertEqual((read.call_count, told()), (1, [(one.id, True)]))
+        with Image.open(io.BytesIO(await p.picture(d, one.id, sharp=True))) as got:
+            self.assertEqual(got.size, (people_module.COVER,) * 2)
+            self.assertGreater(got.convert("RGB").getpixel((256, 256))[2], 200)
+        self.assertEqual(colour_of(await p.picture(d, one.id)), "blue")   # small everywhere else, as before
+        self.assertNotIn(b"WEBP", self.store.conn.execute("SELECT picture_enc FROM people_covers").fetchone()[0])
+        # Another, in a video: there is only the small one of it.
+        p.set_cover(d, ann, other.id)
+        self.assertEqual((await p.sharpen_cover(d, ann), told()), (False, [(other.id, False)]))
+        p.set_cover(d, ann, one.id)
+        self.assertEqual(told(), [(one.id, True)])
+        p.reject(d, [one.id])                                       # not theirs after all
+        self.assertEqual(told(), [(None, False)])
+        self.keep(self.a, face())                                   # a photo that can't be read
+        [bad] = self.faces(self.a)
+        p.assign(d, [bad.id], ann)
+        p.set_cover(d, ann, bad.id)
+        with self.assertLogs("tgdrive.vision", "WARNING"):
+            self.assertFalse(await p.sharpen_cover(d, ann))
+        p.delete(d, ann)
+        self.assertEqual(self.rows("people_covers"), 0)
+
     def test_the_square_around_a_face(self):
         self.assertEqual(around((.4, .4, .2, .2), 1000, 1000), (340, 340, 660, 660))
         for box in ((0, 0, .1, .1), (.95, .9, .05, .1), (0, 0, 1, 1), (-.01, .5, .3, .5)):
@@ -344,7 +461,7 @@ class PeopleTest(PeopleCase):
         self.assertEqual([p.name for p in again.people(self.drive, {self.a})], ["Anna"])
         self.assertEqual(len(again.of_file(self.drive, self.a)), 1)
         # One from before faces: they are only added.
-        conn.executescript("DROP TABLE faces_apart; UPDATE people SET cover_face_id = NULL; DROP TABLE faces; "
+        conn.executescript("DROP TABLE people_covers; DROP TABLE faces_apart; UPDATE people SET cover_face_id = NULL; DROP TABLE faces; "
                            "DROP TABLE people; DROP TABLE face_scans; DROP TABLE face_drives;")
         conn.close()
         older = db.connect(path)
@@ -367,7 +484,16 @@ class PeopleTest(PeopleCase):
         old.close()
         one = db.connect(path)
         self.addCleanup(one.close)
-        self.assertEqual(People(Storage(one, self.transport, chunk_size=4096)).folders(self.drive), ["trip"])
+        people = People(Storage(one, self.transport, chunk_size=4096))
+        self.assertEqual(people.folders(self.drive), ["trip"])
+        # One from before blurry faces were only maybes: its people are to be put together again.
+        one.executescript("ALTER TABLE face_drives DROP COLUMN grouped; ALTER TABLE faces DROP COLUMN merged;")
+        one.close()
+        last = db.connect(path)
+        self.addCleanup(last.close)
+        people = People(Storage(last, self.transport, chunk_size=4096))
+        self.assertTrue(people.outdated(self.drive))
+        self.assertEqual(last.execute("SELECT COUNT(*) FROM faces WHERE merged").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

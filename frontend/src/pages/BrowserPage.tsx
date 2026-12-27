@@ -707,10 +707,9 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     what: "Making thumbnails",
     Icon: Images,
     step: async (entry, signal) => {
-      if (await makeThumbnail(drive, entry, signal, learned)) {
-        refreshSoon(queryClient, drive);
-        return "done";
-      }
+      const made = await makeThumbnail(drive, entry, signal, learned);
+      refreshSoon(queryClient, drive);   // without one, it may be marked now, as one to leave out
+      if (made) return "done";
       return hasNoCover(drive, entry.id) ? "bare" : "failed";
     },
     notes: (failed, bare, total) => [

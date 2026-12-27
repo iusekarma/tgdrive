@@ -327,6 +327,13 @@ class DriveKeys:
     def open_person(self, person_id: str, blob: bytes) -> str:
         return _open(self._people, blob, f"tgdrive/person|{person_id}|name".encode()).decode("utf-8")
 
+    def seal_cover(self, person_id: str, face_id: str, picture: bytes) -> bytes:
+        """The picture a person is shown by, bound to them and the face in it."""
+        return _seal(self._people, picture, f"tgdrive/person|{person_id}|cover|{face_id}".encode())
+
+    def open_cover(self, person_id: str, face_id: str, blob: bytes) -> bytes:
+        return _open(self._people, blob, f"tgdrive/person|{person_id}|cover|{face_id}".encode())
+
     def seal_gallery(self, drive_id: str, data: bytes) -> bytes:
         """The gallery's settings (folders hidden from it), with the album key."""
         return _seal(self._albums, data, f"tgdrive/gallery|{drive_id}|settings".encode())

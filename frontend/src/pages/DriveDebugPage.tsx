@@ -106,8 +106,8 @@ function Details({ drive, d, ffmpeg }: { drive: string; d: DriveDebug; ffmpeg: b
             have={sum(canThumb, (e) => e.thumbs)}
             total={files(canThumb)}
             note={[
-              `${n(sum(canThumb, (e) => e.thumbs_failed))} found impossible to make since the server started`,
-              songs.length > 0 && "audio with no cover art counts as missing",
+              `${n(sum(canThumb, (e) => e.thumbs_failed))} found impossible to make`,
+              songs.length > 0 && "audio with no cover art counts as missing, and as impossible once looked at",
             ]}
             parts={(["image", "video", "audio", "pdf", "comic"] as const).map((k) => {
               const list = canThumb.filter((e) => kindOf(e) === k);

@@ -57,6 +57,10 @@ RUN useradd --uid 1000 --user-group --no-create-home --home-dir /app tgdrive \
     && chown tgdrive:tgdrive /data /cache
 USER tgdrive
 
+# NumPy would use every core to compare faces, and be no faster for it. The
+# models aren't affected: they have TGDRIVE_VISION_THREADS.
+ENV OPENBLAS_NUM_THREADS=1
+
 ENV TGDRIVE_DB=/data/tgdrive.db \
     TGDRIVE_CACHE_DIR=/cache \
     TGDRIVE_STATIC_DIR=/app/static

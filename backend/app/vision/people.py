@@ -7,7 +7,11 @@ album isn't.
 
 A file is first looked through by its thumbnail, and perhaps later in full.
 What is found then takes the place of what was there: a face in the same place
-keeps its id, and with it whose it is, and what was said of it by hand.
+keeps its id, and with it what was said of it by hand. Whose it is by itself is
+worked out again once it is seen in the photo, not only in a thumbnail.
+
+A face is clear (KnownFace.clear) or blurry, and a blurry one is only maybe of
+who it is with, until someone says so. grouping.py says what follows from that.
 
 What someone said (a name, whose a face is or isn't) can't be made again, so
 it goes into the next database snapshot. What the model found can, and waits.
@@ -22,18 +26,18 @@ import sqlite3
 import struct
 import time
 import uuid
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import TYPE_CHECKING
 
 from PIL import Image
 
-from .. import crypto
-from ..storage import Conflict, Drive, NotFound, Storage
+from .. import crypto, thumbs
+from ..storage import Conflict, Drive, NotFound, Storage, StorageError
 from ..thumbs import FACES_LEVEL
 from .faces import CUT, MODEL, Face
-from .grouping import in_line
+from .grouping import ENOUGH, VERSION, in_line
 from .models import FACES
 
 if TYPE_CHECKING:
@@ -51,11 +55,19 @@ ACROSS = 8
 #: How much around a face is cut out with it, as a share of its longer side.
 AROUND = 0.3
 NAME_MAX = 100
+#: The side of the picture someone is shown by, if it was cut from the photo itself.
+COVER = 512
 #: How many of someone's faces are looked at for the one to show them by.
 COVER_FROM = 8
 
 #: Before the vector: the box, side, sure, moment (nan: none) and cell (-1: none).
 _HEAD = struct.Struct("<7fi")
+
+#: KnownFace.clear, of a row of `faces`.
+_CLEAR = "(full OR by_hand)"
+#: Whether someone said something of a person, a row `p` of `people`.
+_KEPT = ("(p.name_enc IS NOT NULL OR p.hidden OR p.cover_face_id IS NOT NULL "
+         "OR EXISTS (SELECT 1 FROM faces k WHERE k.person_id = p.id AND (k.by_hand OR k.merged)))")
 
 
 def model_version() -> str:
@@ -87,6 +99,17 @@ class KnownFace:
     cell: int | None
     #: None if it is too small to know anyone by, or made with another version of the model.
     vector: "np.ndarray | None" = field(repr=False)
+    #: Blurry, but there because someone made two people one: it stays with them.
+    merged: bool = False
+
+    @property
+    def clear(self) -> bool:
+        """It says who someone is. Any other is only maybe of who it is with."""
+        return self.full or self.by_hand
+
+    @property
+    def seen(self) -> str:
+        return "photo" if self.full else "thumbnail" if self.moment is None else "video"
 
 
 @dataclass(frozen=True)
@@ -105,8 +128,15 @@ class Person:
     #: The face chosen to show them by; None if none was.
     cover: str | None
     faces: int
-    #: Photos and videos they are in.
+    #: Photos and videos with a clear face of theirs.
     files: int
+    #: And those with only blurry ones, so they are maybe in them.
+    maybe: int
+    #: There is a sharper picture of the cover, cut from the photo itself.
+    sharp: bool
+    #: Someone said something of them, or they have enough clear faces. Anyone
+    #: else is less certain, made of blurry faces mostly.
+    sure: bool
 
 
 def _pack(face: Face, moment: float | None, cell: int | None) -> bytes:
@@ -120,6 +150,15 @@ def _shared(a: tuple[float, ...], b: tuple[float, ...]) -> float:
     down = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
     both = max(across, 0) * max(down, 0)
     return both / ((a[2] * a[3] + b[2] * b[3] - both) or 1)
+
+
+def same_face(face: KnownFace, found: Iterable[Face]) -> Face | None:
+    """Which of those found in a better picture of the same thing it is, if any."""
+    def fits(f: Face) -> float:
+        alike = 0.0 if f.vector is None or face.vector is None else float(f.vector @ face.vector)
+        return max(_shared(f.box, face.box), alike)
+    best = max(found, key=fits, default=None)
+    return best if best is not None and fits(best) >= SAME_PLACE else None
 
 
 def _same_moment(a: float | None, b: float | None) -> bool:
@@ -208,10 +247,26 @@ class People:
 
     def enable(self, drive: Drive, full: bool = False, folders: list[str] | None = None) -> None:
         with self.conn:
-            self.conn.execute("INSERT INTO face_drives (drive_id, full, folders, created_at) VALUES (?, ?, ?, ?) "
+            self.conn.execute("INSERT INTO face_drives (drive_id, full, folders, created_at, grouped) VALUES (?, ?, ?, ?, ?) "
                               "ON CONFLICT (drive_id) DO UPDATE SET full = excluded.full, folders = excluded.folders",
-                              (drive.id, int(full), None if folders is None else json.dumps(folders), int(time.time())))
+                              (drive.id, int(full), None if folders is None else json.dumps(folders), int(time.time()), VERSION))
         self.store.on_change()
+
+    def outdated(self, drive: Drive) -> bool:
+        """Whether its people were put together by older rules (grouping.VERSION)."""
+        row = self.conn.execute("SELECT grouped FROM face_drives WHERE drive_id = ?", (drive.id,)).fetchone()
+        return row is not None and row["grouped"] < VERSION
+
+    def set_grouped(self, drive: Drive) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE face_drives SET grouped = ? WHERE drive_id = ?", (VERSION, drive.id))
+        self.changed()
+
+    def confirm_covers(self, drive: Drive) -> None:
+        """Faces chosen to show someone by are theirs, as `set_cover` says since."""
+        with self.conn:
+            self.conn.execute("UPDATE faces SET by_hand = 1, merged = 0 WHERE EXISTS (SELECT 1 FROM people p WHERE "
+                              "p.drive_id = ? AND p.cover_face_id = faces.id AND p.id = faces.person_id)", (drive.id,))
 
     async def disable(self, drive: Drive) -> None:
         """Turns it off, and deletes every face and person in the drive, names too."""
@@ -301,7 +356,17 @@ class People:
                 "ON CONFLICT (node_id) DO UPDATE SET model = excluded.model, full = excluded.full, "
                 "frames = excluded.frames, readable = excluded.readable",
                 (node_id, model, int(full), frames, int(readable)))
-            self._tidy({f.person_id for f in gone})
+            # Seen better now, a face may turn out to be someone else's: it is grouped
+            # afresh. The last one of a person someone said something of stays, or
+            # there would be nothing left to know them by.
+            better = [face_id for face_id in same.values() if full and not old[face_id].full
+                      and not old[face_id].by_hand and not old[face_id].merged and old[face_id].person_id is not None]
+            for face_id in better:
+                self.conn.execute(
+                    "UPDATE faces SET person_id = NULL WHERE id = ?1 AND "
+                    "(EXISTS (SELECT 1 FROM faces o WHERE o.person_id = faces.person_id AND o.id != ?1) "
+                    f"OR NOT EXISTS (SELECT 1 FROM people p WHERE p.id = faces.person_id AND {_KEPT}))", (face_id,))
+            self._tidy({f.person_id for f in gone} | {old[face_id].person_id for face_id in better})
         self.changed()
         return True
 
@@ -343,7 +408,8 @@ class People:
             out.append(KnownFace(
                 r["id"], node_id, r["person_id"], bool(r["by_hand"]), bool(r["full"]), tuple(box), side, sure,
                 None if math.isnan(moment) else moment, None if cell < 0 else cell,
-                np.frombuffer(data, "<f2", offset=_HEAD.size).astype(np.float32) if known else None))
+                np.frombuffer(data, "<f2", offset=_HEAD.size).astype(np.float32) if known else None,
+                bool(r["merged"])))
         return out
 
     # --- pictures of them ----------------------------------------------------------
@@ -359,9 +425,19 @@ class People:
         # If it was turned off meanwhile, these came too late to be deleted with the rest.
         await self.store.remove_face_sheets(drive, node_id, first=len(parts) if self.enabled(drive) else 0)
 
-    async def picture(self, drive: Drive, face_id: str) -> bytes | None:
+    async def picture(self, drive: Drive, face_id: str, sharp: bool = False) -> bytes | None:
         """A face to show, as WebP: as it was cut out, or else from the photo's
-        thumbnail. None if there is neither."""
+        thumbnail. None if there is neither. `sharp`: the larger picture of someone's
+        cover, if this is one and has it."""
+        if sharp:
+            row = self.conn.execute(
+                "SELECT c.* FROM people_covers c JOIN people p ON p.id = c.person_id AND p.cover_face_id = c.face_id "
+                "WHERE p.drive_id = ? AND c.face_id = ?", (drive.id, face_id)).fetchone()
+            if row is not None:
+                try:
+                    return drive.keys.open_cover(row["person_id"], face_id, row["picture_enc"])
+                except crypto.BadKey:
+                    log.error("the picture of person %s failed its integrity check", row["person_id"])
         rows = self.conn.execute(f"{self._FACES} AND f.id = ?", (drive.id, face_id)).fetchall()
         if not rows:
             raise NotFound("no such face")
@@ -413,33 +489,44 @@ class People:
         """Everyone in the files `among` (the photos and videos not in the
         trash), those in the most first. Someone with a name is there even if
         in none."""
-        counts: dict[str, tuple[int, set[str]]] = {}
-        for r in self.conn.execute("SELECT f.person_id, f.node_id FROM faces f JOIN people p ON p.id = f.person_id "
-                                   "WHERE p.drive_id = ?", (drive.id,)):
+        counts: dict[str, int] = {}
+        sure: dict[str, set[str]] = {}    # the files with a clear face of each
+        seen: dict[str, set[str]] = {}    # and with any
+        for r in self.conn.execute(f"SELECT person_id, node_id, {_CLEAR} AS clear FROM faces WHERE person_id IN "
+                                   "(SELECT id FROM people WHERE drive_id = ?)", (drive.id,)):
             if r["node_id"] in among:
-                faces, files = counts.get(r["person_id"], (0, set()))
-                files.add(r["node_id"])
-                counts[r["person_id"]] = (faces + 1, files)
+                counts[r["person_id"]] = counts.get(r["person_id"], 0) + 1
+                seen.setdefault(r["person_id"], set()).add(r["node_id"])
+                if r["clear"]:
+                    sure.setdefault(r["person_id"], set()).add(r["node_id"])
+        established = self.established(drive)
+        sharp = {r["person_id"] for r in self.conn.execute(
+            "SELECT c.person_id FROM people_covers c JOIN people p ON p.id = c.person_id AND p.cover_face_id = c.face_id "
+            "WHERE p.drive_id = ?", (drive.id,))}
         out = []
         for row in self.conn.execute("SELECT * FROM people WHERE drive_id = ? ORDER BY created_at, id", (drive.id,)):
-            faces, files = counts.get(row["id"], (0, set()))
-            if files or row["name_enc"] is not None:
-                out.append(Person(row["id"], self._name(drive, row), bool(row["hidden"]), row["cover_face_id"],
-                                  faces, len(files)))
-        return sorted(out, key=lambda p: -p.files)
+            person_id = row["id"]
+            if person_id in seen or row["name_enc"] is not None:
+                files = len(sure.get(person_id, ()))
+                out.append(Person(person_id, self._name(drive, row), bool(row["hidden"]), row["cover_face_id"],
+                                  counts.get(person_id, 0), files, len(seen.get(person_id, ())) - files, person_id in sharp,
+                                  person_id in established))
+        return sorted(out, key=lambda p: (-p.files, -p.maybe))
 
     async def _sums(self, drive: Drive, among: Collection[str]) -> dict[str, "np.ndarray"]:
-        """What each person looks like: the sum of their faces' vectors, in
-        the files `among`. Those with no face to compare are left out."""
+        """What each person looks like: the sum of their clear faces' vectors
+        (or the blurry ones', with no others), in the files `among`. Those with
+        no face to compare are left out."""
         rows = [r for r in self.conn.execute(f"{self._FACES} AND f.person_id IS NOT NULL", (drive.id,))
                 if r["node_id"] in among]
 
         def add() -> dict[str, np.ndarray]:
-            sums: dict[str, np.ndarray] = {}
+            by: dict[bool, dict[str, np.ndarray]] = {True: {}, False: {}}
             for f in self._open(drive, rows):
                 if f.vector is not None:
+                    sums = by[f.clear]
                     sums[f.person_id] = sums[f.person_id] + f.vector if f.person_id in sums else f.vector
-            return sums
+            return by[False] | by[True]
         return await asyncio.to_thread(add)
 
     async def likeness(self, drive: Drive, of: str, among: Collection[str]) -> dict[str, float]:
@@ -473,23 +560,25 @@ class People:
 
     async def covers(self, drive: Drive, among: Collection[str], keep: bool = True) -> dict[str, str]:
         """The face to show each person by, in the files `among`: the one
-        chosen, or else a large one of theirs. `keep`: the one picked is to stay."""
+        chosen, or else a large one of theirs, clear if any is. `keep`: the one picked is to stay."""
         theirs: dict[str, list[sqlite3.Row]] = {}
         chosen: dict[str, str | None] = {}
-        for r in self.conn.execute("SELECT f.id, f.node_id, f.person_id, f.full, p.cover_face_id FROM faces f "
+        for r in self.conn.execute("SELECT f.id, f.node_id, f.person_id, f.full OR f.by_hand AS clear, p.cover_face_id FROM faces f "
                                    "JOIN people p ON p.id = f.person_id WHERE p.drive_id = ?", (drive.id,)):
             if r["node_id"] in among:
                 theirs.setdefault(r["person_id"], []).append(r)
                 chosen[r["person_id"]] = r["cover_face_id"]
         out, look = {}, []
         for person_id, faces in theirs.items():
-            ids = {r["id"] for r in faces}
-            for face_id in (chosen[person_id], self._covers.get(person_id)):
-                if face_id in ids:
-                    out[person_id] = face_id
-                    break
+            if chosen[person_id] in {r["id"] for r in faces}:
+                out[person_id] = chosen[person_id]
+                continue
+            faces = [r for r in faces if r["clear"]] or faces
+            ids = sorted(r["id"] for r in faces)
+            if self._covers.get(person_id) in ids:
+                out[person_id] = self._covers[person_id]
             else:   # each has to be opened to see how large it is, so only a few are
-                look += [r["id"] for r in sorted(faces, key=lambda r: (-r["full"], r["id"]))[:COVER_FROM]]
+                look += ids[:COVER_FROM]
         if look:
             rows = self.conn.execute(f"{self._FACES} AND f.id IN (SELECT value FROM json_each(?))",
                                      (drive.id, json.dumps(look))).fetchall()
@@ -503,13 +592,16 @@ class People:
             out.update(picked)
         return out
 
-    def files_of(self, drive: Drive, person_id: str) -> set[str]:
-        """The files a person is in."""
+    def files_of(self, drive: Drive, person_id: str, maybe: bool = False) -> set[str]:
+        """The files a person is in: those with a clear face of theirs, or with any,
+        if they are less certain, or with `maybe`."""
         self._person(drive, person_id)
-        return {r["node_id"] for r in self.conn.execute("SELECT DISTINCT node_id FROM faces WHERE person_id = ?", (person_id,))}
+        only = "" if maybe or person_id not in self.established(drive) else f"AND {_CLEAR}"
+        return {r["node_id"] for r in self.conn.execute(
+            f"SELECT DISTINCT node_id FROM faces WHERE person_id = ? {only}", (person_id,))}
 
     def names(self, drive: Drive) -> dict[str, list[str]]:
-        """The names of the people in each file, those hidden left out."""
+        """The names of the people in each file, those hidden, and those only maybe in it, left out."""
         out: dict[str, list[str]] = {}
         for row in self.conn.execute("SELECT * FROM people WHERE drive_id = ? AND name_enc IS NOT NULL AND NOT hidden",
                                      (drive.id,)).fetchall():
@@ -529,18 +621,24 @@ class People:
         names = {r["id"]: self._name(drive, r)
                  for r in self.conn.execute("SELECT * FROM people WHERE drive_id = ?", (drive.id,))}
         return [{"id": f.id, "person": f.person_id, "name": names.get(f.person_id),
-                 "nobody": f.by_hand and f.person_id is None, "known": f.vector is not None, "moment": f.moment}
+                 "nobody": f.by_hand and f.person_id is None, "known": f.vector is not None, "moment": f.moment,
+                 "maybe": f.person_id is not None and not f.clear, "seen": f.seen}
                 for f in faces]
 
-    def listed(self, drive: Drive, files: list[str], loose: bool, offset: int, limit: int) -> tuple[int, list[dict]]:
+    def listed(self, drive: Drive, files: list[str], loose: bool, offset: int, limit: int,
+               person: str | None = None, maybe: bool = False) -> tuple[int, list[dict]]:
         """How many faces were found in these files, and some of them, in the
         files' order, each with its `file`. `loose`: only those that are of
-        no one yet, and weren't said to be of nobody."""
+        no one yet, and weren't said to be of nobody. `person`: only theirs.
+        `maybe`: only those that are maybe of who they are with."""
+        if person is not None:
+            self._person(drive, person)
         place = {node_id: i for i, node_id in enumerate(files)}
         found = [r for r in self.conn.execute(
-            "SELECT f.id, f.node_id, f.person_id, f.by_hand FROM faces f JOIN nodes n ON n.id = f.node_id "
+            "SELECT f.id, f.node_id, f.person_id, f.by_hand, f.full OR f.by_hand AS clear FROM faces f JOIN nodes n ON n.id = f.node_id "
             "WHERE n.drive_id = ?", (drive.id,))
-            if r["node_id"] in place and not (loose and (r["person_id"] is not None or r["by_hand"]))]
+            if r["node_id"] in place and not (loose and (r["person_id"] is not None or r["by_hand"]))
+            and (person is None or r["person_id"] == person) and not (maybe and (r["person_id"] is None or r["clear"]))]
         found.sort(key=lambda r: (place[r["node_id"]], r["id"]))
         ids = [r["id"] for r in found[offset:offset + limit]]
         rows = self.conn.execute(f"{self._FACES} AND f.id IN (SELECT value FROM json_each(?))",
@@ -576,13 +674,72 @@ class People:
         self._said(drive)
 
     def set_cover(self, drive: Drive, person_id: str, face_id: str | None) -> None:
+        """Shows them by this face, which says too that it is theirs. None: by whichever is picked."""
         self._person(drive, person_id)
         if face_id is not None and self.conn.execute(
                 "SELECT 1 FROM faces WHERE id = ? AND person_id = ?", (face_id, person_id)).fetchone() is None:
             raise NotFound("that face isn't theirs")
         with self.conn:
             self.conn.execute("UPDATE people SET cover_face_id = ? WHERE id = ?", (face_id, person_id))
+            self.conn.execute("UPDATE faces SET by_hand = 1, merged = 0 WHERE id = ?", (face_id,))
         self._said(drive)
+
+    async def sharpen_cover(self, drive: Drive, person_id: str,
+                            still: "Callable[[KnownFace], Awaitable[tuple[bytes, tuple[float, ...]] | None]] | None" = None) -> bool:
+        """Reads the photo their chosen cover is in, for a sharper picture of it
+        than the small one every face has. For one in a video, `still` gets the frame and where the
+        face is in it. False, with the small one left to show, without that (any frame had before
+        is dropped), or if it can't be read."""
+        face_id = self._person(drive, person_id)["cover_face_id"]
+        if face_id is None:
+            return False
+        had = self.conn.execute("SELECT 1 FROM people_covers WHERE person_id = ? AND face_id = ?", (person_id, face_id)).fetchone()
+        opened = self._open(drive, self.conn.execute(f"{self._FACES} AND f.id = ?", (drive.id, face_id)).fetchall())
+        if not opened:
+            return False
+        face = opened[0]
+        box = face.box
+        try:
+            entry = self.store.stat(drive, face.node_id)
+            photographed = thumbs.can_generate(entry.name, entry.size)
+            if had and not photographed and still is None:
+                with self.conn:
+                    self.conn.execute("DELETE FROM people_covers WHERE person_id = ?", (person_id,))
+                self.store.on_change()
+                return False
+            if had:
+                return True
+            if photographed:
+                # As any read of a photo, this one also teaches whatever else isn't known of it.
+                photo = b"".join([piece async for piece in self.store.download(drive, face.node_id)])
+            else:
+                got = await still(face) if still is not None else None
+                if got is None:
+                    return False
+                photo, box = got
+            picture = await self.store.cut_photo(photo, lambda width, height: around(box, width, height), COVER)
+        except (StorageError, crypto.BadKey, thumbs.BadImage):
+            log.warning("no sharper picture could be made of a face in %s", face.node_id, exc_info=True)
+            return False
+        with self.conn:
+            # Unless another was chosen, or they or the face are gone, meanwhile.
+            done = self.conn.execute(
+                "INSERT INTO people_covers (person_id, face_id, picture_enc) SELECT id, cover_face_id, ? FROM people "
+                "WHERE id = ? AND cover_face_id = ? ON CONFLICT (person_id) DO UPDATE SET "
+                "face_id = excluded.face_id, picture_enc = excluded.picture_enc",
+                (drive.keys.seal_cover(person_id, face_id, picture), person_id, face_id)).rowcount > 0
+        if done:
+            self.store.on_change()
+        return done
+
+    def named(self, drive: Drive, name: str) -> str | None:
+        """Who goes by this name already, in any case."""
+        wanted = " ".join(name.split()).casefold()
+        for row in self.conn.execute("SELECT * FROM people WHERE drive_id = ? AND name_enc IS NOT NULL "
+                                     "ORDER BY created_at, id", (drive.id,)).fetchall():
+            if (self._name(drive, row) or "").casefold() == wanted:
+                return row["id"]
+        return None
 
     def merge(self, drive: Drive, person_id: str, others: Collection[str]) -> None:
         """They are all one person: `person_id`, who keeps their name, or
@@ -592,8 +749,10 @@ class People:
         name = self._name(drive, into) or next(filter(None, (self._name(drive, r) for r in rows)), None)
         with self.conn:
             for r in rows:
-                # Said by hand from now on, so that grouping doesn't part them again.
-                self.conn.execute("UPDATE faces SET person_id = ?, by_hand = 1 WHERE person_id = ?", (person_id, r["id"]))
+                # Said by hand from now on, so that grouping doesn't part them again. That was said
+                # of the people, though, not of each blurry face: those stay too, but as maybes.
+                self.conn.execute(f"UPDATE faces SET person_id = ?, by_hand = {_CLEAR}, merged = NOT {_CLEAR} "
+                                  "WHERE person_id = ?", (person_id, r["id"]))
                 # Whoever isn't one of them isn't the other either.
                 self.conn.execute("INSERT OR IGNORE INTO faces_apart (face_id, person_id) "
                                   "SELECT face_id, ?1 FROM faces_apart WHERE person_id = ?2", (person_id, r["id"]))
@@ -609,7 +768,7 @@ class People:
         """Forgets the person. Their faces stay, to be grouped afresh."""
         self._person(drive, person_id)
         with self.conn:
-            self.conn.execute("UPDATE faces SET person_id = NULL, by_hand = 0 WHERE person_id = ?", (person_id,))
+            self.conn.execute("UPDATE faces SET person_id = NULL, by_hand = 0, merged = 0 WHERE person_id = ?", (person_id,))
             self.conn.execute("DELETE FROM people WHERE id = ?", (person_id,))
         self._said(drive)
 
@@ -623,10 +782,28 @@ class People:
         ids = json.dumps(list(face_ids))
         with self.conn:
             before = self._owners(ids)
-            self.conn.execute("UPDATE faces SET person_id = ?, by_hand = 1 WHERE id IN (SELECT value FROM json_each(?))",
+            # `merged` only matters again if this is taken back (`unsay`).
+            self.conn.execute("UPDATE faces SET person_id = ?1, by_hand = 1, merged = merged AND person_id IS ?1 "
+                              "WHERE id IN (SELECT value FROM json_each(?2))",
                               (person_id, ids))
             self.conn.execute("DELETE FROM faces_apart WHERE person_id = ? AND face_id IN (SELECT value FROM json_each(?))",
                               (person_id, ids))
+            self._uncover(ids)
+            self._tidy(before - {person_id})
+        self._said(drive)
+
+    def unsay(self, drive: Drive, face_ids: Collection[str], person_id: str) -> None:
+        """Takes back that these faces are, or aren't, this person's: they are
+        only maybe theirs again. One seen in its photo since is grouped afresh."""
+        self.check_faces(drive, face_ids)
+        self._person(drive, person_id)
+        ids = json.dumps(list(face_ids))
+        with self.conn:
+            before = self._owners(ids)
+            self.conn.execute("DELETE FROM faces_apart WHERE person_id = ? AND face_id IN (SELECT value FROM json_each(?))",
+                              (person_id, ids))
+            self.conn.execute("UPDATE faces SET person_id = CASE WHEN full THEN NULL ELSE ? END, by_hand = 0 "
+                              "WHERE id IN (SELECT value FROM json_each(?))", (person_id, ids))
             self._uncover(ids)
             self._tidy(before - {person_id})
         self._said(drive)
@@ -650,7 +827,7 @@ class People:
             before = self._owners(ids)
             self.conn.execute("INSERT OR IGNORE INTO faces_apart (face_id, person_id) SELECT id, person_id FROM faces "
                               "WHERE person_id IS NOT NULL AND id IN (SELECT value FROM json_each(?))", (ids,))
-            self.conn.execute("UPDATE faces SET person_id = NULL, by_hand = 0 "
+            self.conn.execute("UPDATE faces SET person_id = NULL, by_hand = 0, merged = 0 "
                               "WHERE person_id IS NOT NULL AND id IN (SELECT value FROM json_each(?))", (ids,))
             self._uncover(ids)
             self._tidy(before)
@@ -664,8 +841,13 @@ class People:
     def kept(self, drive: Drive) -> set[str]:
         """The people someone said something of, whom grouping doesn't make one."""
         return {r["id"] for r in self.conn.execute(
-            "SELECT id FROM people p WHERE drive_id = ? AND (name_enc IS NOT NULL OR hidden OR cover_face_id IS NOT NULL "
-            "OR EXISTS (SELECT 1 FROM faces WHERE person_id = p.id AND by_hand))", (drive.id,))}
+            f"SELECT id FROM people p WHERE drive_id = ? AND {_KEPT}", (drive.id,))}
+
+    def established(self, drive: Drive) -> set[str]:
+        """Those, and whoever has enough clear faces. Anyone else is less certain."""
+        return self.kept(drive) | {r["person_id"] for r in self.conn.execute(
+            f"SELECT person_id FROM faces WHERE {_CLEAR} AND person_id IN (SELECT id FROM people WHERE drive_id = ?) "
+            "GROUP BY person_id HAVING COUNT(*) >= ?", (drive.id, ENOUGH))}
 
     def count(self, drive: Drive) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM people WHERE drive_id = ?", (drive.id,)).fetchone()[0]
@@ -687,8 +869,8 @@ class People:
             self.changed()
 
     def group(self, drive: Drive, whose: dict[str, str | None], new: Collection[str] = ()) -> int:
-        """What grouping made of faces: whose each is, those in `new` being
-        people there weren't. Leaves alone what was said by hand, and what is
+        """What grouping made of faces: whose each is (None: nobody's), those in `new`
+        being people there weren't. Leaves alone what was said by hand, and what is
         gone meanwhile. How many it changed."""
         changed = 0
         with self.conn:
@@ -698,7 +880,7 @@ class People:
             for face_id, person_id in whose.items():
                 row = self.conn.execute(
                     "SELECT f.person_id FROM faces f JOIN nodes n ON n.id = f.node_id "
-                    "WHERE f.id = ? AND n.drive_id = ? AND f.by_hand = 0", (face_id, drive.id)).fetchone()
+                    "WHERE f.id = ? AND n.drive_id = ? AND NOT f.by_hand AND NOT f.merged", (face_id, drive.id)).fetchone()
                 if row is None or row["person_id"] == person_id:
                     continue
                 if person_id is not None and self.conn.execute(

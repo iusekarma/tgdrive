@@ -32,6 +32,16 @@ class LayoutTest(unittest.TestCase):
         self.assertEqual(sheet_levels(16, 7200), 5)     # and no more than five levels
 
 
+class NearestFrameTest(unittest.TestCase):
+    def test_the_frame_a_rounded_time_is_of(self):
+        plan = {"base": 16, "levels": 2, "span": 100.0, "keyframes": True}
+        for level in range(2):
+            for m in range(16):
+                at = videosheets.frame_time(plan, level, m)
+                self.assertEqual(videosheets.nearest_frame(plan, round(at, 2)), (at, level == m == 0))
+        self.assertTrue(videosheets.nearest_frame({**plan, "keyframes": False}, 50)[1])
+
+
 class ServedTest(unittest.IsolatedAsyncioTestCase):
     async def test_ranges_and_reads_kept(self):
         data = os.urandom(5 * BLOCK + 1234)

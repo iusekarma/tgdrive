@@ -109,7 +109,7 @@ class WholeReadTest(Base):
         nid = await self.old("a.jpg", b"not a photo" * 300)
         self.assertIsNone(await self.store.thumbnail(self.drive, nid))
         self.assertEqual(self.hash_of(nid), self.expected(b"not a photo" * 300))
-        self.assertIn(nid, self.store._thumb_failed)
+        self.assertIn("thumb", self.store._unmakeable(nid))
 
     async def test_a_video_gets_its_date(self):
         nid = await self.old("a.mp4", _mp4(created=1_700_000_000))

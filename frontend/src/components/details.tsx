@@ -426,7 +426,7 @@ export function EntryDetails({ drive, entry, path, onLeave }: {
           <PathLinks drive={drive} path={path} entry={entry} onLeave={onLeave} />
         </Row>
       </dl>
-      {(kind === "image" || kind === "video") && <FilePeople key={entry.id} drive={drive} id={entry.id} onLeave={onLeave} />}
+      {(kind === "image" || kind === "video") && <FilePeople key={entry.id} drive={drive} id={entry.id} video={kind === "video"} onLeave={onLeave} />}
       {media && info && !shape && (
         <p className="mt-3 text-xs text-muted">
           {kind === "audio" ? "Its length and song details" : kind === "image" ? "Its dimensions" : "Its dimensions and length"} will

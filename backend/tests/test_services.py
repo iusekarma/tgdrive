@@ -590,6 +590,23 @@ class RangeTest(unittest.TestCase):
 
 
 class BackupSchedulerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_now_takes_the_waiting_snapshot_at_once(self):
+        calls = []
+
+        async def backup():
+            calls.append(1)
+
+        b = BackupScheduler(backup, debounce=60)
+        b.start()
+        self.assertFalse(b.now())   # nothing to save
+        b.mark_dirty()
+        await asyncio.sleep(0.01)   # the loop is waiting for the 60 s
+        self.assertTrue(b.now())
+        await asyncio.sleep(0.05)
+        self.assertEqual((calls, b.dirty), ([1], False))
+        await b.stop()
+        self.assertEqual(calls, [1])
+
     async def test_debounce_coalesces(self):
         calls = []
 

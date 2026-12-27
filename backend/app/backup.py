@@ -61,6 +61,13 @@ class BackupScheduler:
             self._due = due
             self._wake.set()
 
+    def now(self) -> bool:
+        """Take the snapshot that is waiting at once; False if none is."""
+        if self._due is None:
+            return False
+        self._schedule(0)
+        return True
+
     def start(self) -> None:
         self._task = asyncio.create_task(self._run())
 

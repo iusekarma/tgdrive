@@ -12,7 +12,7 @@ import { OrderMenu } from "../components/SortMenu";
 import { ShowMenu } from "../components/pageBars";
 import { SearchDrive } from "../components/finds";
 import { useFoundFaces } from "../components/foundFaces";
-import { FacePicture, FacesDialog, useFaces, usePeople, useRefreshPeople, WhoDialog } from "../components/people";
+import { confirmShown, FacesDialog, PersonPicture, useFaces, usePeople, useRefreshPeople, WhoDialog } from "../components/people";
 import { Dock, Page, Toast } from "../components/shell";
 import { Button, ErrorNote, ICON_BUTTON, Segmented } from "../components/ui";
 import { useWork, WorkChip } from "../components/work";
@@ -48,6 +48,12 @@ function useSavedOrder(): [Order, (order: Order) => void] {
 const byName = (people: Person[]) =>
   [...people].sort((a, b) => (a.name && b.name ? compareNames(a.name, b.name) : a.name ? -1 : b.name ? 1 : 0));
 
+/** How many photos and videos: all of them for someone less certain, as their page shows them all. */
+const cardCount = (p: Person) =>
+  !p.sure || p.maybe === 0
+    ? (p.files + p.maybe).toLocaleString()
+    : p.files === 0 ? `${p.maybe.toLocaleString()} maybe` : `${p.files.toLocaleString()} · ${p.maybe.toLocaleString()} maybe`;
+
 function Card({ drive, person, folder, selected, selecting, onToggle, onName }: {
   drive: string;
   person: Person;
@@ -59,7 +65,7 @@ function Card({ drive, person, folder, selected, selecting, onToggle, onName }: 
   onName: () => void;
 }) {
   const to = personUrl(drive, person.id, folder);
-  const label = person.name ?? `Someone in ${countText(person.files)}`;
+  const label = person.name ?? `${person.sure ? "Someone" : "Someone, less certain,"} in ${countText(person.files + person.maybe)}`;
   function click(e: MouseEvent) {
     if (!selecting && !e.ctrlKey && !e.metaKey && !e.shiftKey) return;
     e.preventDefault();
@@ -74,7 +80,7 @@ function Card({ drive, person, folder, selected, selecting, onToggle, onName }: 
         draggable={false}
         className="group block rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent"
       >
-        <FacePicture drive={drive} id={person.cover} className={`aspect-square w-full transition group-hover:brightness-95 ${person.hidden ? "opacity-50" : ""} ${selected ? "ring-4 ring-accent" : ""}`} />
+        <PersonPicture drive={drive} person={person} className={`aspect-square w-full transition group-hover:brightness-95 ${person.hidden ? "opacity-50" : ""} ${selected ? "ring-4 ring-accent" : ""}`} />
       </Link>
       <button
         type="button"
@@ -97,20 +103,22 @@ function Card({ drive, person, folder, selected, selecting, onToggle, onName }: 
           Add a name
         </button>
       )}
-      <span className="block text-xs text-muted">{person.files.toLocaleString()}</span>
+      <span className="block text-xs text-muted">{cardCount(person)}</span>
     </li>
   );
 }
 
-type Shown = "people" | "faces" | "loose";
+type Shown = "people" | "named" | "faces" | "loose";
 const SHOWN: { value: Shown; label: string }[] = [
   { value: "people", label: "People" },
+  { value: "named", label: "Named" },
   { value: "faces", label: "All faces" },
   { value: "loose", label: "Not grouped" },
 ];
 
-/** Everyone found in a drive's photos: those in the most first, by name, or by who looks like whom.
- * Under a folder (:folderId), only who is in it, at any depth. With ?show=faces,
+/** Everyone found in a drive's photos: those in the most first, by name, or by who looks like whom,
+ * and after them, on their own, those less certain, made of blurry faces.
+ * Under a folder (:folderId), only who is in it, at any depth. With ?show=named, only those with a name; with ?show=faces,
  * every face instead, or (loose) those of no one yet. */
 export default function PeoplePage() {
   const { drive = "", folderId: folder = null } = useParams();
@@ -127,7 +135,8 @@ export default function PeoplePage() {
   const [params, setParams] = useSearchParams();
   const show = params.get("show");
   const byFace = here?.enabled === true && (show === "faces" || show === "loose");
-  const shownAs: Shown = byFace ? (show as Shown) : "people";
+  const named = here?.enabled === true && show === "named";
+  const shownAs: Shown = byFace || named ? (show as Shown) : "people";
   const showAs = (next: Shown) => setParams(next === "people" ? {} : { show: next }, { replace: true });
   const [notice, setNotice] = useState<string | null>(null);
   const faces = useFoundFaces({ drive, folder, loose: show === "loose", enabled: byFace, onNotice: setNotice });
@@ -137,16 +146,17 @@ export default function PeoplePage() {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<string | null>(null);
   const [joining, setJoining] = useState(false);
-  const found = here?.enabled && !byFace ? (people.data?.people ?? []) : [];
+  const found = here?.enabled && !byFace ? (people.data?.people ?? []).filter((p) => !named || p.name !== null) : [];
   const all = order === "name" ? byName(found) : found;
-  const shown = all.filter((p) => !p.hidden);
+  const shown = all.filter((p) => !p.hidden && p.sure);
+  const unsure = all.filter((p) => !p.hidden && !p.sure);
   const hidden = all.filter((p) => p.hidden);
-  const listed = showHidden ? [...shown, ...hidden] : shown;
+  const listed = [...shown, ...unsure, ...(showHidden ? hidden : [])];
   // In the order they are shown; anyone gone since, or hidden from view, isn't among them.
   const chosen = listed.filter((p) => selected.has(p.id));
   const selecting = chosen.length > 0;
-  // Who the others become: someone with a name first, then whoever is in the most.
-  const into = [...chosen].sort((a, b) => Number(b.name !== null) - Number(a.name !== null) || b.files - a.files)[0];
+  // Who the others become: someone with a name first, then someone certain, then whoever is in the most.
+  const into = [...chosen].sort((a, b) => Number(b.name !== null) - Number(a.name !== null) || Number(b.sure) - Number(a.sure) || b.files - a.files || b.maybe - a.maybe)[0];
   const rest = chosen.filter((p) => p !== into);
   const looking = here?.enabled && here.missing > 0;
   const work = useWork(drive, ["faces", "fullfaces"], `${here?.job?.state} ${here?.full_job?.state}`);
@@ -154,7 +164,7 @@ export default function PeoplePage() {
   useEffect(() => {
     setSelected(new Set());
     anchor.current = null;
-  }, [drive, folder, byFace]);
+  }, [drive, folder, byFace, named]);
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (document.querySelector("dialog[open]") || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -215,7 +225,10 @@ export default function PeoplePage() {
               <p className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
                 {!here?.enabled
                   ? server?.available && !here ? "Loading…" : "Who is in your photos and videos"
-                  : byFace ? faces.text : people.isPending ? "Loading…" : `${shown.length.toLocaleString()} ${shown.length === 1 ? "person" : "people"}`}
+                  : byFace ? faces.text : people.isPending ? "Loading…" : [
+                    (shown.length > 0 || unsure.length === 0) && `${shown.length.toLocaleString()} ${named ? "named" : shown.length === 1 ? "person" : "people"}`,
+                    unsure.length > 0 && `${unsure.length.toLocaleString()} less certain`,
+                  ].filter(Boolean).join(" · ")}
                 {folder && (
                   <Link to={peopleUrl(drive)} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
                     Show all of {drive}
@@ -271,7 +284,7 @@ export default function PeoplePage() {
                 <span className="hidden @3xl:block">
                   <Segmented label="What to show" value={shownAs} onChange={showAs} options={SHOWN} />
                 </span>
-                <ShowMenu on={byFace} className="@3xl:hidden">
+                <ShowMenu on={byFace || named} className="@3xl:hidden">
                   {(close) =>
                     SHOWN.map(({ value, label }) => (
                       <MenuChoice key={value} on={shownAs === value} onSelect={() => (close(), showAs(value))}>
@@ -304,7 +317,15 @@ export default function PeoplePage() {
               </span>
             </Empty>
           )}
-          {here?.enabled && !byFace && people.isSuccess && all.length === 0 && (
+          {named && people.isSuccess && all.length === 0 && (
+            <Empty title="No one has a name yet" Icon={UserRound}>
+              {folder ? "Whoever you named shows up here if they are in this folder." : "Whoever you give a name shows up here."}
+              <span className="mt-4 block">
+                <Button onClick={() => showAs("people")}>Show everyone</Button>
+              </span>
+            </Empty>
+          )}
+          {here?.enabled && !byFace && !named && people.isSuccess && all.length === 0 && (
             <Empty title={looking || here.grouping || !server?.ready ? "No one yet" : "No one found"} Icon={UserRound}>
               {looking || here.grouping || !server?.ready
                 ? "People show up here as photos are looked at."
@@ -320,6 +341,27 @@ export default function PeoplePage() {
           )}
           {faces.list}
           {shown.length > 0 && cards(shown)}
+          {unsure.length > 0 && (
+            <section className={shown.length > 0 ? "mt-12" : "mt-6"} aria-labelledby="unsure-people">
+              <h2 id="unsure-people" className="text-sm font-semibold">
+                Less certain
+              </h2>
+              <p className="mt-1 max-w-prose text-pretty text-sm text-muted">
+                {here?.full
+                  ? "Put together from blurry faces, so some may be of someone else."
+                  : "Put together from blurry faces, as only thumbnails and video previews are looked at. The photos themselves show who is who more clearly."}
+                {!here?.full && (
+                  <>
+                    {" "}
+                    <button type="button" onClick={() => setSetup(true)} className="text-accent underline underline-offset-2">
+                      Look at the photos too…
+                    </button>
+                  </>
+                )}
+              </p>
+              {cards(unsure)}
+            </section>
+          )}
           {showHidden && hidden.length > 0 && (
             <section className="mt-12" aria-labelledby="hidden-people">
               <h2 id="hidden-people" className="text-sm font-semibold">
@@ -361,10 +403,12 @@ export default function PeoplePage() {
           onName={async (name) => {
             if (name !== into.name) await api.updatePerson(drive, into.id, { name });
             if (rest.length > 0) await api.mergePeople(drive, into.id, rest.map((p) => p.id));
+            await confirmShown(drive, into, into.id);
             await joined(name);
           }}
           onPerson={async (p) => {
             await api.mergePeople(drive, p.id, chosen.map((c) => c.id));
+            await confirmShown(drive, into, p.id);
             await joined(p.name);
           }}
         />
@@ -381,11 +425,13 @@ export default function PeoplePage() {
           onClose={() => setNaming(null)}
           onName={async (name) => {
             await api.updatePerson(drive, naming.id, { name });
+            await confirmShown(drive, naming, naming.id);
             await refresh();
             setNaming(null);
           }}
           onPerson={async (p) => {
             await api.mergePeople(drive, p.id, [naming.id]);
+            await confirmShown(drive, naming, p.id);
             setNaming(null);
             await refresh();
           }}

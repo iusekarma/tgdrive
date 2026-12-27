@@ -29,7 +29,7 @@ export type Entry = {
   sheet?: boolean;
   /** Starred by the user (not a music star). */
   starred?: boolean;
-  /** A video the server's ffmpeg couldn't make one of: runs over many files leave it out. */
+  /** One couldn't be made of it, because of the file itself: runs over many files leave it out. */
   thumb_failed?: boolean;
   sheet_failed?: boolean;
 };
@@ -450,12 +450,29 @@ export type DriveFaces = DriveVision & {
   full_job: ScanJob | null;
   full_task: string | null;
 };
-/** Someone in a drive's photos. `cover` is a face's id. */
-export type Person = { id: string; name: string | null; hidden: boolean; files: number; cover: string | null };
-/** A face in a file. `known`: large enough to be told from others; `nobody`: someone said it is no one to know. */
-export type FileFace = { id: string; person: string | null; name: string | null; nobody: boolean; known: boolean; moment: number | null };
+/** Someone in a drive's photos: in `files` for sure, and `maybe` in some more, with only blurry
+ * faces there. `sure` false: made of blurry faces mostly, and no one said who they are. `cover` is a
+ * face's id, a blurry one only if they have no other; `chosen`: someone chose it, and `sharp`: there is
+ * a larger picture of it. */
+export type Person = { chosen: boolean; sharp: boolean; id: string; name: string | null; hidden: boolean; files: number; maybe: number; sure: boolean; cover: string | null };
+/** A face in a file. `known`: large enough to be told from others; `nobody`: someone said it is no one to know.
+ * `maybe`: blurry, and so only maybe of its person; `seen`: where it was found, the photo itself or less. */
+export type FileFace = {
+  id: string;
+  person: string | null;
+  name: string | null;
+  nobody: boolean;
+  known: boolean;
+  moment: number | null;
+  maybe: boolean;
+  seen: "photo" | "thumbnail" | "video";
+};
 /** One in a list of many: `file` is the id of the photo or video it is in. */
 export type FoundFace = FileFace & { file: string };
+export type FoundFile = Entry & { path: Crumb[]; media: "image" | "video" };
+/** Which faces to list: those in a folder, at any depth; `loose`, those of no one yet; someone's;
+ * `maybe`, those only maybe of who they are with. */
+export type WhichFaces = { folder: string | null; loose?: boolean; person?: string | null; maybe?: boolean };
 export type MusicCounts = {
   songs: number;
   albums: number;
@@ -786,9 +803,9 @@ export type LinkImport = {
   link_error?: string | null;
 };
 
-export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss" | "first";
+export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss" | "first" | "now";
 
-/** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line. */
+/** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line, "now" does what waits for its time. */
 export type Task = {
   id: string;
   kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "vision" | "faces" | "fullfaces" | "model" | "preview" | "pack" | "thumbs" | "backup"
@@ -1096,6 +1113,9 @@ export const api = {
     request<{ likeness: Record<string, number> }>("GET", `${drivePath(drive)}/people/likeness${query({ of })}`),
   updatePerson: (drive: string, id: string, change: { name?: string | null; hidden?: boolean; cover?: string | null }) =>
     request<void>("PATCH", `${drivePath(drive)}/people/${id}`, change),
+  /** Shows them by this face, which is theirs then. The photo it is in is read for a `sharp` picture, if it can be;
+   * a video only with `frame`, for the frame it is in. */
+  chooseCover: (drive: string, id: string, face: string, frame = false) => request<{ sharp: boolean }>("PUT", `${drivePath(drive)}/people/${id}/cover`, { face, frame }),
   /** Forgets who they are and what was said of their faces, which are grouped afresh. */
   forgetPerson: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/people/${id}`),
   /** `ids` are the same person as `id`, whose name stays. */
@@ -1105,17 +1125,21 @@ export const api = {
   removeFromPerson: (drive: string, id: string, ids: string[]) =>
     request<{ removed: number }>("POST", `${drivePath(drive)}/people/${id}/remove`, { ids }),
   fileFaces: (drive: string, id: string) => request<{ faces: FileFace[] }>("GET", `${drivePath(drive)}/files/${id}/faces`),
-  /** Every face found, or those in a folder, at any depth; `loose`: only those of no one yet. */
-  foundFaces: (drive: string, folder: string | null, loose: boolean, offset: number, limit: number) =>
-    request<{ total: number; faces: FoundFace[]; files: (Entry & { path: Crumb[] })[] }>(
+  /** Every face found, or some of them, in pages. */
+  foundFaces: (drive: string, which: WhichFaces, offset: number, limit: number) =>
+    request<{ total: number; faces: FoundFace[]; files: FoundFile[] }>(
       "GET",
-      `${drivePath(drive)}/faces/found${query({ folder, loose: loose || null, offset, limit })}`,
+      `${drivePath(drive)}/faces/found${query({ folder: which.folder, loose: which.loose || null, person: which.person, maybe: which.maybe || null, offset, limit })}`,
     ),
   /** Whose the faces are: a person, someone new by name, or no one to know. */
   assignFaces: (drive: string, faces: string[], whose: { person: string } | { name: string } | null) =>
     request<{ person: string | null }>("POST", `${drivePath(drive)}/faces/assign`, { faces, ...whose }),
+  /** Takes back what was said of these faces: they are only maybe this person's again. */
+  unsayFaces: (drive: string, faces: string[], person: string) => request<void>("POST", `${drivePath(drive)}/faces/maybe`, { faces, person }),
+  /** Reads these photos in full, to see the faces in them better: `queued` of them, those not read yet. */
+  checkFaces: (drive: string, files: string[]) => request<{ queued: number }>("POST", `${drivePath(drive)}/faces/check`, { files }),
   rejectFaces: (drive: string, faces: string[]) => request<void>("POST", `${drivePath(drive)}/faces/reject`, { faces }),
-  facePictureUrl: (drive: string, face: string) => `/api${drivePath(drive)}/faces/${face}/picture`,
+  facePictureUrl: (drive: string, face: string, sharp = false) => `/api${drivePath(drive)}/faces/${face}/picture${sharp ? "?sharp=true" : ""}`,
   galleryFolders: (drive: string) => request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders`),
   galleryHidden: (drive: string) => request<{ folders: HiddenFolder[] }>("GET", `${drivePath(drive)}/gallery/hidden`),
   /** Replaces the folders hidden from the gallery. */
@@ -1180,6 +1204,8 @@ export const api = {
   },
   /** Forgets the thumbnail, to make a new one. */
   deleteThumbnail: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/files/${id}/thumbnail`),
+  /** None can be made of the file here, though it can be read. */
+  thumbnailFailed: (drive: string, id: string) => request<void>("POST", `${drivePath(drive)}/files/${id}/thumbnail/failed`),
   sheetUrl: (drive: string, id: string, level: number, part: number) =>
     `/api${drivePath(drive)}/files/${id}/sheets/${level}/${part}`,
   putSheet: async (drive: string, id: string, level: number, part: number, image: Blob) => {

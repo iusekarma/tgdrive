@@ -6,7 +6,7 @@ There are two looks, each a job (a TagScanner, as the others that read files):
   thumbnail and up to 64 of the preview frames it has, again once it has more. It takes little time
   and next to no downloading, but misses faces that are small there.
 - FullScanner reads the photos themselves. It is only done where it was asked
-  for (People.full), after the rough look, and photos a face was seen in go
+  for (People.full, or `FaceFinder.check` for a few photos), after the rough look, and photos a face was seen in go
   first, as most of the others have none.
 
 A photo that is read whole for any other reason (uploaded, hashed, opened, its
@@ -33,10 +33,10 @@ from ..gallery import Gallery, media_kind
 from ..music.scan import ScanJob, TagScanner
 from ..storage import Conflict, Drive, NotFound, Storage, StorageError, TransportUnavailable
 from . import grouping
-from ..videosheets import PER_PART, frames_made, level_frames
+from ..videosheets import PER_PART, FFmpegError, ServerSheets, frames_made, is_video, level_frames
 from .client import WorkerError
 from .faces import Face, FaceReader
-from .people import Found, People, model_version
+from .people import Found, KnownFace, People, model_version, same_face
 from .search import NUDGE, cut_frames
 
 log = logging.getLogger("tgdrive.vision")
@@ -163,7 +163,7 @@ class FaceFinder:
         so does looking only in some `folders` from now on (and those in them)."""
         if not self.reader.available:
             raise Conflict("finding faces isn't set up on this server")
-        before = self.people.folders(drive)
+        before, was_full = self.people.folders(drive), self.people.full(drive)
         if folders is not None:
             folders = list(dict.fromkeys(folders))
             for folder in folders:   # one there already may be gone since
@@ -174,7 +174,7 @@ class FaceFinder:
             self.rough.cancel(drive)
             self.full.cancel(drive)
             self._drop(drive.id)
-        if not full:
+        if not full and was_full:   # else there are only photos `check` was asked for, which go on
             self.full.cancel(drive)
         self.nudge(drive, 0)
 
@@ -205,6 +205,44 @@ class FaceFinder:
             self._due(drive)
         else:
             self._waiting[drive.id] = drive
+
+    def check(self, drive: Drive, node_ids: list[str]) -> int:
+        """Reads these photos themselves, whether or not that is on, to see the
+        faces in them better. How many are to be read: not videos, nor those
+        read before. Those not read yet when the server stops are forgotten."""
+        self._check(drive)
+        if not self.reader.ready:
+            raise Conflict("the model that finds faces isn't downloaded")
+        photos = []
+        for node_id in dict.fromkeys(node_ids):
+            entry = self.store.stat(drive, node_id)
+            if (entry.kind == "file" and media_kind(entry.name, entry.size) == "image"
+                    and thumbs.can_generate(entry.name, entry.size) and not self._done(node_id, full=True)):
+                photos.append(node_id)
+        if photos:
+            self.full.add(drive, photos)
+        return len(photos)
+
+    async def still(self, sheets: ServerSheets, drive: Drive, face: KnownFace) -> tuple[bytes, tuple[float, ...]] | None:
+        """The whole frame of the video a face is in, and where in it the face is.
+        None if it can't be had, or the face isn't seen there: a preview made
+        elsewhere may be of another moment."""
+        entry = self.store.stat(drive, face.node_id)
+        if not is_video(entry.name, entry.size):
+            return None
+        for other in (False, True):
+            try:
+                frame = await sheets.still(drive, face.node_id, face.moment, other)
+                if not self.reader.ready:   # no way to check: only where it should be the very frame
+                    return (frame, face.box) if face.moment is not None else None
+                [found] = await self.reader.read([await self.store.shrink_photo(frame)])
+            except (FFmpegError, OSError, ValueError, WorkerError, thumbs.BadImage) as e:
+                log.info("no frame of video %s for a face in it: %s", face.node_id, e)
+                continue
+            there = same_face(face, found or ())
+            if there is not None:
+                return frame, there.box
+        return None
 
     async def disable(self, drive: Drive) -> None:
         self.cancel(drive)
@@ -505,20 +543,25 @@ class FaceFinder:
         stored by then is as good as any."""
         people = self.people
         said = people.said.get(drive.id)
+        outdated = people.outdated(drive)   # put together by older rules: once more, by these
+        if outdated:
+            people.confirm_covers(drive)
         apart, kept = people.apart(drive), people.kept(drive)
         faces = await people.every(drive)
-        plan = await asyncio.to_thread(grouping.group, faces, apart, kept)
+        plan = await asyncio.to_thread(grouping.afresh if outdated else grouping.group, faces, apart, kept)
         if people.said.get(drive.id) != said:
             return False
         people.absorb(drive, plan.same)
         # Someone new with all their faces, or nearly: those of one person follow each other.
-        whose = sorted(plan.whose.items(), key=lambda pair: pair[1])
+        whose = sorted(plan.whose.items(), key=lambda pair: pair[1] or "")
         for i in range(0, len(whose), GROUP_BATCH):
             some = dict(whose[i:i + GROUP_BATCH])
             people.group(drive, some, plan.new & set(some.values()))
             await asyncio.sleep(0)
             if people.said.get(drive.id) != said:
                 return False
+        if outdated:
+            people.set_grouped(drive)
         return True
 
     # --- photos passing by ------------------------------------------------------------

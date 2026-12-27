@@ -62,7 +62,7 @@ from .vision.client import Worker, WorkerError
 from .vision.faces import FaceReader
 from .vision.finding import FaceFinder
 from .vision.models import FACES, Models
-from .vision.people import People
+from .vision.people import People, Person
 from .vision.search import VisionSearch
 from .webdav import router as webdav_router
 from .zipstream import Member, ZipStream
@@ -374,6 +374,12 @@ class PersonUpdate(BaseModel):
     cover: str | None = None
 
 
+class PersonCover(BaseModel):
+    """`frame`: for a face in a video, get the frame it is in from the video."""
+    face: str
+    frame: bool = False
+
+
 class PeopleIds(BaseModel):
     ids: list[str] = Field(min_length=1, max_length=1000)
 
@@ -384,6 +390,15 @@ class FacesAssign(BaseModel):
     faces: list[str] = Field(min_length=1, max_length=1000)
     person: str | None = None
     name: str | None = Field(None, min_length=1, max_length=100)
+
+
+class FacesMaybe(BaseModel):
+    faces: list[str] = Field(min_length=1, max_length=1000)
+    person: str
+
+
+class FacesCheck(BaseModel):
+    files: list[str] = Field(min_length=1, max_length=1000)
 
 
 class FacesReject(BaseModel):
@@ -1017,7 +1032,7 @@ async def search_library(request: Request, q: Annotated[str, Query(max_length=20
                          drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery),
                          faces: FaceFinder = Depends(get_faces)):
     """What else in the drive goes by the words of `q`, besides files and
-    folders: people (named, not hidden, and in some photo), photo albums, and
+    folders: people (named, not hidden, and in some photo, or maybe in one), photo albums, and
     the music library's artists, albums and songs. Up to `limit` of each;
     `totals` counts them all. `photos`: whether there are any to search in
     the gallery; counting those that match would mean opening every name in
@@ -1025,12 +1040,12 @@ async def search_library(request: Request, q: Annotated[str, Query(max_length=20
     if not q.strip():
         raise HTTPException(422, "nothing to search for")
     among = _shown(gallery, drive)
-    named = music.search([p for p in faces.people.people(drive, among) if p.name and p.files and not p.hidden],
+    named = music.search([p for p in faces.people.people(drive, among) if p.name and (p.files or p.maybe) and not p.hidden],
                          q, lambda p: (p.name,), fuzzy)
     # Picking a face to show someone by can mean opening several, so only for those shown.
     covers = {}
     if named:
-        theirs = set().union(*(faces.people.files_of(drive, p.id) for p in named[:limit]))
+        theirs = set().union(*(faces.people.files_of(drive, p.id, maybe=True) for p in named[:limit]))
         covers = await faces.people.covers(drive, among & theirs)
     photo_albums = music.search(gallery.albums(drive), q, lambda a: (a["name"],), fuzzy)
     index = request.app.state.library.index(drive)
@@ -1045,7 +1060,7 @@ async def search_library(request: Request, q: Annotated[str, Query(max_length=20
             "songs": len(songs), "albums": len(albums), "artists": len(artists),
         },
         "photos": bool(among),
-        "people": [{"id": p.id, "name": p.name, "hidden": p.hidden, "files": p.files, "cover": covers.get(p.id)}
+        "people": [_person_json(p, covers.get(p.id))
                    for p in named[:limit]],
         "photo_albums": photo_albums[:limit],
         "songs": _songs_json(request, drive, index, songs[:limit]) if index is not None else [],
@@ -1155,7 +1170,8 @@ async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] 
                   drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery),
                   vision: VisionSearch = Depends(get_vision), faces: FaceFinder = Depends(get_faces)):
     """Photos and videos, newest first (or `order` "oldest" first), `limit` from `offset`: the timeline
-    (folders hidden from the gallery left out), of it those a `person` is in, one album's, or those right
+    (folders hidden from the gallery left out), of it those a `person` is in (those they are only maybe in left out, unless
+    all of them is a maybe: `sure` in /people), one album's, or those right
     in one folder (`folder` "root" for the top of the drive), or what is in the
     folder `within` at any depth, hidden or not; of one `kind`
     or both; with `starred`, only what is starred or in a starred folder; with `q`, only
@@ -1292,16 +1308,17 @@ async def photos_for_faces(folder: Annotated[list[str] | None, Query(max_length=
 
 
 @router.get("/drives/{name}/faces/found")
-async def found_faces(folder: str | None = None, loose: bool = False, offset: Annotated[int, Query(ge=0)] = 0,
+async def found_faces(folder: str | None = None, loose: bool = False, person: str | None = None, maybe: bool = False, offset: Annotated[int, Query(ge=0)] = 0,
                       limit: Annotated[int, Query(ge=1, le=1000)] = 200, drive: Drive = Depends(unlocked_drive),
                       faces: FaceFinder = Depends(get_faces), gallery: Gallery = Depends(get_gallery)):
     """Every face found in the photos and videos people are shown of (see
     /people), or in a `folder`, at any depth: as in /files/{id}/faces, each
     with the `file` it is in, those of the newest file first. With `loose`,
-    only those of no one yet. `total` counts them all; `files` are the entries
+    only those of no one yet; with `person`, only theirs; with `maybe`, only
+    those that are maybe of who they are with. `total` counts them all; `files` are the entries
     of the files these are in, as in /gallery."""
     items = gallery.select(drive, within=folder)
-    total, some = faces.people.listed(drive, [i.id for i in items], loose, offset, limit)
+    total, some = faces.people.listed(drive, [i.id for i in items], loose, offset, limit, person, maybe)
     theirs = {f["file"] for f in some}
     shown = [i for i in items if i.id in theirs]
     return {"total": total, "faces": some, "files": [
@@ -1320,6 +1337,11 @@ async def make_previews_for_faces(request: Request, drive: Drive = Depends(unloc
     return {"queued": len(ids)}
 
 
+def _person_json(p: Person, cover: str | None) -> dict:
+    return {"id": p.id, "name": p.name, "hidden": p.hidden, "files": p.files, "maybe": p.maybe, "sure": p.sure,
+            "cover": cover, "chosen": p.cover is not None, "sharp": p.sharp and cover == p.cover}
+
+
 def _shown(gallery: Gallery, drive: Drive, folder: str | None = None) -> set[str]:
     """What the timeline shows, or all there is in a folder, at any depth:
     people are counted, and shown, by it."""
@@ -1332,15 +1354,18 @@ async def list_people(order: Literal["files", "alike"] = "files", folder: str | 
                       gallery: Gallery = Depends(get_gallery)):
     """Everyone in the drive's photos and videos (folders hidden from the
     gallery left out), those in the most first: `name` (null: none given),
-    `hidden`, how many `files` they are in, and `cover`, the id of a face to show them by.
+    `hidden`, how many `files` they are in, how many more they are `maybe` in (only blurry
+    faces there, from thumbnails and videos), and `cover`, the id of a face to show them by.
+    `chosen`: someone chose a face to show them by, and `sharp`: it has a larger picture too (?sharp=true).
+    `sure` is false for someone less certain: made of blurry faces mostly, and nothing was said of them.
     With `order=alike`, each is followed by whoever left looks most like them.
     With `folder`, only who is in it, at any depth, and in how many files there."""
     among = _shown(gallery, drive, folder)
     covers = await faces.people.covers(drive, among, keep=folder is None)
-    people = [p for p in faces.people.people(drive, among) if p.files or folder is None]
+    people = [p for p in faces.people.people(drive, among) if p.files or p.maybe or folder is None]
     if order == "alike" and faces.reader.available:
         people = await faces.people.alike(drive, people, among)
-    return {"people": [{"id": p.id, "name": p.name, "hidden": p.hidden, "files": p.files, "cover": covers.get(p.id)}
+    return {"people": [_person_json(p, covers.get(p.id))
                        for p in people]}
 
 
@@ -1365,6 +1390,18 @@ async def update_person(person_id: str, body: PersonUpdate, drive: Drive = Depen
     if "cover" in body.model_fields_set:
         faces.people.set_cover(drive, person_id, body.cover)
     return Response(status_code=204)
+
+
+@router.put("/drives/{name}/people/{person_id}/cover")
+async def choose_cover(person_id: str, body: PersonCover, request: Request, drive: Drive = Depends(unlocked_drive),
+                       faces: FaceFinder = Depends(get_faces)):
+    """Shows them by this face of theirs, and reads the photo it is in for a sharper picture of it.
+    For one in a video, that takes `frame`, and TGDRIVE_FFMPEG (409 without it): part of the video is read.
+    `sharp`: whether there is one now. If not, the small one shows."""
+    still = functools.partial(faces.still, _server_sheets(request), drive) if body.frame else None
+    faces.people.set_cover(drive, person_id, body.face)
+    faces.corrected(drive)
+    return {"sharp": await faces.people.sharpen_cover(drive, person_id, still)}
 
 
 @router.delete("/drives/{name}/people/{person_id}", status_code=204)
@@ -1397,14 +1434,17 @@ async def not_in_files(person_id: str, body: AlbumItems, drive: Drive = Depends(
 async def file_faces(node_id: str, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
     """The faces found in a file: whose each is (`person`, null for no one, and
     their `name`), whether someone said it is `nobody`, whether it is large
-    enough to be `known` by, and in a video the `moment` it is at, in seconds."""
+    enough to be `known` by, and in a video the `moment` it is at, in seconds.
+    `maybe`: it is only maybe of that person, as it is blurry and no one said so;
+    `seen`: where it was, the "photo" itself, its "thumbnail" or a "video"."""
     return {"faces": faces.people.in_file(drive, node_id)}
 
 
 @router.get("/drives/{name}/faces/{face_id}/picture")
-async def face_picture(face_id: str, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
-    """The face, cut out of its photo or video, as a small square WebP; 404 if there is no picture of it."""
-    data = await faces.people.picture(drive, face_id)
+async def face_picture(face_id: str, sharp: bool = False, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """The face, cut out of its photo or video, as a small square WebP; 404 if there is no picture of it.
+    `sharp`: the larger one, if someone is shown by this face and it has one."""
+    data = await faces.people.picture(drive, face_id, sharp)
     if data is None:
         raise HTTPException(404, "no picture of this face")
     return Response(data, media_type="image/webp", headers={
@@ -1415,16 +1455,32 @@ async def face_picture(face_id: str, drive: Drive = Depends(unlocked_drive), fac
 
 @router.post("/drives/{name}/faces/assign")
 async def assign_faces(body: FacesAssign, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
-    """Says whose these faces are, which grouping then keeps to. Answers with the person's id."""
+    """Says whose these faces are, which grouping then keeps to. A `name` someone has already is theirs.
+    Answers with the person's id."""
     if body.person is not None and body.name is not None:
         raise HTTPException(422, "either a person or a name")
     person = body.person
     if body.name is not None:
         faces.people.check_faces(drive, body.faces)
-        person = faces.people.create(drive, body.name)
+        person = faces.people.named(drive, body.name) or faces.people.create(drive, body.name)
     faces.people.assign(drive, body.faces, person)
     faces.corrected(drive)
     return {"person": person}
+
+
+@router.post("/drives/{name}/faces/maybe", status_code=204)
+async def unsay_faces(body: FacesMaybe, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """Takes back what /faces/assign or /faces/reject said of these faces: they are only maybe `person`'s again."""
+    faces.people.unsay(drive, body.faces, body.person)
+    faces.corrected(drive)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/faces/check", status_code=202)
+async def check_faces(body: FacesCheck, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """Reads these photos in full now, to see the faces in them better, even where only thumbnails
+    are looked at. `queued`: how many; videos and photos read in full before are left out."""
+    return {"queued": faces.check(drive, body.files)}
 
 
 @router.post("/drives/{name}/faces/reject", status_code=204)
@@ -1974,7 +2030,7 @@ async def traffic_of(body: NodeList, request: Request, drive: Drive = Depends(un
 
 class TaskAction(BaseModel):
     id: str
-    action: Literal["cancel", "pause", "resume", "retry", "dismiss", "first"]
+    action: Literal["cancel", "pause", "resume", "retry", "dismiss", "first", "now"]
 
 
 class TaskHold(BaseModel):
@@ -2408,6 +2464,18 @@ async def delete_thumbnail(node_id: str, drive: Drive = Depends(unlocked_drive),
     """Forgets the thumbnail, to make a new one: the browser sends it, or for
     an image the next GET makes it."""
     await store.remove_thumbnail(drive, node_id)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/files/{node_id}/thumbnail/failed", status_code=204)
+async def thumbnail_failed(node_id: str, drive: Drive = Depends(unlocked_drive),
+                           store: Storage = Depends(get_store)):
+    """A browser could read the file but not make a thumbnail of it: runs over
+    many files leave it out from now on. Nothing, if it has one."""
+    if store.stat(drive, node_id).kind != "file":
+        raise HTTPException(400, "not a file")
+    if not store.has_thumbnail(node_id):
+        store.mark_unmakeable(node_id, "thumb")
     return Response(status_code=204)
 
 

@@ -220,6 +220,9 @@ export async function readZipEntry(
   if (entry.method === 0) return data;
   return new Response(data.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob().then(
     (b) => new Blob([b], { type }),
+    () => {
+      throw new ZipError("This file is damaged.");   // it was all read already
+    },
   );
 }
 

@@ -128,8 +128,8 @@ CREATE TABLE IF NOT EXISTS sheets (
 );
 CREATE INDEX IF NOT EXISTS sheets_by_message ON sheets(chat_id, message_id);
 
--- Videos ffmpeg could read but make nothing of: what couldn't be made, and
--- when that was found. Runs over many files leave them out. The row goes
+-- Files that could be read but no thumbnail (or, of a video, no preview sheets)
+-- made of: what couldn't be made, and when that was found. Runs over many files leave them out. The row goes
 -- once one is made after all.
 CREATE TABLE IF NOT EXISTS unmakeable (
     node_id  TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
@@ -280,13 +280,15 @@ CREATE TABLE IF NOT EXISTS vector_parts (
 -- themselves too, not only their thumbnails. folders: only what is in these,
 -- at any depth, as a JSON list of ids; null for the whole drive. Ids of folders
 -- that are gone stay in it, so that nothing is looked through once all are,
--- not the whole drive. auto: as in vision_drives.
+-- not the whole drive. auto: as in vision_drives. grouped: the version of the
+-- rules faces were last put together by (vision/grouping.py).
 CREATE TABLE IF NOT EXISTS face_drives (
     drive_id   TEXT PRIMARY KEY REFERENCES drives(id) ON DELETE CASCADE,
     full       INTEGER NOT NULL DEFAULT 0,
     folders    TEXT,
     created_at INTEGER NOT NULL,
-    auto       INTEGER NOT NULL DEFAULT 1
+    auto       INTEGER NOT NULL DEFAULT 1,
+    grouped    INTEGER NOT NULL DEFAULT 0
 );
 
 -- Files looked through, those with no face in them too. full is 0 for one of
@@ -314,17 +316,31 @@ CREATE INDEX IF NOT EXISTS people_by_cover ON people(cover_face_id);
 
 -- Faces. Where each is and its vector are sealed with the file's key; whose
 -- it is isn't, as with the photos in an album. by_hand: someone said so (with
--- no person: that it is nobody to know), and grouping leaves it alone.
+-- no person: that it is nobody to know), and grouping leaves it alone. full:
+-- seen in the photo itself. A face that is neither is blurry, and only maybe
+-- of who it is with. merged: it is a blurry one that came to be theirs when
+-- someone made two people one, so grouping leaves it there, still a maybe.
 CREATE TABLE IF NOT EXISTS faces (
     id        TEXT PRIMARY KEY,
     node_id   TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     person_id TEXT REFERENCES people(id) ON DELETE SET NULL,
     by_hand   INTEGER NOT NULL DEFAULT 0,
     full      INTEGER NOT NULL,
-    face_enc  BLOB NOT NULL
+    face_enc  BLOB NOT NULL,
+    merged    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS faces_by_node ON faces(node_id);
 CREATE INDEX IF NOT EXISTS faces_by_person ON faces(person_id);
+
+-- The face someone chose to show a person by, cut from the photo itself, about
+-- 25 KB: a sharper picture than any other face has. Sealed with the drive's key
+-- for people. One of a face that isn't their cover any more doesn't count.
+CREATE TABLE IF NOT EXISTS people_covers (
+    person_id   TEXT PRIMARY KEY REFERENCES people(id) ON DELETE CASCADE,
+    face_id     TEXT NOT NULL REFERENCES faces(id) ON DELETE CASCADE,
+    picture_enc BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS people_covers_by_face ON people_covers(face_id);
 
 -- Whom a face was said not to be, for grouping not to say it again.
 CREATE TABLE IF NOT EXISTS faces_apart (
@@ -480,6 +496,10 @@ def connect(path: str) -> sqlite3.Connection:
         conn.execute("ALTER TABLE face_drives ADD COLUMN folders TEXT")   # from before looking in some folders
         if "folder_id" in face_cols:   # from when it could be only one
             conn.execute("UPDATE face_drives SET folders = json_array(folder_id) WHERE folder_id IS NOT NULL")
+    if "grouped" not in face_cols:   # from before blurry faces were only maybes
+        conn.execute("ALTER TABLE face_drives ADD COLUMN grouped INTEGER NOT NULL DEFAULT 0")
+    if "merged" not in [r["name"] for r in conn.execute("PRAGMA table_info(faces)")]:
+        conn.execute("ALTER TABLE faces ADD COLUMN merged INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     return conn
 

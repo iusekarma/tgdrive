@@ -181,6 +181,7 @@ class ApiTest(unittest.TestCase):
         kinds = {k["ext"]: k for k in d["kinds"]}
         self.assertEqual({e: k["files"] for e, k in kinds.items()}, {"bin": 2, "png": 2, "ts": 1, "": 1})
         self.assertEqual((kinds["png"]["thumbs"], kinds["png"]["previews"]), (1, 0))
+        self.assertEqual((kinds["png"]["thumbs_failed"], kinds["bin"]["thumbs_failed"]), (1, 0))
         self.assertEqual(d["copies"], {"contents": 1, "files": 1, "bytes": 5000})
         self.assertEqual(sum(s["files"] for s in d["sizes"]), 6)
         self.assertEqual(sum(m["files"] for m in d["months"]), 6)
@@ -582,6 +583,35 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(c.delete(url).status_code, 204)          # to make a new one
         self.assertEqual(c.get(url).status_code, 404)
         self.assertFalse(c.get("/api/drives/main/nodes").json()["entries"][1]["thumb"])
+
+    def test_thumbnails_that_cant_be_made_are_marked(self):
+        c = self.c
+
+        def entry(node):
+            return next(e for e in c.get("/api/drives/main/nodes").json()["entries"] if e["id"] == node["id"])
+
+        def url(node):
+            return f"/api/drives/main/files/{node['id']}/thumbnail"
+        # An image, by the server.
+        photo = c.put("/api/drives/main/files", params={"filename": "p.jpg"}, content=b"not a photo").json()
+        self.assertEqual(c.get(url(photo)).status_code, 404)
+        self.assertTrue(entry(photo)["thumb_failed"])
+        self.assertEqual(c.delete(url(photo)).status_code, 204)   # to try again
+        self.assertFalse(entry(photo)["thumb_failed"])
+        self.assertEqual(c.get(url(photo)).status_code, 404)
+        self.assertTrue(entry(photo)["thumb_failed"])
+
+        # Anything else, by the browser.
+        pdf = c.put("/api/drives/main/files", params={"filename": "a.pdf"}, content=b"not a pdf").json()
+        self.assertFalse(entry(pdf)["thumb_failed"])
+        self.assertEqual(c.post(url(pdf) + "/failed").status_code, 204)
+        self.assertTrue(entry(pdf)["thumb_failed"])
+        picture = BytesIO()
+        Image.new("RGB", (90, 60)).save(picture, "PNG")
+        self.assertEqual(c.put(url(pdf), content=picture.getvalue()).status_code, 204)
+        self.assertEqual(c.post(url(pdf) + "/failed").status_code, 204)   # it has one: nothing to mark
+        self.assertEqual((entry(pdf)["thumb"], entry(pdf)["thumb_failed"]), (True, False))
+        self.assertEqual(c.post("/api/drives/main/files/nope/thumbnail/failed").status_code, 404)
 
     def test_sheets(self):
         c = self.c
