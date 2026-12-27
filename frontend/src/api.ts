@@ -453,8 +453,8 @@ export type DriveFaces = DriveVision & {
 /** Someone in a drive's photos: in `files` for sure, and `maybe` in some more, with only blurry
  * faces there. `sure` false: made of blurry faces mostly, and no one said who they are. `cover` is a
  * face's id, a blurry one only if they have no other; `chosen`: someone chose it, and `sharp`: there is
- * a larger picture of it. */
-export type Person = { chosen: boolean; sharp: boolean; id: string; name: string | null; hidden: boolean; files: number; maybe: number; sure: boolean; cover: string | null };
+ * a larger picture of it. `other_names`: what else someone with a name goes by, to find them by. */
+export type Person = { chosen: boolean; sharp: boolean; id: string; name: string | null; other_names: string[]; hidden: boolean; files: number; maybe: number; sure: boolean; cover: string | null };
 /** A face in a file. `known`: large enough to be told from others; `nobody`: someone said it is no one to know.
  * `maybe`: blurry, and so only maybe of its person; `seen`: where it was found, the photo itself or less. */
 export type FileFace = {
@@ -1111,7 +1111,7 @@ export const api = {
   /** How much each person looks like a face or a person, `of`, by their ids. */
   peopleLikeness: (drive: string, of: string) =>
     request<{ likeness: Record<string, number> }>("GET", `${drivePath(drive)}/people/likeness${query({ of })}`),
-  updatePerson: (drive: string, id: string, change: { name?: string | null; hidden?: boolean; cover?: string | null }) =>
+  updatePerson: (drive: string, id: string, change: { name?: string | null; other_names?: string[]; hidden?: boolean; cover?: string | null }) =>
     request<void>("PATCH", `${drivePath(drive)}/people/${id}`, change),
   /** Shows them by this face, which is theirs then. The photo it is in is read for a `sharp` picture, if it can be;
    * a video only with `frame`, for the frame it is in. */
@@ -1140,7 +1140,9 @@ export const api = {
   checkFaces: (drive: string, files: string[]) => request<{ queued: number }>("POST", `${drivePath(drive)}/faces/check`, { files }),
   rejectFaces: (drive: string, faces: string[]) => request<void>("POST", `${drivePath(drive)}/faces/reject`, { faces }),
   facePictureUrl: (drive: string, face: string, sharp = false) => `/api${drivePath(drive)}/faces/${face}/picture${sharp ? "?sharp=true" : ""}`,
-  galleryFolders: (drive: string) => request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders`),
+  /** With `person`, only those they are in, with how many of their photos. */
+  galleryFolders: (drive: string, person: string | null = null) =>
+    request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders${query({ person })}`),
   galleryHidden: (drive: string) => request<{ folders: HiddenFolder[] }>("GET", `${drivePath(drive)}/gallery/hidden`),
   /** Replaces the folders hidden from the gallery. */
   setGalleryHidden: (drive: string, ids: string[]) =>

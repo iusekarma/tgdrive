@@ -303,13 +303,15 @@ CREATE TABLE IF NOT EXISTS face_scans (
 );
 
 -- People, named (sealed with the drive's key for them) or only grouped.
+-- other_names_enc: what else someone with a name goes by, a JSON list, sealed too.
 CREATE TABLE IF NOT EXISTS people (
     id            TEXT PRIMARY KEY,
     drive_id      TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
     name_enc      BLOB,
     cover_face_id TEXT REFERENCES faces(id) ON DELETE SET NULL,
     hidden        INTEGER NOT NULL DEFAULT 0,
-    created_at    INTEGER NOT NULL
+    created_at    INTEGER NOT NULL,
+    other_names_enc BLOB
 );
 CREATE INDEX IF NOT EXISTS people_by_drive ON people(drive_id);
 CREATE INDEX IF NOT EXISTS people_by_cover ON people(cover_face_id);
@@ -500,6 +502,8 @@ def connect(path: str) -> sqlite3.Connection:
         conn.execute("ALTER TABLE face_drives ADD COLUMN grouped INTEGER NOT NULL DEFAULT 0")
     if "merged" not in [r["name"] for r in conn.execute("PRAGMA table_info(faces)")]:
         conn.execute("ALTER TABLE faces ADD COLUMN merged INTEGER NOT NULL DEFAULT 0")
+    if "other_names_enc" not in [r["name"] for r in conn.execute("PRAGMA table_info(people)")]:
+        conn.execute("ALTER TABLE people ADD COLUMN other_names_enc BLOB")   # from when people had one name
     conn.commit()
     return conn
 

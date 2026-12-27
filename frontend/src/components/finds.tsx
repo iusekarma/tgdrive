@@ -11,7 +11,7 @@ import { plural } from "../music/pieces";
 import { SongList } from "../music/SongList";
 import { countText, Picture } from "./albums";
 import { useContentSearch } from "./ContentSearch";
-import { personCount, PersonPicture } from "./people";
+import { foundBy, personCount, PersonPicture } from "./people";
 import { ICON_BUTTON } from "./ui";
 
 /** How many of each kind show at first, and once all are asked for. */
@@ -107,7 +107,7 @@ export function Finds({ drive, q, fuzzy, finds }: { drive: string; q: string; fu
         <Group title="People" action={more("people")}>
           <Row>
             {people.map((p) => (
-              <Hit key={p.id} to={personUrl(drive, p.id)} name={p.name ?? ""} about={personCount(p)} picture={<PersonPicture drive={drive} person={p} className="h-10 w-10" />} />
+              <Hit key={p.id} to={personUrl(drive, p.id)} name={p.name ?? ""} about={[...foundBy(p, q), personCount(p)].join(" · ")} picture={<PersonPicture drive={drive} person={p} className="h-10 w-10" />} />
             ))}
           </Row>
         </Group>

@@ -703,7 +703,13 @@ The file browser for one drive and folder.
   while the rewrite runs, and refreshes the `["chunks", drive]` counts when it ends.
 
 One person's photos (`/photos/people/:personId`) are this page too, with the
-person's actions, and **Not _name_** for the selection.
+person's actions, and **Not _name_** for the selection. **Other names…**
+(`OtherNamesDialog` in `components/people.tsx`) is for what else they go by, shown under their
+name. Where a search finds someone by one of those, it says which (`foundBy`).
+**Folders** there (`/photos/people/:personId/folders`, `GET /gallery/folders?person=ID`) has the
+folders they are in instead, until something is searched for, and `/folders/:folderId` after it their photos
+right in one of them. Unlike `/photos/folders/:folderId/people/:personId`, that leaves out the folders inside it,
+so it has as many as its card says.
 
 ## pages/PeoplePage.tsx
 

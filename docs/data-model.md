@@ -144,6 +144,7 @@ erDiagram
         TEXT id PK
         TEXT drive_id FK
         BLOB name_enc "sealed with the drive's key for them; NULL: no name"
+        BLOB other_names_enc "what else they go by, a JSON list, sealed the same way"
         TEXT cover_face_id FK
         INTEGER hidden
         INTEGER created_at

@@ -1,15 +1,15 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, FolderPlus, UserRound } from "lucide-react";
+import { Check, FolderPlus, UserRound, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 
 import { api, type DriveFaces, type Faces, type FileFace, type Person } from "../api";
 import { formatSize, personUrl } from "../format";
 import { compareNames } from "../sorting";
-import { countText } from "./albums";
+import { countText, foldersKey } from "./albums";
 import { FolderList, FolderPicker, ROOT } from "./FolderPicker";
 import { Menu, MENU_ROW, MenuDivider, MenuItem } from "./menu";
-import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
+import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, useSubmit } from "./ui";
 import { Progress, waitText } from "./work";
 
 // People: who is in the photos. Setting it up, a face, saying who someone is,
@@ -31,6 +31,7 @@ export function useRefreshPeople(drive: string) {
         queryClient.invalidateQueries({ queryKey: peopleKey(drive) }),
         queryClient.invalidateQueries({ queryKey: driveFacesKey(drive) }),
         queryClient.invalidateQueries({ queryKey: ["nodes", drive, "gallery"] }),
+        queryClient.invalidateQueries({ queryKey: foldersKey(drive) }),
       ]),
     [queryClient, drive],
   );
@@ -202,6 +203,15 @@ export const PersonPicture = ({ drive, person, className }: { drive: string; per
 /** How many photos and videos someone is in, for sure or maybe. */
 export const personCount = (p: Person) =>
   p.maybe === 0 ? countText(p.files) : p.files === 0 ? `Maybe in ${countText(p.maybe)}` : `${p.files.toLocaleString()} · ${p.maybe.toLocaleString()} maybe`;
+
+/** The other names of someone with a word of `typed` that their name lacks: why they were found, if not by their name. */
+export function foundBy(p: Person, typed: string): string[] {
+  const words = typed.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const missing = words.filter((w) => !p.name?.toLocaleLowerCase().includes(w));
+  return p.other_names.filter((n) => missing.some((w) => n.toLocaleLowerCase().includes(w)));
+}
+
+const goesBy = (p: Person, name: string) => p.other_names.some((n) => n.toLocaleLowerCase() === name.toLocaleLowerCase());
 
 /** The name of who a face is, or is maybe; null without one. */
 export const faceName = (f: FileFace) => (f.name && f.maybe ? `Maybe ${f.name}` : f.name);
@@ -505,6 +515,92 @@ export function FacesDialog({ drive, folder: opened, onClose }: {
 
 // --- saying who someone is -------------------------------------------------------
 
+const OTHER_NAMES_MAX = 50;
+
+/** What else someone with a name goes by: a pet name, a handle. Searches find them by these too. */
+export function OtherNamesDialog({ drive, person, onClose }: { drive: string; person: Person; onClose: () => void }) {
+  const refresh = useRefreshPeople(drive);
+  const [names, setNames] = useState(person.other_names);
+  const [typed, setTyped] = useState("");
+  const { busy, error, run } = useSubmit();
+  const input = useRef<HTMLInputElement>(null);
+  const next = typed.trim().replace(/\s+/g, " ");
+  const same = (a: string) => a.toLocaleLowerCase() === next.toLocaleLowerCase();
+  // What is typed counts without being added first.
+  const all = next && !names.some(same) && !same(person.name ?? "") ? [...names, next] : names;
+  const full = names.length >= OTHER_NAMES_MAX;
+
+  function add(e: FormEvent) {
+    e.preventDefault();
+    setNames(all);
+    setTyped("");
+    input.current?.focus();
+  }
+  return (
+    <Dialog title={`Other names for ${person.name ?? "them"}`} onClose={onClose}>
+      <p className="text-pretty text-sm text-muted">
+        A pet name, a maiden name, a social handle. Searching for any of them finds {person.name ?? "them"} too, who is still shown as{" "}
+        {person.name ?? "before"}.
+      </p>
+      {names.length > 0 && (
+        <ul className="mt-4 flex flex-wrap gap-2">
+          {names.map((n) => (
+            <li key={n} className="flex max-w-full items-center rounded-lg bg-ink/6 pl-3 text-sm">
+              <span className="min-w-0 truncate" title={n}>
+                {n}
+              </span>
+              <button
+                type="button"
+                aria-label={`Remove ${n}`}
+                onClick={() => (setNames(names.filter((other) => other !== n)), input.current?.focus())}
+                className={ICON_BUTTON}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form onSubmit={add} className="mt-4 flex items-center gap-3">
+        <input
+          ref={input}
+          data-autofocus
+          value={typed}
+          onChange={(e) => setTyped(e.target.value)}
+          placeholder={full ? `At most ${OTHER_NAMES_MAX}` : "Another name or @handle"}
+          aria-label="Another name"
+          autoComplete="off"
+          maxLength={100}
+          disabled={full}
+          className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-paper px-3 text-sm outline-none focus:border-accent"
+        />
+        <Button type="submit" disabled={!next || full}>
+          Add
+        </Button>
+      </form>
+      <div className="mt-4">
+        <ErrorNote>{error}</ErrorNote>
+      </div>
+      <DialogActions>
+        <Button onClick={onClose}>Cancel</Button>
+        <Button
+          variant="primary"
+          disabled={busy}
+          onClick={() =>
+            void run(async () => {
+              await api.updatePerson(drive, person.id, { other_names: all });
+              await refresh();
+              onClose();
+            })
+          }
+        >
+          Save
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
 /** How many of several people's faces are shown when they are made one. */
 const FACES_SHOWN = 14;
 
@@ -515,7 +611,7 @@ export function WhoDialog({
   title,
   face,
   others: also = [],
-  note = "Their photos are put together under one name. To undo it later, their faces have to be grouped from the start.",
+  note = "Their photos are put together under one name, and any other name they had still finds them. To undo it later, their faces have to be grouped from the start.",
   of,
   not,
   initial = "",
@@ -551,6 +647,8 @@ export function WhoDialog({
   const near = useQuery({ queryKey: [...peopleKey(drive), "likeness", of], queryFn: () => api.peopleLikeness(drive, of) });
   const [name, setName] = useState(initial);
   const [same, setSame] = useState<Person | null>(null);
+  /** Whether that one was only found by another name of theirs, so someone else may well have it as their name. */
+  const [byOther, setByOther] = useState(false);
   const { busy, error, setError, run } = useSubmit();
   const typed = name.trim();
   const wanted = typed === initial ? "" : typed.toLocaleLowerCase();
@@ -558,16 +656,18 @@ export function WhoDialog({
   const likeness = (p: Person) => near.data?.likeness[p.id] ?? -2; // less than any
   // Not before their order is known, for no one to move away from under the pointer.
   const shown = (near.isPending ? [] : others)
-    .filter((p) => (wanted ? p.name?.toLocaleLowerCase().includes(wanted) : p.name || !onName))
+    .filter((p) => (wanted ? [p.name ?? "", ...p.other_names].some((n) => n.toLocaleLowerCase().includes(wanted)) : p.name || !onName))
     .sort((a, b) => likeness(b) - likeness(a) || (a.name && b.name ? compareNames(a.name, b.name) : a.name ? -1 : b.name ? 1 : b.files - a.files || b.maybe - a.maybe));
 
-  const choose = (person: Person) => (confirm ? setSame(person) : void run(() => onPerson(person)));
+  const choose = (person: Person, other = false) => (confirm ? (setSame(person), setByOther(other)) : void run(() => onPerson(person)));
 
   function submit(e: FormEvent) {
     e.preventDefault();
     if (!typed) return setError("Enter a name.");
     const known = typed === initial ? undefined : others.find((p) => p.name?.toLocaleLowerCase() === typed.toLocaleLowerCase());
+    const also = known || typed === initial ? undefined : others.find((p) => goesBy(p, typed));
     if (known) choose(known);
+    else if (also) choose(also, true);
     else if (onName) void run(() => onName(typed));
     else if (shown.length === 1) choose(shown[0]);
     else setError("Choose someone from the list.");
@@ -582,14 +682,20 @@ export function WhoDialog({
           <PersonPicture drive={drive} person={same} className="h-24 w-24" />
         </div>
         <p className="mt-3 text-pretty text-center text-sm text-muted">
-          Their photos are put together{(keeps ?? same.name) ? `, as ${keeps ?? same.name}` : ""}. To undo it later, their faces have to be
-          grouped from the start.
+          {byOther && `${same.name} also goes by ${typed}. `}
+          Their photos are put together{(keeps ?? same.name) ? `, as ${keeps ?? same.name}` : ""}, and any other name they had still finds them. To
+          undo it later, their faces have to be grouped from the start.
         </p>
         <div className="mt-4">
           <ErrorNote>{error}</ErrorNote>
         </div>
         <DialogActions>
           <Button onClick={() => setSame(null)}>Back</Button>
+          {byOther && onName && (
+            <Button disabled={busy} onClick={() => void run(() => onName(typed))}>
+              No, another {typed}
+            </Button>
+          )}
           <Button variant="primary" disabled={busy} onClick={() => void run(() => onPerson(same))}>
             Same person
           </Button>
@@ -639,7 +745,7 @@ export function WhoDialog({
                     <PersonPicture drive={drive} person={p} className="h-10 w-10" />
                     <span className="min-w-0">
                       <span className={`block truncate text-sm ${p.name ? "" : "text-muted"}`}>{p.name ?? "No name"}</span>
-                      <span className="block text-xs text-muted">{personCount(p)}</span>
+                      <span className="block truncate text-xs text-muted">{[...(wanted ? foundBy(p, wanted) : []), personCount(p)].join(" · ")}</span>
                     </span>
                   </button>
                 </li>

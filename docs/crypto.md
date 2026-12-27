@@ -152,6 +152,7 @@ around without detection:
 | What a model made of a photo or video, to search by | `tgdrive/vectors\|<node id>` |
 | A face in a photo or video: where it is, and its vector | `tgdrive/face\|<node id>\|<face id>` |
 | The name of a person in photos | `tgdrive/person\|<person id>\|name` |
+| What else that person goes by | `tgdrive/person\|<person id>\|other-names` |
 | Chunk, format 1 | `tgdrive/chunk\|<node id>\|<index: 8 bytes>\|<final: 1 byte>` |
 | Chunk segment, format 2 | `tgdrive/chunk2\|<node id>\|<index: 8 bytes>\|<final: 1 byte>\|<segment: 8 bytes>\|<last segment: 1 byte>` |
 | Snapshot | `tgdrive/snapshot` |

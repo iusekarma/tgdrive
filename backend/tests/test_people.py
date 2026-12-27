@@ -168,6 +168,47 @@ class PeopleTest(PeopleCase):
         self.assertEqual(self.names(), [])
         self.assertEqual({(f.person_id, f.by_hand) for f in self.faces(self.a) + self.faces(self.b)}, {(None, False)})
 
+    async def test_other_names(self):
+        p, d = self.people, self.drive
+        self.keep(self.a, face(), full=True)
+        anna, ben = p.create(d, "Anna"), p.create(d, "Ben")
+        p.assign(d, [self.faces(self.a)[0].id], anna)
+        others = lambda: {q.name: q.other_names for q in p.people(d, set())}
+        self.soon.reset_mock()
+        p.call_also(d, anna, [" Annie ", "@ann.lee", "annie", "", "ANNA"])
+        self.assertTrue(self.soon.called)
+        self.assertEqual(others(), {"Anna": ("Annie", "@ann.lee"), "Ben": ()})
+        self.assertEqual(p.names(d), {self.a: ["Anna", "Annie", "@ann.lee"]})
+        self.assertNotIn(b"Annie", b"".join(r[0] for r in self.store.conn.execute(
+            "SELECT other_names_enc FROM people WHERE other_names_enc IS NOT NULL")))
+        # Whoever has it as their name comes before whoever is also called that.
+        self.assertEqual((p.named(d, "ANNIE"), p.named(d, "ben"), p.named(d, "Cat")), (anna, ben, None))
+        p.call_also(d, anna, ["Annie", "Ben"])
+        self.assertEqual(p.named(d, "Ben"), ben)
+        p.rename(d, anna, "Annie")                # which isn't another name any more
+        self.assertEqual(others()["Annie"], ("Ben",))
+        # Made one, all their names find them.
+        p.call_also(d, ben, ["Benny"])
+        p.merge(d, ben, [anna])
+        self.assertEqual(others(), {"Ben": ("Benny", "Annie")})
+        nobody = p.create(d)
+        p.merge(d, nobody, [ben])
+        self.assertEqual(others(), {"Ben": ("Benny", "Annie")})
+        p.call_also(d, nobody, [])
+        self.assertEqual(others(), {"Ben": ()})
+        p.call_also(d, nobody, ["Benny"])
+        p.rename(d, nobody, None)                 # none without a name
+        self.assertEqual(p.named(d, "Benny"), None)
+        with self.assertRaises(Conflict):
+            p.call_also(d, nobody, ["Benny"])
+        p.rename(d, nobody, "Ben")
+        self.assertEqual(others(), {"Ben": ()})
+        for wrong in (["a" * 101], [str(i) for i in range(people_module.OTHER_NAMES_MAX + 1)]):
+            with self.assertRaises(Conflict):
+                p.call_also(d, nobody, wrong)
+        with self.assertRaises(NotFound):
+            p.call_also(self.other, nobody, ["x"])
+
     async def test_sure_and_maybe(self):
         p, d = self.people, self.drive
         c = await self.store.upload(d, None, "c.mp4", gen(b"x"))
@@ -487,13 +528,17 @@ class PeopleTest(PeopleCase):
         people = People(Storage(one, self.transport, chunk_size=4096))
         self.assertEqual(people.folders(self.drive), ["trip"])
         # One from before blurry faces were only maybes: its people are to be put together again.
-        one.executescript("ALTER TABLE face_drives DROP COLUMN grouped; ALTER TABLE faces DROP COLUMN merged;")
+        one.executescript("ALTER TABLE face_drives DROP COLUMN grouped; ALTER TABLE faces DROP COLUMN merged; "
+                          "ALTER TABLE people DROP COLUMN other_names_enc;")
         one.close()
         last = db.connect(path)
         self.addCleanup(last.close)
         people = People(Storage(last, self.transport, chunk_size=4096))
         self.assertTrue(people.outdated(self.drive))
         self.assertEqual(last.execute("SELECT COUNT(*) FROM faces WHERE merged").fetchone()[0], 0)
+        cat = people.create(self.drive, "Cat")
+        people.call_also(self.drive, cat, ["Kitty"])
+        self.assertEqual(people.named(self.drive, "kitty"), cat)
 
 
 if __name__ == "__main__":

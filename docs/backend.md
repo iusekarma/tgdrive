@@ -170,7 +170,7 @@ the first word, then the rest; folders before files. It returns up to
 `limit` results with their folder path, plus the total match count.
 
 `GET /drives/{name}/search/library` finds what else in the drive goes by those
-words: people who have a name (not those hidden), photo albums, and the music
+words: people who have a name (not those hidden), by it or any other name they go by, photo albums, and the music
 library's artists, albums and songs, matched as the music search is
 (`music.search`). It is apart from `search`, so files don't wait for it, and
 doesn't count what the search would find in Photos, as that opens every name in
@@ -791,7 +791,10 @@ server (`vision`), as vectors of different models can't be compared.
   file in place of what was there. A face in the same place keeps its id, so a
   look at the photo in full after one at its thumbnail doesn't lose what was said of it;
   one only grouped is grouped afresh, as it is seen better now. `merge()` makes the clear
-  faces theirs by hand, and the blurry ones stay as maybes (`merged`).
+  faces theirs by hand, and the blurry ones stay as maybes (`merged`). The names of
+  whoever is merged become other names of the one they are now. Someone with a name can
+  have others (`call_also()`): searches and `named()` find them by those, and only the
+  name itself is shown for them.
   One someone knew stays even if it isn't found again. `assign()` and `reject()`
   are what someone says of a face, `unsay()` takes it back to a maybe, `group()` what grouping makes of it, which
   never changes the former. `sharpen_cover()` reads the photo a chosen cover is in, only then, and

@@ -55,6 +55,8 @@ ACROSS = 8
 #: How much around a face is cut out with it, as a share of its longer side.
 AROUND = 0.3
 NAME_MAX = 100
+#: The most names someone can go by besides their own.
+OTHER_NAMES_MAX = 50
 #: The side of the picture someone is shown by, if it was cut from the photo itself.
 COVER = 512
 #: How many of someone's faces are looked at for the one to show them by.
@@ -68,6 +70,10 @@ _CLEAR = "(full OR by_hand)"
 #: Whether someone said something of a person, a row `p` of `people`.
 _KEPT = ("(p.name_enc IS NOT NULL OR p.hidden OR p.cover_face_id IS NOT NULL "
          "OR EXISTS (SELECT 1 FROM faces k WHERE k.person_id = p.id AND (k.by_hand OR k.merged)))")
+
+
+def _tidied(name: str) -> str:
+    return " ".join(name.split())
 
 
 def model_version() -> str:
@@ -124,6 +130,8 @@ class Scan:
 class Person:
     id: str
     name: str | None
+    #: What else they go by (a pet name, a handle), to be found by. Only `name` is shown for them.
+    other_names: tuple[str, ...]
     hidden: bool
     #: The face chosen to show them by; None if none was.
     cover: str | None
@@ -485,6 +493,31 @@ class People:
             log.error("the name of person %s failed its integrity check", row["id"])
             return None
 
+    def _other_names(self, drive: Drive, row: sqlite3.Row) -> list[str]:
+        if row["other_names_enc"] is None:
+            return []
+        try:
+            return json.loads(drive.keys.open_other_names(row["id"], row["other_names_enc"]))
+        except crypto.BadKey:
+            log.error("the other names of person %s failed their integrity check", row["id"])
+            return []
+
+    def _all_names(self, drive: Drive, row: sqlite3.Row) -> list[str]:
+        """Their name, if they have one, then what else they go by."""
+        name = self._name(drive, row)
+        return ([] if name is None else [name]) + self._other_names(drive, row)
+
+    def _set_other_names(self, drive: Drive, person_id: str, name: str | None, others: Iterable[str]) -> None:
+        """Each once, in any case, and not `name` itself. For within a transaction."""
+        once: dict[str, str] = {}
+        for other in map(_tidied, others):
+            once.setdefault(other.casefold(), other)
+        once.pop("", None)
+        once.pop((name or "").casefold(), None)
+        kept = list(once.values())[:OTHER_NAMES_MAX]
+        self.conn.execute("UPDATE people SET other_names_enc = ? WHERE id = ?",
+                          (drive.keys.seal_other_names(person_id, json.dumps(kept).encode()) if kept else None, person_id))
+
     def people(self, drive: Drive, among: Collection[str]) -> list[Person]:
         """Everyone in the files `among` (the photos and videos not in the
         trash), those in the most first. Someone with a name is there even if
@@ -508,7 +541,8 @@ class People:
             person_id = row["id"]
             if person_id in seen or row["name_enc"] is not None:
                 files = len(sure.get(person_id, ()))
-                out.append(Person(person_id, self._name(drive, row), bool(row["hidden"]), row["cover_face_id"],
+                out.append(Person(person_id, self._name(drive, row), tuple(self._other_names(drive, row)),
+                                  bool(row["hidden"]), row["cover_face_id"],
                                   counts.get(person_id, 0), files, len(seen.get(person_id, ())) - files, person_id in sharp,
                                   person_id in established))
         return sorted(out, key=lambda p: (-p.files, -p.maybe))
@@ -601,14 +635,14 @@ class People:
             f"SELECT DISTINCT node_id FROM faces WHERE person_id = ? {only}", (person_id,))}
 
     def names(self, drive: Drive) -> dict[str, list[str]]:
-        """The names of the people in each file, those hidden, and those only maybe in it, left out."""
+        """All the names of the people in each file, those hidden, and those only maybe in it, left out."""
         out: dict[str, list[str]] = {}
         for row in self.conn.execute("SELECT * FROM people WHERE drive_id = ? AND name_enc IS NOT NULL AND NOT hidden",
                                      (drive.id,)).fetchall():
-            name = self._name(drive, row)
-            if name is not None:
+            names = self._all_names(drive, row)
+            if names:
                 for node_id in self.files_of(drive, row["id"]):
-                    out.setdefault(node_id, []).append(name)
+                    out.setdefault(node_id, []).extend(names)
         return out
 
     def in_file(self, drive: Drive, node_id: str) -> list[dict]:
@@ -658,13 +692,29 @@ class People:
         return person_id
 
     def rename(self, drive: Drive, person_id: str, name: str | None) -> None:
-        self._person(drive, person_id)
-        name = " ".join((name or "").split())
+        """Without a name, what else they went by goes too."""
+        row = self._person(drive, person_id)
+        name = _tidied(name or "")
         if len(name) > NAME_MAX:
             raise Conflict(f"a name can be at most {NAME_MAX} characters long")
         with self.conn:
             self.conn.execute("UPDATE people SET name_enc = ? WHERE id = ?",
                               (drive.keys.seal_person(person_id, name) if name else None, person_id))
+            self._set_other_names(drive, person_id, name, self._other_names(drive, row) if name else ())
+        self._said(drive)
+
+    def call_also(self, drive: Drive, person_id: str, others: Collection[str]) -> None:
+        """What else they go by, in place of what there was: to be found by, for someone with a name."""
+        row = self._person(drive, person_id)
+        others = [_tidied(o) for o in others]
+        if any(others) and row["name_enc"] is None:
+            raise Conflict("someone needs a name before they can have others")
+        if len(others) > OTHER_NAMES_MAX:
+            raise Conflict(f"someone can have at most {OTHER_NAMES_MAX} other names")
+        if any(len(o) > NAME_MAX for o in others):
+            raise Conflict(f"a name can be at most {NAME_MAX} characters long")
+        with self.conn:
+            self._set_other_names(drive, person_id, self._name(drive, row), others)
         self._said(drive)
 
     def hide(self, drive: Drive, person_id: str, hidden: bool) -> None:
@@ -733,20 +783,25 @@ class People:
         return done
 
     def named(self, drive: Drive, name: str) -> str | None:
-        """Who goes by this name already, in any case."""
-        wanted = " ".join(name.split()).casefold()
+        """Who goes by this name already, in any case: whoever has it as
+        their name, before anyone it is another name of."""
+        wanted, also = _tidied(name).casefold(), None
         for row in self.conn.execute("SELECT * FROM people WHERE drive_id = ? AND name_enc IS NOT NULL "
                                      "ORDER BY created_at, id", (drive.id,)).fetchall():
             if (self._name(drive, row) or "").casefold() == wanted:
                 return row["id"]
-        return None
+            if also is None and wanted in map(str.casefold, self._other_names(drive, row)):
+                also = row["id"]
+        return also
 
     def merge(self, drive: Drive, person_id: str, others: Collection[str]) -> None:
         """They are all one person: `person_id`, who keeps their name, or
-        gets the first of the others' if they have none."""
+        gets the first of the others' if they have none. The other names any
+        of them had find them from now on."""
         into = self._person(drive, person_id)
         rows = [self._person(drive, other) for other in dict.fromkeys(others) if other != person_id]
         name = self._name(drive, into) or next(filter(None, (self._name(drive, r) for r in rows)), None)
+        names = [n for r in (into, *rows) for n in self._all_names(drive, r)]
         with self.conn:
             for r in rows:
                 # Said by hand from now on, so that grouping doesn't part them again. That was said
@@ -762,6 +817,7 @@ class People:
             if name is not None:
                 self.conn.execute("UPDATE people SET name_enc = ? WHERE id = ?",
                                   (drive.keys.seal_person(person_id, name), person_id))
+                self._set_other_names(drive, person_id, name, names)
         self._said(drive)
 
     def delete(self, drive: Drive, person_id: str) -> None:

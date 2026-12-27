@@ -222,6 +222,9 @@ class FindingTest(unittest.TestCase):
         self.assertEqual(people()[0]["name"], "Annabel Lee")
         self.assertEqual((shown(q="ann"), shown(q="lee red1"), shown(q="ann green")), (set(red), {red[1]}, set()))
         self.assertEqual(shown(q="anabel", fuzzy=True), set(red))
+        did(self.c.patch(f"{DRIVE}/people/{ben['id']}", json={"other_names": ["Benny"]}), 409)   # no name yet
+        did(self.c.patch(f"{DRIVE}/people/{ann['id']}", json={"other_names": ["Bunny"]}))
+        self.assertEqual((shown(q="bunny"), shown(q="bunny red1"), shown(q="lee")), (set(red), {red[1]}, set(red)))
         did(self.c.patch(f"{DRIVE}/people/{ann['id']}", json={"hidden": True}))
         self.assertEqual((people()[0]["hidden"], shown(q="ann")), (True, set()))
         did(self.c.patch(f"{DRIVE}/people/{ann['id']}", json={"hidden": False}))
@@ -291,6 +294,16 @@ class FindingTest(unittest.TestCase):
         empty = folder("empty")
         self.assertEqual((people(), people(folder=trip), people(folder=day), people(folder=empty)), ([(4, True)], [(4, True)], [(3, True)], []))
         self.assertEqual((theirs(within=trip), theirs(within=day), theirs(within=empty)), ({in_, deep, new_in, new}, {deep, new_in, new}, set()))
+        # The folders they are in, by their photos right in each; not those hidden from Photos.
+        in_folders = lambda **q: {f["id"]: f["count"] for f in self.c.get(f"{DRIVE}/gallery/folders", params=q).json()["folders"]}
+        theirs_in = in_folders(person=who["id"])
+        self.assertEqual((set(theirs_in), sum(theirs_in.values())), ({trip, day}, 4))
+        for f, count in theirs_in.items():
+            self.assertEqual(len(theirs(folder=f)), count)
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [day]})
+        self.assertEqual(set(in_folders(person=who["id"])), {trip})
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": []})
+        self.assertEqual(self.c.get(f"{DRIVE}/gallery/folders", params={"person": "nope"}).status_code, 404)
         self.assertEqual(self.c.get(f"{DRIVE}/people", params={"folder": day, "order": "alike"}).json()["people"][0]["maybe"], 2)
         self.assertEqual(self.c.get(f"{DRIVE}/people").json()["people"][0]["cover"], who["cover"])   # not a folder's
         library = lambda **q: self.c.get(f"{DRIVE}/search/library", params=q).json()
@@ -299,6 +312,13 @@ class FindingTest(unittest.TestCase):
         got = library(q="ANN")
         self.assertEqual([(p["id"], p["name"], p["cover"]) for p in got["people"]], [(who["id"], "Ann", who["cover"])])
         self.assertEqual((got["totals"]["people"], got["photos"]), (1, True))
+        # And by what else they go by.
+        r = self.c.patch(f"{DRIVE}/people/{who['id']}", json={"other_names": ["Bunny", "@lee_a"]})
+        self.assertEqual(r.status_code, 204, r.text)
+        for q in ("bunny", "lee_a", "ann bunny"):
+            self.assertEqual([(p["name"], p["other_names"]) for p in library(q=q)["people"]], [("Ann", ["Bunny", "@lee_a"])])
+        self.assertEqual(library(q="buny", fuzzy=True)["totals"]["people"], 1)
+        self.assertEqual(self.c.patch(f"{DRIVE}/people/{who['id']}", json={"other_names": ["a" * 101]}).status_code, 422)
         self.c.patch(f"{DRIVE}/people/{who['id']}", json={"hidden": True})
         self.assertEqual(library(q="ann")["people"], [])
         self.c.patch(f"{DRIVE}/people/{who['id']}", json={"hidden": False})

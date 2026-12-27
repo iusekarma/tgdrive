@@ -267,12 +267,14 @@ class Gallery:
             raise StorageError("not a folder")
         return folder_id
 
-    def folders(self, drive: Drive) -> list[dict]:
+    def folders(self, drive: Drive, only: Collection[str] | None = None) -> list[dict]:
         """Every folder with photos or videos right in it, its newest first,
         with how many and its newest's id (the cover). Hidden ones are
-        included, marked, for the page to show apart."""
+        included, marked, for the page to show apart. With `only`, as if there
+        were none but these, and hidden folders left out, as on the timeline."""
         found: dict[str | None, dict] = {}
-        for item in self.items(drive):   # newest first, so a folder's first is its cover
+        items = self.items(drive) if only is None else self.select(drive, only=only)
+        for item in items:   # newest first, so a folder's first is its cover
             folder = found.get(item.parent_id)
             if folder is None:
                 folder = found[item.parent_id] = {"id": item.parent_id or ROOT, "count": 0, "cover": item.id,

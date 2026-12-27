@@ -45,6 +45,8 @@ export default function App() {
                 <Route path="/d/:drive/photos/people" element={<PeoplePage />} />
                 <Route path="/d/:drive/photos/folders/:folderId/people" element={<PeoplePage />} />
                 <Route path="/d/:drive/photos/people/:personId" element={<GalleryPage view="person" />} />
+                <Route path="/d/:drive/photos/people/:personId/folders" element={<GalleryPage view="personFolders" />} />
+                <Route path="/d/:drive/photos/people/:personId/folders/:folderId" element={<GalleryPage view="personFolder" />} />
                 <Route path="/d/:drive/photos/folders/:folderId/people/:personId" element={<GalleryPage view="person" />} />
                 <Route path="/d/:drive/photos/albums" element={<GalleryPage view="albums" />} />
                 <Route path="/d/:drive/photos/albums/:albumId" element={<GalleryPage view="album" />} />

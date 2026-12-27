@@ -85,6 +85,9 @@ export const photoFoldersUrl = (drive: string) => `${photosUrl(drive)}/folders`;
 export const peopleUrl = (drive: string, folderId?: string | null) =>
   `${folderId ? photoFolderUrl(drive, folderId) : photosUrl(drive)}/people`;
 export const personUrl = (drive: string, id: string, folderId?: string | null) => `${peopleUrl(drive, folderId)}/${id}`;
+/** The folders someone is in, or their photos right in one of them ("root": the top of the drive). */
+export const personFoldersUrl = (drive: string, id: string, folderId?: string) =>
+  `${personUrl(drive, id)}/folders${folderId ? `/${folderId}` : ""}`;
 /** "root" is the top of the drive. */
 export const photoFolderUrl = (drive: string, id: string) => `${photoFoldersUrl(drive)}/${id}`;
 

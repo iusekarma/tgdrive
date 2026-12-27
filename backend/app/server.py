@@ -62,7 +62,7 @@ from .vision.client import Worker, WorkerError
 from .vision.faces import FaceReader
 from .vision.finding import FaceFinder
 from .vision.models import FACES, Models
-from .vision.people import People, Person
+from .vision.people import OTHER_NAMES_MAX, People, Person
 from .vision.search import VisionSearch
 from .webdav import router as webdav_router
 from .zipstream import Member, ZipStream
@@ -366,10 +366,12 @@ class DriveFaces(BaseModel):
 
 
 class PersonUpdate(BaseModel):
-    """`name` null (or blank) takes the name off; `cover` is one of their
+    """`name` null (or blank) takes the name off, and the others with it; `other_names`,
+    in place of those there were, only find them; `cover` is one of their
     faces' ids, null for the server to pick one."""
     model_config = {"extra": "forbid"}
     name: str | None = Field(None, max_length=100)
+    other_names: list[Annotated[str, Field(max_length=100)]] | None = Field(None, max_length=OTHER_NAMES_MAX)
     hidden: bool | None = None
     cover: str | None = None
 
@@ -1032,7 +1034,7 @@ async def search_library(request: Request, q: Annotated[str, Query(max_length=20
                          drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery),
                          faces: FaceFinder = Depends(get_faces)):
     """What else in the drive goes by the words of `q`, besides files and
-    folders: people (named, not hidden, and in some photo, or maybe in one), photo albums, and
+    folders: people (named, not hidden, and in some photo, or maybe in one), by any of their names, photo albums, and
     the music library's artists, albums and songs. Up to `limit` of each;
     `totals` counts them all. `photos`: whether there are any to search in
     the gallery; counting those that match would mean opening every name in
@@ -1041,7 +1043,7 @@ async def search_library(request: Request, q: Annotated[str, Query(max_length=20
         raise HTTPException(422, "nothing to search for")
     among = _shown(gallery, drive)
     named = music.search([p for p in faces.people.people(drive, among) if p.name and (p.files or p.maybe) and not p.hidden],
-                         q, lambda p: (p.name,), fuzzy)
+                         q, lambda p: (p.name, *p.other_names), fuzzy)
     # Picking a face to show someone by can mean opening several, so only for those shown.
     covers = {}
     if named:
@@ -1338,7 +1340,7 @@ async def make_previews_for_faces(request: Request, drive: Drive = Depends(unloc
 
 
 def _person_json(p: Person, cover: str | None) -> dict:
-    return {"id": p.id, "name": p.name, "hidden": p.hidden, "files": p.files, "maybe": p.maybe, "sure": p.sure,
+    return {"id": p.id, "name": p.name, "other_names": p.other_names, "hidden": p.hidden, "files": p.files, "maybe": p.maybe, "sure": p.sure,
             "cover": cover, "chosen": p.cover is not None, "sharp": p.sharp and cover == p.cover}
 
 
@@ -1353,7 +1355,7 @@ async def list_people(order: Literal["files", "alike"] = "files", folder: str | 
                       drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces),
                       gallery: Gallery = Depends(get_gallery)):
     """Everyone in the drive's photos and videos (folders hidden from the
-    gallery left out), those in the most first: `name` (null: none given),
+    gallery left out), those in the most first: `name` (null: none given), `other_names` they are found by too,
     `hidden`, how many `files` they are in, how many more they are `maybe` in (only blurry
     faces there, from thumbnails and videos), and `cover`, the id of a face to show them by.
     `chosen`: someone chose a face to show them by, and `sharp`: it has a larger picture too (?sharp=true).
@@ -1385,6 +1387,8 @@ async def update_person(person_id: str, body: PersonUpdate, drive: Drive = Depen
     """Changes what is given. Someone with a name is never made one with another who has one."""
     if "name" in body.model_fields_set:
         faces.people.rename(drive, person_id, body.name)
+    if body.other_names is not None:
+        faces.people.call_also(drive, person_id, body.other_names)
     if body.hidden is not None:
         faces.people.hide(drive, person_id, body.hidden)
     if "cover" in body.model_fields_set:
@@ -1415,7 +1419,8 @@ async def forget_person(person_id: str, drive: Drive = Depends(unlocked_drive), 
 @router.post("/drives/{name}/people/{person_id}/merge", status_code=204)
 async def merge_people(person_id: str, body: PeopleIds, drive: Drive = Depends(unlocked_drive),
                        faces: FaceFinder = Depends(get_faces)):
-    """`ids` are the same person as this one, whose name stays (or who gets theirs, if without)."""
+    """`ids` are the same person as this one, whose name stays (or who gets theirs, if without).
+    Any other name one of them had stays as one of `other_names`."""
     faces.people.merge(drive, person_id, body.ids)
     faces.corrected(drive)
     return Response(status_code=204)
@@ -1455,7 +1460,7 @@ async def face_picture(face_id: str, sharp: bool = False, drive: Drive = Depends
 
 @router.post("/drives/{name}/faces/assign")
 async def assign_faces(body: FacesAssign, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
-    """Says whose these faces are, which grouping then keeps to. A `name` someone has already is theirs.
+    """Says whose these faces are, which grouping then keeps to. A `name` someone goes by already is theirs.
     Answers with the person's id."""
     if body.person is not None and body.name is not None:
         raise HTTPException(422, "either a person or a name")
@@ -1540,11 +1545,14 @@ async def make_missing_previews(request: Request, drive: Drive = Depends(unlocke
 
 
 @router.get("/drives/{name}/gallery/folders")
-async def gallery_folders(drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+async def gallery_folders(person: str | None = None, drive: Drive = Depends(unlocked_drive),
+                          gallery: Gallery = Depends(get_gallery), faces: FaceFinder = Depends(get_faces)):
     """Every folder with photos or videos right in it, the newest first: its
     id ("root" for the top of the drive), name, the folders it is in, how
-    many, its newest's id (`cover`) and whether it is hidden from the gallery."""
-    return {"folders": gallery.folders(drive)}
+    many, its newest's id (`cover`) and whether it is hidden from the gallery.
+    With `person`, only those with photos or videos they are in (as in /gallery), by
+    these alone; those hidden are left out."""
+    return {"folders": gallery.folders(drive, None if person is None else faces.people.files_of(drive, person))}
 
 
 @router.get("/drives/{name}/gallery/hidden")
