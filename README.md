@@ -595,6 +595,9 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · PUT · DELETE | `/api/drives/{name}/files/{id}/thumbnail` | Get, upload, or forget (to make a new one) a 320px WebP thumbnail |
 | POST | `/api/drives/{name}/files/{id}/thumbnail/failed` | A browser found that none can be made of the file: runs over many files leave it out |
 | GET | `/api/drives/{name}/files/{id}/preview` | A HEIC/HEIF image (up to 50 MB) converted to JPEG for viewing |
+| POST | `/api/drives/{name}/files/{id}/frames` | Before a browser makes a video's preview: which of its frames to send larger too, for faces and searching by content (`levels`, 0 for none; `side`, in pixels) |
+| PUT | `/api/drives/{name}/files/{id}/frames/{level}/{m}?at=SECONDS` | One of them, as any image; it is looked at and never stored. After a 503 (no room) or 409 (not expected), send no more |
+| POST | `/api/drives/{name}/files/{id}/frames/done` | All were sent: what was seen in them is kept |
 | POST | `/api/drives/{name}/sheets/claim` | A browser is still to make these new videos' preview sheets (`ids`): the server leaves them to it for three more minutes |
 | POST | `/api/drives/{name}/sheets/make` | The same as below for many videos (`ids`, `levels`, `exact`), as one group of tasks; those that failed before are left out unless `again` |
 | POST · GET · DELETE | `/api/drives/{name}/files/{id}/sheets/make` | With `TGDRIVE_FFMPEG`: have the server make a video's preview sheets (up to `levels`, `exact` frames or keyframes) / how that is going (`state`, `progress`, `info`) / stop it |

@@ -22,7 +22,7 @@ from app.config import Config
 from app.server import create_app
 from app.transport.local import LocalTransport
 from app.vision import faces as faces_module
-from app.vision import finding
+from app.vision import finding, sharp
 from app.vision.client import WorkerError
 from app.vision.faces import CUT, Face, FaceReader
 from app.vision.models import Models
@@ -192,6 +192,182 @@ class FindingTest(unittest.TestCase):
         drive = self.finder.rough.jobs[next(iter(self.finder.rough.jobs))].drive
         self.assertEqual(sorted(f.moment for f in self.finder.people.of_file(drive, video)), [350.0, 620.0])
         self.assertEqual((self.status()["unframed"], self.status()["missing"]), (0, 0))
+
+    # --- larger frames, sent while a preview is made ---
+
+    def begin(self, video):
+        r = self.c.post(f"{DRIVE}/files/{video}/frames")
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def frame(self, video, level, m, at, data, status=204):
+        r = self.c.put(f"{DRIVE}/files/{video}/frames/{level}/{m}", params={"at": at}, content=data)
+        self.assertEqual(r.status_code, status, r.text)
+
+    def frames_done(self, video, status=202):
+        self.assertEqual(self.c.post(f"{DRIVE}/files/{video}/frames/done").status_code, status)
+
+    def preview(self, video, colours=("green",) * 8):
+        self.c.put(f"{DRIVE}/files/{video}/sheets/0/0", content=sheet(colours))
+        self.c.put(f"{DRIVE}/files/{video}/info", json={"sheets": {"base": 8, "levels": 1, "span": 16.0, "w": 64, "h": 36}})
+
+    def nothing_waits(self):
+        s = self.c.app.state.sharp
+        self.assertEqual((s._bytes, len(s._queue), s._videos), (0, 0, {}))
+
+    def test_larger_frames_of_a_video(self):
+        self.turn_on()
+        video = self.upload("clip.mp4", b"not really a video")
+        self.assertEqual(self.begin(video), {"levels": 3, "side": 1280})
+        self.preview(video)   # which is left alone meanwhile
+        big = (1280, 720)
+        self.frame(video, 0, 0, 0.5, picture("black", big))
+        self.frame(video, 0, 1, 2.0, picture("red", (300, 200)))    # small, and then larger
+        self.frame(video, 0, 2, 4.0, picture("red", big))
+        self.frame(video, 0, 2, 4.0, picture("red", big))           # sent again
+        self.frame(video, 0, 3, 6.0, b"garbage")
+        self.frame(video, 1, 0, 1.0, picture("blue", (300, 200)))   # too small to be sure of
+        time.sleep(0.3)
+        self.assertEqual(self.rows(video), (None, 0))               # nothing is kept until all came
+        self.frames_done(video)
+        self.wait(lambda: self.rows(video) == ((1, 4, 1), 2))
+        self.wait(lambda: not self.c.app.state.sharp._videos)
+        self.settled()
+        self.assertEqual(sorted(self.looks), [("black", False), ("blue", False), ("red", False), ("red", False)])
+        conn = self.c.app.state.store.conn
+        self.assertEqual(sorted(r[0] for r in conn.execute("SELECT full FROM faces")), [0, 1])
+        faces = self.c.get(f"{DRIVE}/files/{video}/faces").json()["faces"]
+        self.assertEqual({(f["moment"], f["seen"]) for f in faces}, {(4.0, "video"), (1.0, "video")})
+        self.assertEqual(self.begin(video), {"levels": 0, "side": 0})   # it was done
+        self.frame(video, 0, 0, 0.5, picture("red"), 409)
+        self.nothing_waits()
+
+    def test_larger_frames_of_a_preview_made_here(self):
+        """All that are looked at are made, however few levels are asked for."""
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is not installed")
+        self.stop()
+        self.start(ffmpeg="on")
+        self.c.post("/api/vault/unlock", json={"password": "master-pw"})
+        path = os.path.join(self.tmp.name, "clip.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:size=640x360:rate=1:duration=600",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-g", "5", path], check=True)
+        with open(path, "rb") as f:
+            data = f.read()
+        there = self.upload("there.mp4", data)   # before it was turned on
+        self.turn_on()
+        info = lambda video: self.c.get(f"{DRIVE}/files/{video}/info").json()["sheets"]
+        make = lambda video: self.c.post(f"{DRIVE}/files/{video}/sheets/make", json={"levels": 1})
+        make(there)
+        self.wait(lambda: self.rows(there) == ((1, 64, 1), 1), 40)
+        self.assertEqual((info(there)["levels"], info(there)["w"], info(there)["h"]), (3, 240, 135))
+        self.settled()
+        self.assertEqual(set(self.looks), {("red", False)})
+        self.assertEqual(self.c.get(f"{DRIVE}/files/{there}/faces").json()["faces"][0]["seen"], "video")
+        with Image.open(io.BytesIO(self.c.get(f"{DRIVE}/files/{there}/sheets/0/0").content)) as im:
+            self.assertEqual(im.size, (4 * 240, 4 * 135))
+        self.nothing_waits()
+
+        # It breaks off halfway: what there is of the preview is looked at.
+        from app.videosheets import FFmpeg, FFmpegError
+        frame, taken = FFmpeg.frame, []
+
+        async def some(ffmpeg, url, at, w, h, exact):
+            taken.append(w)
+            if len(taken) > 25:
+                raise FFmpegError("no frame there")
+            return await frame(ffmpeg, url, at, w, h, exact)
+        with mock.patch.object(FFmpeg, "frame", some):
+            other = self.upload("other.mp4", data)
+            make(other)
+            self.wait(lambda: self.rows(other) == ((0, 16, 1), 1), 30)
+        self.assertEqual(info(other)["levels"], 1)
+        self.nothing_waits()
+        # Going on from a preview there is, no larger ones are taken.
+        taken.clear()
+        with mock.patch.object(FFmpeg, "frame", lambda f, url, at, w, h, exact: taken.append(w) or frame(f, url, at, w, h, exact)):
+            self.c.post(f"{DRIVE}/files/{other}/sheets/make", json={"levels": 2})
+            self.wait(lambda: info(other)["levels"] == 2, 30)
+        self.assertEqual(set(taken), {240})
+
+    def test_when_larger_frames_are_wanted(self):
+        video, none = self.upload("clip.mp4", b"not really a video"), {"levels": 0, "side": 0}
+        self.assertEqual(self.begin(video), none)
+        self.turn_on()
+        self.assertEqual(self.begin(self.upload("a.png", picture("red"))), none)
+        self.assertEqual(self.c.post(f"{DRIVE}/files/nothing/frames").status_code, 404)
+        self.c.patch(f"{DRIVE}/faces", json={"auto": False})
+        self.assertEqual(self.begin(video), none)
+        self.c.patch(f"{DRIVE}/faces", json={"auto": True})
+        folder = self.c.post(f"{DRIVE}/folders", json={"name": "Trip"}).json()["id"]
+        inside = self.upload("in.mp4", b"not really a video", folder)
+        self.c.put(f"{DRIVE}/faces", json={"enabled": True, "full": False, "folders": [folder]})
+        self.assertEqual(self.begin(video), none)
+        self.assertEqual(self.begin(inside)["levels"], 3)
+        for level, m in ((3, 0), (0, 16), (2, 32)):
+            self.frame(inside, level, m, 1, picture("red"), 409)
+        self.assertEqual(self.c.put(f"{DRIVE}/files/{inside}/frames/0/0", params={"at": "nan"}, content=b"x").status_code, 422)
+        self.frame(inside, 0, 0, 1, b"x" * (4 * 1024 * 1024 + 1), 413)
+        with mock.patch.object(Models, "installed", lambda models, model_id: False):
+            self.assertEqual(self.begin(inside), none)
+
+    def test_larger_frames_given_up(self):
+        """Whatever goes wrong, the preview is looked at instead."""
+        self.turn_on()
+
+        def started(name):
+            video = self.upload(name, b"not really a video")
+            self.assertEqual(self.begin(video)["levels"], 3)
+            self.preview(video)
+            return video
+
+        def looked_at_roughly(video):
+            self.wait(lambda: self.rows(video) == ((0, 8, 1), 1))
+            self.nothing_waits()
+        big = picture("red", (1280, 720))
+        with self.subTest("no more came"), mock.patch.object(sharp, "PATIENCE", 0.3):
+            video = started("a.mp4")
+            self.frame(video, 0, 0, 1, big)
+            looked_at_roughly(video)
+            self.frames_done(video, 409)
+        with self.subTest("no room"):
+            video = started("b.mp4")
+            with mock.patch.object(sharp, "WAITING_MAX", 10):
+                self.frame(video, 0, 0, 1, big, 503)
+            self.frame(video, 0, 1, 1, big, 409)
+            looked_at_roughly(video)
+        with self.subTest("no frame could be read"):
+            video = started("c.mp4")
+            self.frame(video, 0, 0, 1, b"garbage")
+            self.frames_done(video)
+            looked_at_roughly(video)
+        with self.subTest("the model stopped"):
+            video = started("d.mp4")
+            self.wrong = WorkerError("no memory")
+            self.frame(video, 0, 0, 1, big)
+            self.wait(lambda: not self.c.app.state.sharp._videos)
+            self.wrong = None
+            self.assertLess(self.c.post(f"{DRIVE}/faces/look").status_code, 300)
+            looked_at_roughly(video)
+        with self.subTest("the server stopped"):
+            video = started("e.mp4")
+            self.frame(video, 0, 0, 1, big)
+            self.stop()
+            self.start()
+            self.c.post("/api/vault/unlock", json={"password": "master-pw"})
+            self.settled()
+            looked_at_roughly(video)
+        with self.subTest("it was deleted, or all turned off"):
+            self.slow = 0.2
+            gone, off = started("f.mp4"), started("g.mp4")
+            for video in (gone, off):
+                self.frame(video, 0, 0, 1, big)
+            self.c.request("DELETE", f"{DRIVE}/nodes/{gone}")
+            self.frames_done(gone)
+            self.c.put(f"{DRIVE}/faces", json={"enabled": False})
+            self.wait(lambda: not self.c.app.state.sharp._videos and not self.c.app.state.sharp._bytes)
+            self.assertEqual((self.rows(gone), self.rows(off)), ((None, 0), (None, 0)))
+            self.nothing_waits()
 
     def test_a_video_nothing_can_be_read_of(self):
         self.turn_on()

@@ -87,6 +87,9 @@ class Found:
     face: Face
     #: Where in a video it is, in seconds; None in a photo or thumbnail.
     moment: float | None = None
+    #: Whether it says who someone is (KnownFace.full), where that differs
+    #: from face to face; None: as the look at the file was.
+    full: bool | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -95,7 +98,7 @@ class KnownFace:
     node_id: str
     person_id: str | None
     by_hand: bool
-    #: Found in the photo itself, not only its thumbnail.
+    #: Found in the photo itself, not only its thumbnail, or large and sure in a larger frame of a video.
     full: bool
     box: tuple[float, float, float, float]
     side: float
@@ -115,7 +118,7 @@ class KnownFace:
 
     @property
     def seen(self) -> str:
-        return "photo" if self.full else "thumbnail" if self.moment is None else "video"
+        return "video" if self.moment is not None else "photo" if self.full else "thumbnail"
 
 
 @dataclass(frozen=True)
@@ -335,6 +338,7 @@ class People:
             return False
         key = drive.keys.unwrap_file_key(node_id, node["wrapped_key"])
         found = found[:KEPT]
+        clear = [full if f.full is None else f.full for f in found]
         old = {f.id: f for f in self.of_file(drive, node_id)}
         # Which face is which, the pairs that fit best first.
         pairs = sorted(((_shared(f.face.box, k.box), i, k.id) for i, f in enumerate(found) for k in old.values()
@@ -351,7 +355,7 @@ class People:
                 self.conn.execute(
                     "INSERT INTO faces (id, node_id, full, face_enc) VALUES (?, ?, ?, ?) "
                     "ON CONFLICT (id) DO UPDATE SET full = excluded.full, face_enc = excluded.face_enc",
-                    (face_id, node_id, int(full), blob))
+                    (face_id, node_id, int(clear[i]), blob))
             for f in gone:
                 if f.by_hand:   # someone knew it, so it stays; its picture may not
                     face = Face(f.box, f.side, f.sure, f.vector)
@@ -367,7 +371,7 @@ class People:
             # Seen better now, a face may turn out to be someone else's: it is grouped
             # afresh. The last one of a person someone said something of stays, or
             # there would be nothing left to know them by.
-            better = [face_id for face_id in same.values() if full and not old[face_id].full
+            better = [face_id for i, face_id in same.items() if clear[i] and not old[face_id].full
                       and not old[face_id].by_hand and not old[face_id].merged and old[face_id].person_id is not None]
             for face_id in better:
                 self.conn.execute(

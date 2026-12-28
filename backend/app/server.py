@@ -61,6 +61,7 @@ from .videosheets import FIRST_LEVELS, FFmpeg, ServerSheets, clear_local
 from .vision.client import Worker, WorkerError
 from .vision.faces import FaceReader
 from .vision.finding import FaceFinder
+from .vision.sharp import SharpFrames
 from .vision.models import FACES, Models
 from .vision.people import OTHER_NAMES_MAX, People, Person
 from .vision.search import VisionSearch
@@ -2446,6 +2447,8 @@ async def put_file_info(node_id: str, body: FileInfo, request: Request, drive: D
     """Merges the fields sent into the file's details and returns them all."""
     info = store.set_info(drive, node_id, body.model_dump(exclude_none=True))
     if body.sheets is not None:
+        if request.app.state.server_sheets is not None and body.sheets.levels > 0:
+            request.app.state.server_sheets.made(drive, node_id)
         _look_at_new(request.app, drive)
     return info
 
@@ -2517,6 +2520,42 @@ async def put_sheet(node_id: str, level: SheetLevel, part: SheetPart, request: R
             raise HTTPException(413, "preview sheet is too large")
     await store.set_sheet(drive, node_id, level, part, bytes(data))
     return Response(status_code=204)
+
+
+async def get_sharp(request: Request) -> SharpFrames:
+    return request.app.state.sharp
+
+
+@router.post("/drives/{name}/files/{node_id}/frames")
+async def begin_frames(node_id: str, drive: Drive = Depends(unlocked_drive), sharp: SharpFrames = Depends(get_sharp)):
+    """For a browser about to make a video's preview: which of its frames to
+    send larger too, to find faces and search by content with. Those of the
+    first `levels` levels (0: none), at most `side` pixels on their longest side, never enlarged."""
+    return sharp.begin(drive, node_id)
+
+
+@router.put("/drives/{name}/files/{node_id}/frames/{level}/{m}", status_code=204)
+async def put_frame(node_id: str, level: SheetLevel, m: Annotated[int, Path(ge=0)], request: Request,
+                    at: float = Query(ge=0, allow_inf_nan=False), drive: Drive = Depends(unlocked_drive),
+                    sharp: SharpFrames = Depends(get_sharp)):
+    """The body is frame `m` of a level, as any image; `at` is its place in the
+    video by the preview's plan, in seconds. It is looked at and never
+    stored. 503: there is no room, and 409: none are expected (any more). Send no more of this video after either."""
+    data = bytearray()
+    async for piece in request.stream():
+        data += piece
+        if len(data) > thumbs.UPLOAD_MAX:
+            raise HTTPException(413, "frame is too large")
+    if not sharp.add(drive, node_id, level, m, at, bytes(data)):
+        raise HTTPException(503, "too many frames are waiting")
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/files/{node_id}/frames/done", status_code=202)
+async def end_frames(node_id: str, drive: Drive = Depends(unlocked_drive), sharp: SharpFrames = Depends(get_sharp)):
+    """All the frames were sent. Without this they count for nothing, and the preview is looked at."""
+    sharp.done(drive, node_id)
+    return Response(status_code=202)
 
 
 @router.delete("/drives/{name}/files/{node_id}/sheets", status_code=204)
@@ -3832,6 +3871,7 @@ async def lifespan(app: FastAPI):
         store, app.state.gallery,
         FaceReader(Models(cfg.model_dir, catalogue=FACES), Worker(cfg.vision_threads), on=cfg.vision != "off"),
         People(store, changed=functools.partial(backup.mark_dirty, cfg.music_backup_debounce)))
+    app.state.sharp = SharpFrames(app.state.faces, app.state.vision)
     if cfg.vision == "on" and app.state.vision.lacking:
         log.warning("TGDRIVE_VISION is on, but %s aren't installed (requirements-search.txt): "
                     "photos can't be searched by content", ", ".join(app.state.vision.lacking))
@@ -3840,6 +3880,7 @@ async def lifespan(app: FastAPI):
         ffmpeg = FFmpeg.find()
         if ffmpeg is not None:
             app.state.server_sheets = ServerSheets(store, ffmpeg, auto=cfg.ffmpeg_after_upload)
+            app.state.server_sheets.sharp = app.state.sharp
             app.state.server_sheets.on_made = functools.partial(_look_at_new, app)
             await app.state.server_sheets.start()
             live = store.live_video = LiveSheets(store, app.state.server_sheets)
@@ -3884,6 +3925,7 @@ async def lifespan(app: FastAPI):
             await live.stop()
         if app.state.server_sheets is not None:
             await app.state.server_sheets.stop()
+        await app.state.sharp.stop()
         await app.state.vision.stop()
         await app.state.faces.stop()
         await app.state.scanner.stop()

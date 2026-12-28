@@ -189,6 +189,33 @@ class VisionApi(unittest.TestCase):
         self.assertEqual(self.ids(like=c), [])
         self.find(404, like="nothing")
 
+    def test_larger_frames_of_a_video(self):
+        """Sent while its preview is made, they are looked at instead of it."""
+        self.turn_on()
+        video = self.upload("clip.mp4", b"not really a video")
+        self.assertEqual(self.c.post(f"{DRIVE}/files/{video}/frames").json(), {"levels": 1, "side": 640})
+        self.c.put(f"{DRIVE}/files/{video}/thumbnail", content=picture("green"))
+        self.c.put(f"{DRIVE}/files/{video}/sheets/0/0", content=sheet(["green"] * 8))
+        self.c.put(f"{DRIVE}/files/{video}/info", json={"sheets": {"base": 8, "levels": 1, "span": 16.0, "w": 64, "h": 36}})
+        put = lambda m, at, colour: self.assertEqual(self.c.put(
+            f"{DRIVE}/files/{video}/frames/0/{m}", params={"at": at}, content=picture(colour, (640, 360))).status_code, 204)
+        put(2, 4.0, "red")   # not in order
+        put(0, 0.5, "blue")
+        put(1, 2.0, "blue")
+        time.sleep(0.3)
+        self.assertEqual((self.ids(content="red"), self.ids(content="green")), ([], []))
+        self.assertEqual(self.c.post(f"{DRIVE}/files/{video}/frames/done").status_code, 202)
+        self.wait(lambda: self.ids(content="red") == [video])
+        self.assertEqual(self.find(content="red")["entries"][0]["moment"], 4.0)
+        self.assertEqual(self.find(content="blue")["entries"][0]["moment"], 0.5)
+        self.assertIsNone(self.find(content="green")["entries"][0]["moment"])
+        self.settled()
+        conn = self.c.app.state.store.conn
+        self.assertEqual(conn.execute("SELECT frames FROM vectors").fetchone()[0], 3)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM face_scans").fetchone()[0], 0)
+        self.assertEqual(self.c.post(f"{DRIVE}/files/{video}/frames").json()["levels"], 1)   # its preview is made again
+        self.assertEqual(self.ids(content="red"), [video])                                  # and meanwhile it is still found
+
     def test_a_videos_moment(self):
         """A video is looked at once there is a picture of it, and again when its frames come."""
         video = self.upload("clip.mp4", b"not really a video")

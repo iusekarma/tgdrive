@@ -55,11 +55,14 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
-from typing import AsyncIterator, Awaitable, Callable
+from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable
 
 from PIL import Image
 
 from .storage import Drive, Entry, Storage
+
+if TYPE_CHECKING:
+    from .vision.sharp import SharpFrames
 
 log = logging.getLogger("tgdrive.videosheets")
 
@@ -417,6 +420,20 @@ class FFmpeg:
         return Image.frombytes("RGB", (w, h), out)
 
 
+def larger(width: int, height: int, side: int) -> tuple[int, int]:
+    """The size to take frames of a video in to look at them too: `side`
+    pixels on the longest side, or as large as they are."""
+    scale = min(1, side / max(width, height))
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def split(im: Image.Image, w: int, h: int) -> tuple[Image.Image, bytes]:
+    """A larger frame as it goes in a sheet, `w` by `h`, and as a JPEG to be looked at (see vision/sharp.py)."""
+    buf = BytesIO()
+    im.save(buf, "JPEG", quality=90)
+    return im.resize((w, h), Image.Resampling.BICUBIC), buf.getvalue()
+
+
 def _png(im: Image.Image) -> bytes:
     buf = BytesIO()
     im.save(buf, "PNG", compress_level=1)   # re-encoded as WebP when stored
@@ -498,6 +515,8 @@ class ServerSheets:
         #: Waits for the sheets being made of a video that has just passed
         #: through (livesheets.LiveSheets.coming), or None when there are none.
         self.coming: Callable[[str], Awaitable[None] | None] = lambda node_id: None
+        #: Looks at larger frames of a video whose preview is made from its first level on.
+        self.sharp: SharpFrames | None = None
 
     def hold(self, held: bool) -> None:
         self.held = held
@@ -572,6 +591,14 @@ class ServerSheets:
             if job is not None and job.drive.id == drive.id and job.state == "queued" \
                     and not job.asked and job.local is None:
                 job.after = max(job.after, until)
+
+    def made(self, drive: Drive, node_id: str) -> None:
+        """A browser has made sheets of the video: if it only waited here after
+        its upload there is nothing left to do, so it is done now, not once its turn comes."""
+        job = self._jobs.get(node_id)
+        if (job is not None and job.drive.id == drive.id and job.state == "queued" and not job.asked
+                and self.store.has_sheet(node_id)):
+            self._finish(job, "done")
 
     def after_import(self, drive: Drive, entry: Entry, path: str, folder: str) -> None:
         """A file the server downloaded has just been stored, and is still
@@ -755,6 +782,10 @@ class ServerSheets:
                 self._current = None
 
     async def _make(self, job: _Job) -> None:
+        with contextlib.ExitStack() as after:
+            await self._make_sheets(job, after)
+
+    async def _make_sheets(self, job: _Job, after: contextlib.ExitStack) -> None:
         store, drive, node_id = self.store, job.drive, job.node_id
         coming = self.coming(node_id) if not job.exact else None
         if coming is not None:   # only a moment more, and nothing to fetch
@@ -791,6 +822,7 @@ class ServerSheets:
         with self.source.serve(entry.size, opener) as url:
             if going is not None:
                 plan = dict(going)
+                feed = None
             else:
                 try:
                     duration, width, height = await self.ffmpeg.probe(url)
@@ -800,6 +832,10 @@ class ServerSheets:
                     give_up(e, "sheet")
                     raise
                 plan = new_plan(duration, width, height)
+                feed = self.sharp.feed(drive, node_id) if self.sharp is not None else None
+                if feed is not None:
+                    after.callback(feed.close)
+                    size = larger(width, height, feed.side)
                 learned = {k: v for k, v in (("width", width), ("height", height), ("duration", round(duration, 3)))
                            if not info.get(k)}
                 if learned:
@@ -822,7 +858,8 @@ class ServerSheets:
             first = plan["levels"]
             target = sheet_levels(plan["base"], plan["span"])
             if job.levels is not None:
-                target = min(target, job.levels)
+                # What is looked at is made in any case: this is the only time it is at hand.
+                target = min(target, max(job.levels, feed.levels if feed is not None else 0))
             total = sum(level_frames(plan["base"], level) for level in range(first, target))
             w, h, done = plan["w"], plan["h"], 0
             held: Image.Image | None = None   # the last frame had, standing in for one that can't be
@@ -836,8 +873,14 @@ class ServerSheets:
                         m = part * PER_PART + i
                         # The first frame exactly: the keyframe before it is the black start.
                         exact = job.exact or frame_place(plan["base"], level, m) == 0
+                        at = frame_time(plan, level, m)
                         try:
-                            im = await self.ffmpeg.frame(url, frame_time(plan, level, m), w, h, exact)
+                            if feed is not None and level < feed.levels:
+                                im = await self.ffmpeg.frame(url, at, *size, exact)
+                                im, picture = await asyncio.to_thread(split, im, w, h)
+                                await feed.send(level, m, at, picture)
+                            else:
+                                im = await self.ffmpeg.frame(url, at, w, h, exact)
                         except FFmpegError as e:
                             missed += 1
                             if not good or missed >= MISSES:
@@ -852,6 +895,8 @@ class ServerSheets:
                         done += 1
                         job.progress = done / total
                     await store.set_sheet(drive, node_id, level, part, _png(sheet))
+                if feed is not None and level + 1 == min(feed.levels, target):
+                    feed.done()
                 plan["levels"] = level + 1
                 store.set_info(drive, node_id, {"sheets": dict(plan)})
                 if level == 0:

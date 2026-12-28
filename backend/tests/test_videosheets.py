@@ -243,6 +243,24 @@ class ServerSheetsTest(unittest.TestCase):
         self.c.post("/api/drives/main/sheets/claim", json={"ids": [node["id"]]})
         self.assertEqual(sheets._jobs[node["id"]].after, 0.0)
 
+    def test_over_as_soon_as_a_browser_made_them(self):
+        """Whatever is ahead of it: here the queue doesn't move at all."""
+        sheets = self._client.app.state.server_sheets
+        self._client.portal.call(sheets.hold, True)
+        new, asked, bare = (self.upload(f"{n}.mp4", b"\0" * (2000 + n))["id"] for n in range(3))
+        self.c.post(f"/api/drives/main/files/{asked}/sheets/make", json={})
+        listed = lambda: {t["id"].partition(":")[2] for t in self.c.get("/api/tasks").json()["tasks"] if t["kind"] == "preview"}
+        buf = BytesIO()
+        Image.new("RGB", (4 * 64, 2 * 36)).save(buf, "PNG")
+        plan = {"sheets": {"base": 8, "levels": 1, "span": 16.0, "w": 64, "h": 36}}
+        self.assertEqual(listed(), {new, asked, bare})
+        for node_id in (new, asked):
+            self.assertEqual(self.c.put(f"/api/drives/main/files/{node_id}/sheets/0/0", content=buf.getvalue()).status_code, 204)
+            self.assertEqual(self.c.put(f"/api/drives/main/files/{node_id}/info", json=plan).status_code, 200)
+        self.c.put(f"/api/drives/main/files/{bare}/info", json=plan)   # there is no sheet
+        self.assertEqual(listed(), {asked, bare})                      # more levels may have been asked for
+        self.assertEqual(self.c.get(f"/api/drives/main/files/{new}/sheets/make").json()["state"], "done")
+
     def test_asked_for_together(self):
         sheets, call = self._client.app.state.server_sheets, self._client.portal.call
         call(sheets.hold, True)

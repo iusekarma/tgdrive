@@ -1216,6 +1216,17 @@ export const api = {
     sentToServer.bytes += image.size;
     sentToServer.uploads += 1;
   },
+  /** Which frames of a video to send larger, while its preview is made: those of
+   * the first `levels` levels (0: none), at most `side` pixels; see sharpframes.ts. */
+  beginFrames: (drive: string, id: string) =>
+    request<{ levels: number; side: number }>("POST", `${drivePath(drive)}/files/${id}/frames`),
+  putFrame: async (drive: string, id: string, level: number, m: number, at: number, image: Blob, signal?: AbortSignal) => {
+    const res = await fetch(`/api${drivePath(drive)}/files/${id}/frames/${level}/${m}?at=${at}`, { method: "PUT", body: image, signal });
+    if (!res.ok) throw new ApiError(res.status, `Frame upload failed (${res.status}).`);
+    sentToServer.bytes += image.size;
+    sentToServer.uploads += 1;
+  },
+  endFrames: (drive: string, id: string) => request<void>("POST", `${drivePath(drive)}/files/${id}/frames/done`),
   /** Forgets a video's preview sheets, and what its details say of them. */
   deleteSheets: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/files/${id}/sheets`),
   /** Has the server make a video's sheets, up to `levels` (all when left out). */

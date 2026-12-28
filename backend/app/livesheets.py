@@ -31,8 +31,8 @@ from PIL import Image
 
 from .storage import Drive, Storage
 from .videosheets import (BLOCK, COLUMNS, MISSES, PER_PART, THUMB_SIDE, FFmpeg, FFmpegError, Opener, ServerSheets,
-                          _png, _read_file, frame_place, frame_time, is_video, level_frames, new_plan, sheet_levels,
-                          thumb_time)
+                          _png, _read_file, frame_place, frame_time, is_video, larger, level_frames, new_plan,
+                          sheet_levels, split, thumb_time)
 
 log = logging.getLogger("tgdrive.livesheets")
 
@@ -48,6 +48,8 @@ HEAD = 2 * 1024 * 1024         # the start of the file, which every ffmpeg run r
 PATIENCE = 60.0
 #: What all videos being made this way may hold in memory; one more isn't.
 MEMORY = 256 * 1024 * 1024
+#: Larger frames of one video, kept until it is stored to be looked at (see vision/sharp.py).
+FRAMES_KEPT = 16 * 1024 * 1024
 
 
 class _TooFar(ConnectionError):
@@ -61,6 +63,8 @@ class Live:
         self.owner, self.size, self.fetch, self.patience, self.path = owner, size, fetch, patience, path
         self.small = size <= WINDOW   # all of it is kept, and made once it is all here
         self.memory = CACHE if path else size if self.small else WINDOW + CACHE
+        #: The levels whose frames are to be kept larger too, and their longest side.
+        self.larger = (0, 0)
         self.received = 0
         self._low = 0             # the first byte still kept
         self._pieces: deque[tuple[int, bytes]] = deque()
@@ -220,7 +224,8 @@ class Live:
             plan = {**new_plan(duration, width, height), "keyframes": True}
             base, w, h = plan["base"], plan["w"], plan["h"]
             plan["levels"] = sheet_levels(base, plan["span"])
-            side = THUMB_SIDE / max(w, h)
+            scale = THUMB_SIDE / max(w, h)
+            thumb_size = max(1, round(w * scale)), max(1, round(h * scale))
             sheets: dict[tuple[int, int], Image.Image] = {}
             spots = [(thumb_time(plan["span"]), -1, 0)]
             for level in range(plan["levels"]):
@@ -232,8 +237,12 @@ class Live:
             thumb: Image.Image | None = None
             held: Image.Image | None = None   # the last frame had, standing in for one that can't be
             missed = 0
+            levels, side = self.larger
+            levels, big = min(levels, plan["levels"]), larger(width, height, side) if side else (w, h)
+            frames: list[tuple[int, int, float, bytes]] = []
+            kept = 0
             for at, level, m in sorted(spots):
-                size = (w, h) if level >= 0 else (max(1, round(w * side)), max(1, round(h * side)))
+                size = big if 0 <= level < levels else (w, h) if level >= 0 else thumb_size
                 try:
                     # The first frame exactly: the keyframe before it is the black start.
                     im = await ffmpeg.frame(url, at, *size, level >= 0 and frame_place(base, level, m) == 0)
@@ -250,11 +259,17 @@ class Live:
                     if level < 0:
                         thumb = im
                         continue
+                    if level < levels:
+                        im, picture = await asyncio.to_thread(split, im, w, h)
+                        kept += len(picture)
+                        frames.append((level, m, at, picture))
+                        if kept > FRAMES_KEPT:   # some would say less than the whole preview
+                            levels, frames = 0, []
                     missed, held = 0, im
                 self._indexing = False
                 i = m % PER_PART
                 sheets[level, m // PER_PART].paste(im, ((i % COLUMNS) * w, (i // COLUMNS) * h))
-        return {"plan": plan, "thumb": thumb, "sheets": sheets,
+        return {"plan": plan, "thumb": thumb, "sheets": sheets, "frames": frames,
                 "info": {"width": width, "height": height, "duration": round(duration, 3)}}
 
     async def result(self) -> dict | None:
@@ -273,26 +288,31 @@ class LiveSheets:
         self._tasks: dict[asyncio.Task, tuple[str, str, bool]] = {}   # each `settle`: drive, file, whether a new one
         sheets.coming = self.coming
 
-    def start(self, name: str, size: int, fetch: Opener | None, patience: float = PATIENCE) -> Live | None:
+    def start(self, name: str, size: int, fetch: Opener | None, patience: float = PATIENCE,
+              drive: Drive | None = None) -> Live | None:
         """For a video about to pass; None for any other file, or when it has
         to be left to ServerSheets. `fetch(start, end)` reads a part of it out
-        of turn. Whoever has it calls `keep` or `settle` once the file is
+        of turn. `drive`: where it goes, for its frames to be looked at too if that is on there. Whoever has it calls `keep` or `settle` once the file is
         stored, and `close` in any case."""
         if os.path.splitext(name)[1].lower() not in EXTENSIONS:
             return None
-        return self._add(name, size, lambda: Live(self, size, fetch, patience))
+        return self._add(name, size, lambda: Live(self, size, fetch, patience), drive)
 
-    def from_disk(self, name: str, size: int, path: str) -> Live | None:
+    def from_disk(self, name: str, size: int, path: str, drive: Drive | None = None) -> Live | None:
         """The same for one all at `path`, which stays there until it is closed."""
-        return self._add(name, size, lambda: Live(self, size, None, 0, path))
+        return self._add(name, size, lambda: Live(self, size, None, 0, path), drive)
 
-    def _add(self, name: str, size: int, make: Callable[[], Live]) -> Live | None:
+    def _add(self, name: str, size: int, make: Callable[[], Live], drive: Drive | None) -> Live | None:
         if not self.sheets.auto or not is_video(name, size) or self.store.thumb_dir is None:
             return None
         cost = CACHE + (WINDOW if size > WINDOW else 0)
-        if sum(live.memory for live in self._lives) + min(size, cost) > MEMORY:
+        room = MEMORY - sum(live.memory for live in self._lives) - min(size, cost)
+        if room < 0:
             return None
         live = make()
+        if drive is not None and self.sheets.sharp is not None and room >= FRAMES_KEPT:
+            live.larger = self.sheets.sharp.wanted(drive)
+            live.memory += FRAMES_KEPT if live.larger[0] else 0
         self._lives.add(live)
         return live
 
@@ -351,6 +371,15 @@ class LiveSheets:
         store = self.store
         if store.has_sheet(node_id) or self.sheets.working(node_id):
             return   # a browser was first, or asked for them meanwhile
+        if made["frames"] and self.sheets.sharp is not None:
+            feed = self.sheets.sharp.feed(drive, node_id)   # before the preview is there to be looked at instead
+            if feed is not None:
+                try:
+                    for frame in made["frames"]:
+                        await feed.send(*frame)
+                    feed.done()
+                finally:
+                    feed.close()
         known = store.info(drive, node_id)
         learned = {k: v for k, v in made["info"].items() if not known.get(k)}
         if learned:

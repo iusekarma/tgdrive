@@ -763,8 +763,16 @@ server (`vision`), as vectors of different models can't be compared.
   passing photos too (`People.looks_in`); what was found elsewhere stays.
   `check()` queues a few photos for the full look where it is off. Turning it off
   drops them with the rest, and so does a restart.
+- **`sharp.py`**: `SharpFrames`, which looks at larger frames of a video, sent
+  by a browser making its preview (`POST`, `PUT` and `POST /drives/{name}/files/{id}/frames…`), or through
+  a `Feed` where it is made here (`videosheets.py`, `livesheets.py`): 64 of up to
+  1280 pixels where faces are looked for, or 16 of 640 for searching alone, and none where new
+  files wait to be asked for. They wait in memory, up to 64 MiB, are looked at one by one and dropped; what
+  was seen is stored once all were. Until then `FaceFinder` and `VisionSearch` leave the video alone. If no
+  frame comes for three minutes, there is no room, or anything fails, they look at its preview as usual. A face at
+  least 80 pixels wide and 0.9 sure is clear, as one seen in a photo itself; others are blurry.
 - **`grouping.py`**: `group`, which puts faces together into people, with no
-  database. Clear faces (`KnownFace.clear`: seen in the photo itself, or said by
+  database. Clear faces (`KnownFace.clear`: seen in the photo itself or large in a larger video frame, or said by
   hand) decide who someone is, and blurry ones, from thumbnails and videos, only
   suggest. So it goes in three passes. The first has only clear faces. It takes the most alike pairs first, and joins what they belong to
   if that is alike on average too. Linking all that is alike (DBSCAN) mixed up
@@ -1482,7 +1490,9 @@ tell who made them.
   open-GOP keyframes), or the exact moment when asked. Making the first two
   levels (32 frames) of a 15-minute 720p MP4 read about 36 MB of its 744 MB;
   MKV is about the same, and MPEG-TS, which has no index to seek by, about
-  five times that. A video without a thumbnail gets one too, and its
+  five times that. Where faces are looked for, or searching by content is on, a preview made from its first level on
+  takes its frames at up to 1280 pixels, shrinks them for the sheets, and has the larger ones looked at
+  (`vision/sharp.py`). It then has at least the levels looked at (three for faces, so 64 frames), whatever was asked for. A video without a thumbnail gets one too, and its
   width, height and length go in its details if they aren't there.
 - **Keeping ffmpeg in check.** It parses whatever was uploaded, so it opens
   only the containers in `FORMATS` (no playlists, which could name other
@@ -1500,7 +1510,7 @@ tell who made them.
   and links streamed straight to Telegram that got none on the way)
   queues a new video for `AFTER_UPLOAD` seconds later, and then makes its
   first two levels only if it still has no sheet: a browser that had the
-  file has made them from its local copy by then. One with many videos in
+  file has made them from its local copy by then, and the job is over as soon as they come (`made`), whatever is ahead of it. One with many videos in
   line says every 45 seconds which it is still to make (`claim`, `POST
   /drives/{name}/sheets/claim`), and each time they are left to it for
   `CLAIM` (180) more seconds; if its tab is closed or frozen, the server
@@ -1573,6 +1583,8 @@ How it works (`Live`):
   those on their way (`ServerSheets.coming`) instead of reading the video again.
 - **Memory.** Together they may hold `MEMORY` (256 MB); a video that doesn't
   fit in that isn't tried.
+- **Larger frames** (`vision/sharp.py`), if the drive wants them, are kept until the file is stored and has
+  an id: up to `FRAMES_KEPT` (16 MB), counted in `MEMORY`. Without room for them, the preview is made alone.
 
 Tried on a 552 MB, 15-minute 720p video in 16 MB chunks, MP4 (index at either
 end) and MKV needed at most about 1 MB out of turn, and AVI 9 MB.

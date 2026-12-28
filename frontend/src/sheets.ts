@@ -4,6 +4,7 @@ import { api, type Entry, type FileInfo, type SheetsInfo, type SheetsJob } from 
 import { isTransportStream, previewKind } from "./format";
 import { canDecodeFrames, openDecoded, whileShown, type FrameSource } from "./frames";
 import { nearestKeyframe, readKeyframes, type Keyframes } from "./keyframes";
+import { FrameSender } from "./sharpframes";
 
 // A video's preview sheets: frames from through it, drawn into grids by the
 // browser and kept by the server like thumbnails. They show what is where
@@ -177,8 +178,9 @@ const complete = (sheets: SheetsInfo | undefined, upTo = Infinity) =>
  * and goes on from the levels it had if the tab was hidden on the way. */
 async function playSheets(drive: string, id: string, source: Blob | string, options: MakeOptions = {}): Promise<FileInfo | null> {
   let info: FileInfo | null = null;
+  const sender = new FrameSender(drive, id);
   const work = async () => {
-    info = (await makeSheets(drive, id, source, { ...options, known: info?.sheets ?? options.known })) ?? info;
+    info = (await makeSheets(drive, id, source, { sender, ...options, known: info?.sheets ?? options.known })) ?? info;
     return info;
   };
   return whileShown(work, (made) => complete(made?.sheets, options.upTo), options.signal).catch(() => info);
@@ -356,6 +358,9 @@ export type MakeOptions = {
   onLevel?: (info: FileInfo) => void;
   /** Read a local copy with WebCodecs, which a hidden tab can do too, rather than with a player. */
   decode?: boolean;
+  /** Sends larger frames along, if the server wants any. Only of a video with no
+   * level yet, or one this sender was used for before: else the first would be missing. */
+  sender?: FrameSender;
   /** How much of what this call makes is done, 0 to 1: after each level, as it is saved. */
   onProgress?: (fraction: number) => void;
 };
@@ -423,7 +428,7 @@ export async function makeSheets(
   drive: string,
   id: string,
   source: Blob | string,
-  { known, upTo = Infinity, exact: askedExact, decode = false, signal, onLevel, onProgress }: MakeOptions = {},
+  { known, upTo = Infinity, exact: askedExact, decode = false, signal, sender, onLevel, onProgress }: MakeOptions = {},
 ): Promise<FileInfo | null> {
   const local = typeof source !== "string";
   const going = known && known.levels > 0 ? known : undefined;
@@ -445,6 +450,7 @@ export async function makeSheets(
     if (signal?.aborted) return null;
     if (keys) plan = { ...plan, keyframes: true };
     const seeks = seekTimes(plan, target, keys);
+    if (!going) await sender?.begin();
     onProgress?.(0);
     // The last frame drawn, standing in for one that couldn't be had.
     const held = document.createElement("canvas");
@@ -458,7 +464,9 @@ export async function makeSheets(
     let good = plan.levels > 0;
     let missed = 0;   // in a row
     for (let level = first; level < target; level += 1) {
-      await frames.start(seeks[level], plan.w, plan.h);
+      // Large enough for both the sheet and what is sent.
+      const [w, h] = sender && level < sender.levels ? sender.size(width, height) : [0, 0];
+      await frames.start(seeks[level], Math.max(w, plan.w), Math.max(h, plan.h));
       const count = levelFrames(plan.base, level);
       for (let part = 0; part * PER_PART < count; part += 1) {
         const n = Math.min(PER_PART, count - part * PER_PART);
@@ -467,6 +475,7 @@ export async function makeSheets(
         canvas.height = Math.ceil(n / COLUMNS) * plan.h;
         const ctx = canvas.getContext("2d");
         if (!ctx) return info;
+        ctx.imageSmoothingQuality = "high";   // a frame may be many times larger
         for (let i = 0; i < n; i += 1) {
           const time = seeks[level][part * PER_PART + i];
           const x = (i % COLUMNS) * plan.w;
@@ -485,11 +494,14 @@ export async function makeSheets(
           missed = 0;
           ctx.drawImage(frame, x, y, plan.w, plan.h);
           heldCtx.drawImage(frame, 0, 0, plan.w, plan.h);
+          const m = part * PER_PART + i;
+          await sender?.send(level, m, frameTime(plan, level, m), frame, width, height);
         }
         const image = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/webp", 0.85));
         if (!image || signal?.aborted) return info;
         await api.putSheet(drive, id, level, part, image);
       }
+      if (sender && level + 1 === Math.min(sender.levels, target)) void sender.done();
       plan = { ...plan, levels: level + 1 };
       info = await api.putFileInfo(drive, id, { sheets: plan });
       onLevel?.(info);
@@ -590,9 +602,10 @@ function claim(drive: string, id: string): () => void {
 export async function sendSheets(drive: string, id: string, file: File): Promise<FileInfo | null> {
   if (previewKind(file.name, file.size) !== "video") return null;
   const release = claim(drive, id);
+  const sender = new FrameSender(drive, id);
   let info: FileInfo | null = null;
   try {
-    info = await inTurn(() => makeSheets(drive, id, file, { decode: true })).catch(() => null);
+    info = await inTurn(() => makeSheets(drive, id, file, { decode: true, sender })).catch(() => null);
     if (complete(info?.sheets)) return info;
     // A player can't show a transport stream. Nor, most likely, anything else
     // WebCodecs can't, so with the tab hidden that isn't worth waiting for if
@@ -600,7 +613,7 @@ export async function sendSheets(drive: string, id: string, file: File): Promise
     const leave = document.hidden && canDecodeFrames() && (await serverAnswer);
     if (!isTransportStream(file.name) && !leave) {
       // Waits for the tab outside the line, so videos that need no player go on.
-      const play = () => inTurn(() => makeSheets(drive, id, file, { known: info?.sheets }));
+      const play = () => inTurn(() => makeSheets(drive, id, file, { known: info?.sheets, sender }));
       info = await whileShown(async () => (info = (await play()) ?? info), (made) => complete(made?.sheets));
     }
   } finally {

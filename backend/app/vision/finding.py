@@ -17,6 +17,9 @@ waits while there is no room for it (`photo_room`); an upload doesn't, and leave
 to the jobs. Where new files wait to be asked for (People.auto), photos passing by
 are let go, except while a job is at work in the drive.
 
+Larger frames of a video, sent while its preview is made, are looked at in
+sharp.py; until that is done the video is left alone here (`coming`).
+
 The faces found are then put together into people (grouping.py): once a job is
 done, and every so often while there are new ones.
 """
@@ -27,6 +30,7 @@ import contextlib
 import logging
 import time
 from collections import deque
+from collections.abc import Callable
 
 from .. import crypto, thumbs
 from ..gallery import Gallery, media_kind
@@ -112,6 +116,9 @@ class FaceFinder:
         self._group_tasks: dict[str, asyncio.Task] = {}
         self._group_took: dict[str, float] = {}
         self._grouping = asyncio.Lock()   # one drive at a time, as it takes much memory
+        #: Set by SharpFrames: whether a video has larger frames coming, and to give up a drive's.
+        self.coming: Callable[[str], bool] = lambda node_id: False
+        self.drop_coming: Callable[[Drive], None] = lambda drive: None
         reader.models.on_ready = self._model_ready
         store.wants_photo, store.on_photo, store.photo_room = self.wants_photo, self.on_photo, self.photo_room
         store.on_drive_opened.append(self._opened)
@@ -174,6 +181,7 @@ class FaceFinder:
             self.rough.cancel(drive)
             self.full.cancel(drive)
             self._drop(drive.id)
+            self.drop_coming(drive)
         if not full and was_full:   # else there are only photos `check` was asked for, which go on
             self.full.cancel(drive)
         self.nudge(drive, 0)
@@ -250,6 +258,7 @@ class FaceFinder:
 
     def cancel(self, drive: Drive) -> None:
         """Stops all work on the drive, for when it is turned off there or deleted."""
+        self.drop_coming(drive)   # first, as it nudges
         timer = self._nudged.pop(drive.id, None)
         if timer is not None:
             timer.cancel()
@@ -290,7 +299,7 @@ class FaceFinder:
             scan = scans.get(item.id)
             if scan is not None and scan.model != model:
                 scan = None
-            if (scan is not None and scan.full) or item.id in self._passed:
+            if (scan is not None and scan.full) or item.id in self._passed or self.coming(item.id):
                 continue
             if item.kind == "image" and sizes.get(item.id, 0) <= thumbs.SOURCE_MAX:
                 full.append(item.id)
@@ -379,7 +388,7 @@ class FaceFinder:
     def _done(self, node_id: str, full: bool, frames: int = 0) -> bool:
         """Whether it was looked at this well or better, or is about to be.
         `frames`: a rough look only counts if it was at this many of a video's."""
-        if node_id in self._passed:
+        if node_id in self._passed or self.coming(node_id):
             return True
         r = self.store.conn.execute("SELECT s.model, s.full, s.frames FROM face_scans s WHERE node_id = ?",
                                     (node_id,)).fetchone()
@@ -473,6 +482,16 @@ class FaceFinder:
             self.people.mark(drive, node_id, full=True, readable=False)
             return "failed"
         return await self._keep(drive, node_id, [Found(face) for face in faces], True, pictured=True)
+
+    def wants_frames(self, drive: Drive, node_id: str | None = None) -> bool:
+        """Whether larger frames of a video are to be looked at while its preview
+        is made. None: of one not stored yet, so it may turn out not to be so."""
+        return (self.reader.ready and self.people.enabled(drive) and self.people.auto(drive)
+                and (node_id is None or (not self._done(node_id, full=True) and self.people.looks_in(drive, node_id))))
+
+    async def keep_frames(self, drive: Drive, node_id: str, found: list[Found], frames: int) -> None:
+        """Stores the faces seen in `frames` larger frames of a video."""
+        await self._keep(drive, node_id, found, True, frames, pictured=True)
 
     async def _keep(self, drive: Drive, node_id: str, found: list[Found], full: bool, frames: int = 0,
                     pictured: bool = False) -> str:
@@ -611,10 +630,10 @@ def _frames(made: int) -> int:
 
 
 def _once_each(found: list[Found]) -> list[Found]:
-    """Each person in a video once, where their face is largest. Faces too
+    """Each person in a video once, where their face is clear, if it is anywhere, and largest. Faces too
     small to know anyone by are left out: there are many, and better ones."""
     kept: list[Found] = []
-    for f in sorted((f for f in found if f.face.vector is not None), key=lambda f: -f.face.side):
+    for f in sorted((f for f in found if f.face.vector is not None), key=lambda f: (not f.full, -f.face.side)):
         if not any(_alike(f.face, k.face) >= SAME_PERSON for k in kept):
             kept.append(f)
     return kept

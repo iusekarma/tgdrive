@@ -586,7 +586,7 @@ class Torrents:
                     parent = store.mkdir(drive, parent, name, exist_ok=True)
                 parts = inner
             path = os.path.join(folder, rel)
-            live = self.live.from_disk(parts[-1], length, path) if self.live is not None else None
+            live = self.live.from_disk(parts[-1], length, path, drive) if self.live is not None else None
             try:
                 node_id = await self._store_one(job, path, parent, parts[-1], length)
                 if self.live is not None and live is not None:

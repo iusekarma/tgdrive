@@ -347,6 +347,14 @@ While this tab is sending anything, a `beforeunload` handler asks before
 the tab is closed. Failed jobs are kept so **Retry** resumes from where they stopped;
 **Discard** cancels the upload on the server, freeing its name.
 
+## sharpframes.ts
+
+`FrameSender` sends larger frames of a video to the server while `makeSheets` (`sheets.ts`) draws
+its preview from them, for faces and searching by content (`sharp.py` in [backend.md](backend.md)). It asks
+once per video which are wanted; most of the time none are. At most three are on their way at once, as WebP, or
+JPEG from a browser that can't write WebP. If one fails no more are sent, and the preview goes on. It is
+only used for a preview made from its first level on.
+
 ## thumbs.ts
 
 **Loading.** `loadThumbnail(drive, id)` fetches

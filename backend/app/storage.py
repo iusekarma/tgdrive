@@ -216,7 +216,7 @@ class LiveVideo(Protocol):
 class LiveVideos(Protocol):
     """See Storage.live_video, and livesheets.LiveSheets."""
     def start(self, name: str, size: int, fetch: Callable[[int, int], AsyncIterator[bytes]],
-              patience: float) -> LiveVideo | None: ...
+              patience: float, drive: Drive | None = None) -> LiveVideo | None: ...
     def settle(self, live: LiveVideo, drive: Drive, node_id: str) -> None: ...
     async def rewritten(self, drive: Drive, within: float) -> None: ...
 
@@ -1785,7 +1785,8 @@ class Storage:
             live = None
             if (previews and self.live_video is not None and not self.has_sheet(node_id)
                     and "sheet" not in self._unmakeable(node_id)):
-                live = self.live_video.start(name, node["size"], lambda a, b: self.peek(drive, node_id, a, b), previews)
+                live = self.live_video.start(name, node["size"], lambda a, b: self.peek(drive, node_id, a, b), previews,
+                                             drive)
         except Exception:   # the read itself matters more
             log.warning("could not look at what is known of %s", node_id, exc_info=True)
             return None

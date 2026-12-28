@@ -151,6 +151,9 @@ Selecting and merging works across both sections.
 
 ## Stage 5, afterwards: sharp frames for videos
 
+This is now only for videos already in the drive. New ones are looked at while their preview is
+made: see `sharp-video-frames.md`, which comes first.
+
 Only after 1 to 4 are in use. Preview frames are only used to find *when* a face is there.
 
 - For a few moments per video (start with at most 8, the largest faces first), take the frame

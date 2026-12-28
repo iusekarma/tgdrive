@@ -292,7 +292,8 @@ CREATE TABLE IF NOT EXISTS face_drives (
 );
 
 -- Files looked through, those with no face in them too. full is 0 for one of
--- which only the thumbnail (and, of a video, `frames` preview frames) was.
+-- which only the thumbnail (and, of a video, `frames` preview frames) was. A
+-- video is 1 if `frames` larger ones were looked at while its preview was made.
 -- readable is 0 when no picture of it could be read.
 CREATE TABLE IF NOT EXISTS face_scans (
     node_id  TEXT PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
@@ -319,7 +320,7 @@ CREATE INDEX IF NOT EXISTS people_by_cover ON people(cover_face_id);
 -- Faces. Where each is and its vector are sealed with the file's key; whose
 -- it is isn't, as with the photos in an album. by_hand: someone said so (with
 -- no person: that it is nobody to know), and grouping leaves it alone. full:
--- seen in the photo itself. A face that is neither is blurry, and only maybe
+-- seen in the photo itself, or large and sure in a larger frame of a video. A face that is neither is blurry, and only maybe
 -- of who it is with. merged: it is a blurry one that came to be theirs when
 -- someone made two people one, so grouping leaves it there, still a maybe.
 CREATE TABLE IF NOT EXISTS faces (

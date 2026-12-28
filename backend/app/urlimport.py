@@ -1058,7 +1058,8 @@ class UrlImports:
                 job.upload_id = store.start_upload(drive, job.parent_id, job.name, job.size, job=job.id)
                 self._save(job)
             if self.live is not None and job.live is None and got == 0 and job.source.method == "GET":
-                job.live = self.live.start(job.name, job.size, lambda a, b: self._part(client, job, a, b))
+                job.live = self.live.start(job.name, job.size, lambda a, b: self._part(client, job, a, b),
+                                           drive=drive)
             if job.live is not None:
                 source = job.live.through(got, source)
             try:

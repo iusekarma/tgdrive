@@ -2,6 +2,7 @@
 a link, or stored from a torrent. Real videos, made with ffmpeg."""
 import asyncio
 import functools
+import io
 import os
 import subprocess
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 from unittest import mock
 
 import httpx
+from PIL import Image
 
 from app import crypto, db, livesheets, passing
 from app.livesheets import LiveSheets
@@ -286,6 +288,63 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.has_sheet(job.entry_id))
         self.assertEqual(list(self.sheets._jobs), [job.entry_id])   # made later, as before
         await imports.stop()
+
+    async def test_larger_frames_of_what_passes(self):
+        """They are handed over once the video is stored: see vision/sharp.py, played here by a stub."""
+        class Sharp:
+            levels, fed = 3, {}
+
+            def wanted(self, drive):
+                return self.levels, 1280
+
+            def feed(self, drive, node_id):
+                self.now = self.fed[node_id] = []
+                return self
+
+            async def send(self, level, m, at, picture):
+                self.now.append((level, m, at, Image.open(io.BytesIO(picture)).size))
+
+            def done(self):
+                self.now.append("done")
+
+            def close(self):
+                self.now.append("closed")
+        sharp = self.sheets.sharp = Sharp()
+        usual = await self.store.upload(self.drive, None, "usual.mp4", gen(self.videos["start.mp4"]))
+        with mock.patch.object(self.sheets, "sharp", None):
+            await self.sheets._make(_Job(self.drive, usual, None, False, True, 0.0))
+        self.assertEqual(sharp.fed, {})
+
+        def check(nid):
+            *frames, done, closed = sharp.fed.pop(nid)
+            self.assertEqual((done, closed), ("done", "closed"))
+            self.assertEqual({(level, m) for level, m, _, _ in frames}, {(level, m) for level in range(2) for m in range(16)})
+            self.assertEqual({size for *_, size in frames}, {(320, 180)})   # no larger than the video
+            self.assertIn((0, 4, 75.0, (320, 180)), frames)
+        nid = await self.old("a.mp4", self.videos["end.mp4"])
+        await self.rewrite()
+        check(nid)
+        for made, expected in zip(await self.pictures(nid), await self.pictures(usual)):   # the preview is laid out as ever
+            sizes = [Image.open(io.BytesIO(p)).size for p in (made, expected)]
+            self.assertEqual(sizes[0], sizes[1])
+
+        site = Site({"/end.mp4": self.videos["end.mp4"]})
+        imports = self.imports(site)
+        [job] = imports.add(self.drive, "main", None, parse_paste("https://s.example/end.mp4")[0], "stream")
+        await asyncio.wait_for(job.task, 90)
+        await self.settled()
+        await imports.stop()
+        check(job.entry_id)
+
+        # Too much to keep, no room for them, or not wanted: the preview alone.
+        for name, patch in (("kept", mock.patch.object(livesheets, "FRAMES_KEPT", 50_000)),
+                            ("room", mock.patch.object(livesheets, "FRAMES_KEPT", livesheets.MEMORY)),
+                            ("off", mock.patch.object(sharp, "wanted", lambda drive: (0, 0)))):
+            with self.subTest(name), patch:
+                nid = await self.old(f"{name}.mp4", self.videos["end.mp4"])
+                await self.rewrite()
+                self.assertTrue(all(await self.pictures(nid)))
+                self.assertEqual(sharp.fed, {})
 
     async def test_a_torrent(self):
         layout = {"Show/a.mp4": self.videos["end.mp4"], "Show/parts.mp4": self.videos["parts.mp4"], "Show/n.txt": b"hi"}

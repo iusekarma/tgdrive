@@ -150,6 +150,9 @@ class VisionSearch:
         self._queries: OrderedDict[tuple[str, str], "np.ndarray"] = OrderedDict()
         self._nudged: dict[str, asyncio.TimerHandle] = {}
         self._waiting: dict[str, Drive] = {}              # drives to go on with once the model is downloaded
+        #: Set by SharpFrames: whether a video has larger frames coming, and to give up a drive's.
+        self.coming: Callable[[str], bool] = lambda node_id: False
+        self.drop_coming: Callable[[Drive], None] = lambda drive: None
         models.on_ready = self._model_ready
         store.on_drive_opened.append(self.nudge)
 
@@ -276,6 +279,7 @@ class VisionSearch:
 
     def cancel(self, drive: Drive) -> None:
         """Stops all work on the drive, for when it is turned off there or deleted."""
+        self.drop_coming(drive)   # first, as it nudges
         timer = self._nudged.pop(drive.id, None)
         if timer is not None:
             timer.cancel()
@@ -295,6 +299,8 @@ class VisionSearch:
             "JOIN nodes n ON n.id = v.node_id WHERE n.drive_id = ?", (drive.id,))}
         missing, blank = [], []
         for item in items:
+            if self.coming(item.id):
+                continue
             row = done.get(item.id)
             if row is not None and row["model"] == model:
                 if item.sheet and not row["frames"]:
@@ -400,7 +406,7 @@ class VisionSearch:
     async def look_at(self, drive: Drive, node_id: str) -> str:
         """Makes and stores one file's vectors: "done", "skipped" or "failed", as TagScanner.read."""
         store, model = self.store, self.model
-        if model is None:
+        if model is None or self.coming(node_id):
             return "skipped"
         try:
             entry = store.stat(drive, node_id)
@@ -432,13 +438,41 @@ class VisionSearch:
                 self._keep(drive, node_id, model, 0, [], None)
             return "skipped"
         bad, vectors = await self._vectors(model, "images", [p for _, p in pictures])
+        if self.coming(node_id):
+            return "skipped"   # larger frames began to come meanwhile
+        return self._keep_apart(drive, node_id, model, len(pictures) - (thumb is not None),
+                                [(at, vectors[i]) for i, (at, _) in enumerate(pictures) if i not in bad])
+
+    def wants_frames(self, drive: Drive) -> str | None:
+        """The model to look at larger frames of a video with while its preview
+        is made; None if they aren't wanted. A video searched already may have
+        been looked at by its preview only, so one made again is looked at again."""
+        return self.model if self.ready and self.enabled(drive) and self.auto(drive) else None
+
+    async def vector(self, model: str, picture: bytes) -> "np.ndarray | None":
+        """One picture's, or None if it can't be read. Raises WorkerError."""
+        bad, vectors = await self._vectors(model, "images", [picture])
+        return None if bad else vectors[0]
+
+    async def keep_frames(self, drive: Drive, node_id: str, model: str, seen: list[tuple[float, "np.ndarray"]]) -> None:
+        """Stores the vectors of a video's larger frames, and of its thumbnail, if there is one."""
+        first = None
+        try:
+            thumb = await self.store.thumbnail(drive, node_id)
+            first = await self.vector(model, thumb) if thumb is not None else None
+        except (StorageError, crypto.BadKey):
+            log.info("video %s is searched without its thumbnail", node_id, exc_info=True)
+        self._keep_apart(drive, node_id, model, len(seen), ([(None, first)] if first is not None else []) + seen)
+
+    def _keep_apart(self, drive: Drive, node_id: str, model: str, frames: int,
+                    seen: "list[tuple[float | None, np.ndarray]]") -> str:
+        """Stores those vectors that aren't much like one before them."""
         times, kept = [], []
-        for i, (at, _) in enumerate(pictures):
-            if i in bad or any(float(vectors[i] @ v) > SAME_FRAME for v in kept):
+        for at, vector in seen:
+            if any(float(vector @ v) > SAME_FRAME for v in kept):
                 continue
             times.append(at)
-            kept.append(vectors[i])
-        frames = len(pictures) - (thumb is not None)
+            kept.append(vector)
         if self.model != model or not self.enabled(drive):
             return "skipped"   # changed or turned off meanwhile
         import numpy as np

@@ -62,7 +62,7 @@ async def drive_stats(store: Storage, drive: Drive) -> dict:
     vectors = rows("SELECT v.model, COUNT(*) AS files, SUM(v.vectors_enc IS NULL) AS blank, "
                    "TOTAL(LENGTH(v.vectors_enc)) AS bytes FROM nodes n CROSS JOIN vectors v ON v.node_id = n.id "
                    "WHERE n.drive_id = ? GROUP BY v.model")
-    scans = one(f"SELECT COUNT(*) AS files, TOTAL(full) AS full, TOTAL(NOT readable) AS unreadable "
+    scans = one(f"SELECT COUNT(*) AS files, TOTAL(full AND NOT frames) AS full, TOTAL(NOT readable) AS unreadable "
                 f"FROM face_scans WHERE node_id IN {of_drive}")
     faces = one(f"SELECT COUNT(*) AS faces, TOTAL(person_id IS NOT NULL) AS known, TOTAL(LENGTH(face_enc)) AS bytes "
                 f"FROM faces WHERE node_id IN {of_drive}")
