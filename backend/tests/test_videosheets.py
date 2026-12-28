@@ -163,6 +163,21 @@ class ServerSheetsTest(unittest.TestCase):
             time.sleep(0.2)
         self.fail("the job never finished")
 
+    def test_lengths_read_with_ffprobe(self):
+        state = self._client.app.state
+        state.cfg.debug = True
+        node = self.upload("old.avi", make_video(os.path.join(self.tmp.name, "old.avi"), "-c:v", "mpeg4", seconds=5))
+        broken = self.upload("broken.mkv", os.urandom(5000))
+        r = self.c.post("/api/drives/main/debug/read", json={"what": "lengths"})
+        self.assertEqual((r.status_code, r.json()), (200, {"added": 2}))
+        end = time.monotonic() + 60
+        while (job := next(iter(state.lengths.jobs.values())).status())["state"] != "done" and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertEqual((job["state"], job["done"], job["failed"]), ("done", 1, 1))
+        info = self.c.get(f"/api/drives/main/files/{node['id']}/info").json()
+        self.assertEqual((info["duration"], info["width"], info["height"]), (5, 320, 180))
+        self.assertNotIn("duration", self.c.get(f"/api/drives/main/files/{broken['id']}/info").json())
+
     def test_videos_a_browser_cant_play(self):
         cases = [
             ("old.avi", ["-c:v", "mpeg4", "-g", "50"]),

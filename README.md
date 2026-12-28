@@ -613,6 +613,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/drives/{name}/duplicates/folders/undo` | Undo a merge, given what it answered with |
 | GET · POST · DELETE | `/api/drives/{name}/hashes` | Files with no content hash, those that could be copies (`twins`) and the hashing in progress / hash the possible copies, or every file with `{"all": true}` / stop |
 | POST | `/api/drives/{name}/hashes/pause` · `/resume` | Pause or resume the hashing |
+| POST | `/api/drives/{name}/debug/read` | Read what is missing of every file in the drive: `{"what": "dates"}`, `"songs"` or `"lengths"`. Only with `TGDRIVE_DEBUG` |
 | GET · PUT | `/api/vision` | Searching photos by content: whether it can be used here, what is `lacking`, the models and their downloads / choose the `model`, and download it |
 | DELETE | `/api/vision/models/{id}` | Delete a downloaded model |
 | GET · PUT · DELETE | `/api/faces` (DELETE: `/api/faces/model`) | Finding faces: whether it can be used here, what is `lacking`, and the model / download the model / delete it |

@@ -57,7 +57,8 @@ def _due_note(seconds: float) -> str:
 
 class Tasks:
     def __init__(self, store: Storage, uploads: UploadQueue, imports, torrents, reformat, scanner,
-                 sheets=None, backup=None, dates=None, hashes=None, vision=None, faces=None, vector_backup=None):
+                 sheets=None, backup=None, dates=None, hashes=None, vision=None, faces=None, vector_backup=None,
+                 lengths=None):
         self.store = store
         self.uploads = uploads
         self.imports = imports
@@ -71,6 +72,8 @@ class Tasks:
         self.dates = dates
         #: Hashing files from before uploads were (hashing.HashScanner).
         self.hashes = hashes
+        #: Reading videos' lengths (lengths.LengthScanner).
+        self.lengths = lengths
         #: Searching photos by what is in them (vision.search.VisionSearch).
         self.vision = vision
         #: What finds faces (vision.finding.FaceFinder).
@@ -125,6 +128,8 @@ class Tasks:
             runners.append(("dates", self.dates, "files"))
         if self.hashes is not None:
             runners.append(("hashes", self.hashes, "files"))
+        if self.lengths is not None:
+            runners.append(("lengths", self.lengths, "videos"))
         if self.vision is not None:
             runners.append(("vision", self.vision.scanner, "files"))
         if self.faces is not None:
@@ -143,6 +148,7 @@ class Tasks:
                 add(drive_id, {"id": f"{kind}:{drive_id}", "kind": kind,
                                "name": {"reformat": "Rewriting old chunks", "tags": "Reading music tags",
                                         "dates": "Reading photo dates", "hashes": "Hashing files",
+                                        "lengths": "Reading video lengths",
                                         "vision": "Looking at photos and videos",
                                         "faces": "Looking for faces",
                                         "fullfaces": "Looking for faces in full photos"}[kind],
@@ -259,7 +265,7 @@ class Tasks:
                 raise TaskError(f"a model's download can't {action}")
             return
         runner = {"reformat": self.reformat, "tags": self.scanner, "dates": self.dates,
-                  "hashes": self.hashes, "vision": self.vision and self.vision.scanner,
+                  "hashes": self.hashes, "lengths": self.lengths, "vision": self.vision and self.vision.scanner,
                   "faces": self.faces and self.faces.rough, "fullfaces": self.faces and self.faces.full}.get(kind)
         if runner is not None:
             if ref not in runner.jobs or not visible(ref):
@@ -320,6 +326,8 @@ class Tasks:
             self.dates.hold(held)
         if self.hashes is not None:
             self.hashes.hold(held)
+        if self.lengths is not None:
+            self.lengths.hold(held)
         if self.vision is not None:
             self.vision.scanner.hold(held)
         if self.faces is not None:

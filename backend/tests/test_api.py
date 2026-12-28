@@ -1,5 +1,6 @@
 """End-to-end API tests through FastAPI's TestClient, on the local transport."""
 import os
+import struct
 import tempfile
 import time
 import unittest
@@ -194,6 +195,54 @@ class ApiTest(unittest.TestCase):
 
         self.assertEqual(c.post("/api/drives/main/lock").status_code, 204)
         self.assertEqual(c.get(url).status_code, 401)
+
+    def test_debug_read_missing(self):
+        c, url = self.c, "/api/drives/main/debug/read"
+        self.assertEqual(c.post(url, json={"what": "lengths"}).status_code, 404)
+        self._client.app.state.cfg.debug = True
+        self.assertEqual(c.post(url, json={"what": "names"}).status_code, 422)
+
+        def box(kind, data):
+            return struct.pack(">I", len(data) + 8) + kind + data
+
+        def movie(mvhd):
+            return box(b"ftyp", b"isom" + bytes(4)) + box(b"mdat", os.urandom(3000)) + box(b"moov", box(b"mvhd", mvhd))
+
+        def put(name, data):
+            return c.put("/api/drives/main/files", params={"filename": name}, content=data).json()["id"]
+
+        def read(what):
+            r = c.post(url, json={"what": what})
+            self.assertEqual(r.status_code, 200, r.text)
+            state, end = self._client.app.state, time.monotonic() + 10
+            scanner = {"lengths": state.lengths, "songs": state.scanner, "dates": state.dates}[what]
+            while time.monotonic() < end:
+                job = next(iter(scanner.jobs.values())).status()
+                if job["state"] == "done":
+                    return r.json()["added"], job["done"], job["failed"]
+                time.sleep(0.02)
+            self.fail("the job never finished")
+        info = lambda i: c.get(f"/api/drives/main/files/{i}/info").json()
+
+        short = put("a.mp4", movie(bytes(12) + struct.pack(">II", 1000, 12500) + bytes(80)))
+        long = put("b.mov", movie(b"\1" + bytes(19) + struct.pack(">IQ", 600, 600 * 7200) + bytes(80)))
+        unsaid = put("c.mp4", movie(bytes(12) + struct.pack(">II", 1000, 0) + bytes(80)))
+        put("d.mkv", b"needs ffprobe, which isn't there")
+        self.assertEqual(read("lengths"), (3, 2, 1))
+        self.assertEqual((info(short)["duration"], info(long)["duration"]), (12.5, 7200))
+        self.assertNotIn("duration", info(unsaid))
+        self.assertEqual(read("lengths")[0], 1)   # only the one without
+
+        # Songs need no music library.
+        song = put("song.mp3", os.urandom(3000))
+        store = self._client.app.state.store
+        drive = next(iter(self._client.app.state.lengths.jobs.values())).drive
+        store.replace_info(drive, song, {})
+        self.assertEqual(read("songs")[:2], (1, 1))
+        self.assertEqual(read("songs")[0], 0)
+        store.replace_info(drive, short, {})
+        self.assertEqual(read("dates")[0], 2)   # and the .mkv, never read for one
+        self.assertEqual(read("dates")[0], 0)
 
     def test_debug_activity(self):
         c = self.c

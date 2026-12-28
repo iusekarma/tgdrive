@@ -497,7 +497,16 @@ off and files wait, that feature's row has **Look now**.
 (`GET /api/drives/{name}/debug`), from its settings or the **⋯** menu at its top. The
 server counts by extension; the page groups those with `previewKind()` and says how
 many of the files that could have a thumbnail (`canHaveThumbnail()`) or a preview do. Counted when
-opened and on **Refresh**, not kept or polled. `/d/:drive/debug/:nodeId` (`DebugPage.tsx`) is the one of a file or folder.
+opened, on **Refresh** and when any of the work below is over, not kept or polled.
+
+Each line of "What has been made" can make what is missing in the whole drive.
+Dates, song details and video lengths are read by the server
+(`POST /debug/read`), hashes with `HashDialog`. Thumbnails, and previews where the
+server has no ffmpeg, are made by the tab, as a folder's are: `making.ts` has what
+a run does to each file (`makeJobs`, `work`) and which files it is for
+(`lookThrough`), for this page and `BrowserPage`.
+
+`/d/:drive/debug/:nodeId` (`DebugPage.tsx`) is the one of a file or folder.
 
 ## pages/TasksPage.tsx
 

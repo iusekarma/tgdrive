@@ -1,15 +1,20 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
 
-import { api, type DriveDebug } from "../api";
+import { api, type DriveDebug, type Entry, type FileInfo, type Task, type TaskList } from "../api";
+import { HashDialog } from "../components/driveDialogs";
+import { MakeDialog } from "../components/MakeDialog";
 import { Trail } from "../components/pageBars";
 import { Page, Topbar } from "../components/shell";
 import { Button, ErrorNote } from "../components/ui";
-import { Progress } from "../components/work";
+import { Progress, useTaskActions, useWork } from "../components/work";
 import { debugPath, trafficText, useDebug } from "../debug";
 import { canHaveThumbnail, driveUrl, formatSize, isTransportStream, previewKind, type PreviewKind } from "../format";
+import { infoKey } from "../fileinfo";
+import { lookThrough, makeJobs, work, type Job } from "../making";
+import { beginRun, endRun, stopRun, takeNote, useRuns } from "../runs";
 import { bytes, CopyJson, Json, Pairs, Section, when } from "./DebugPage";
 
 /** For testing: what the whole drive is made of, counted from the server's
@@ -90,6 +95,7 @@ function Details({ drive, d, ffmpeg }: { drive: string; d: DriveDebug; ffmpeg: b
   const timed = of("video", "audio");
   const kinds = [...byKind].sort(([, a], [, b]) => sum(b, (e) => e.bytes) - sum(a, (e) => e.bytes));
   const months = d.months.slice(-24);
+  const make = useMaking(drive);
   const mostAdded = Math.max(1, ...months.map((m) => m.bytes));
 
   return (
@@ -103,6 +109,7 @@ function Details({ drive, d, ffmpeg }: { drive: string; d: DriveDebug; ffmpeg: b
         <div className="divide-y divide-line rounded-xl border border-line">
           <Coverage
             title="Thumbnails"
+            action={make.here("makethumbs")}
             have={sum(canThumb, (e) => e.thumbs)}
             total={files(canThumb)}
             note={[
@@ -116,6 +123,7 @@ function Details({ drive, d, ffmpeg }: { drive: string; d: DriveDebug; ffmpeg: b
           />
           <Coverage
             title="Video previews"
+            action={make.here("makepreviews")}
             have={sum(canPreview, (e) => e.previews)}
             total={files(canPreview)}
             note={[
@@ -124,11 +132,18 @@ function Details({ drive, d, ffmpeg }: { drive: string; d: DriveDebug; ffmpeg: b
               !ffmpeg && "transport streams are left out: they need ffmpeg on the server",
             ]}
           />
-          <Coverage title="Dates taken, of photos and videos" have={sum(media, (e) => e.taken)} total={files(media)} note={["many files have none in them"]} />
-          <Coverage title="Song titles" have={sum(songs, (e) => e.titled)} total={files(songs)} />
-          <Coverage title="Lengths, of videos and audio" have={sum(timed, (e) => e.timed)} total={files(timed)} />
-          <Coverage title="Content hashes" have={sum(d.kinds, (e) => e.hashed)} total={t.files} />
+          <Coverage title="Dates taken, of photos and videos" action={make.onServer("dates", "dates")} have={sum(media, (e) => e.taken)} total={files(media)} note={["many files have none in them"]} />
+          <Coverage title="Song titles" action={make.onServer("songs", "tags")} have={sum(songs, (e) => e.titled)} total={files(songs)} />
+          <Coverage
+            title="Lengths, of videos and audio"
+            action={make.onServer("lengths", "lengths")}
+            have={sum(timed, (e) => e.timed)}
+            total={files(timed)}
+            note={["Read missing is for videos: songs get theirs with their details", !ffmpeg && "without ffmpeg on the server, only MP4 and MOV can be read"]}
+          />
+          <Coverage title="Content hashes" action={make.hashes} have={sum(d.kinds, (e) => e.hashed)} total={t.files} />
         </div>
+        {make.after}
       </Section>
 
       <Section title="Kinds of file">
@@ -287,9 +302,149 @@ function Details({ drive, d, ffmpeg }: { drive: string; d: DriveDebug; ffmpeg: b
   );
 }
 
+/** The buttons that make or read what is missing in the whole drive. Thumbnails, and previews where the
+ * server has no ffmpeg, are made by this tab (see making.ts); the rest is the server's work. */
+function useMaking(drive: string) {
+  const queryClient = useQueryClient();
+  const page = JSON.stringify([drive, "debug"]);
+  const allRuns = useRuns();
+  const runs = allRuns.filter((r) => r.page === page);
+  const tasks = useWork(drive, ["dates", "tags", "lengths", "hashes"]);
+  const { act, busy, error: stopError } = useTaskActions();
+  const [notice, setNotice] = useState<string | null>(null);
+  const [asking, setAsking] = useState<{ job: Job; todo: Entry[]; failed: Entry[] } | null>(null);
+  const [hashing, setHashing] = useState(false);
+  const [starting, setStarting] = useState(false);
+
+  useEffect(() => {
+    const note = takeNote(page);
+    if (note) setNotice(note);
+  }, [page, allRuns]);
+
+  // Counted again once any of it is over.
+  const going = [...runs.map((r) => `run:${r.id}`), ...tasks.map((t) => t.id)].join();
+  const last = useRef(going);
+  useEffect(() => {
+    const now = going.split(",");
+    const over = last.current.split(",").some((id) => id && !now.includes(id));
+    last.current = going;
+    if (over) void queryClient.invalidateQueries({ queryKey: ["debug", drive], exact: true });
+  }, [going, drive, queryClient]);
+
+  const learned = (info: FileInfo, id: string) => queryClient.setQueryData(infoKey(drive, id), info);
+  const { THUMBNAILS, PREVIEWS } = makeJobs(drive, queryClient, learned);
+
+  const begin = (job: Job, what: string) =>
+    beginRun({ drive, page, where: drive, kind: job.kind, what, Icon: job.Icon });
+
+  function start(job: Job, todo: Entry[]) {
+    const run = begin(job, job.what);
+    if (run) void work(drive, job, todo, run, true);
+  }
+
+  async function look(job: Job) {
+    const run = begin(job, "Looking through the drive…");
+    if (!run) return;
+    setNotice(null);
+    try {
+      const found = await lookThrough(drive, null, job.kind, run.abort.signal);
+      if (!found) return;   // stopped
+      if (found.failed.length > 0) {
+        endRun(run.id);
+        setAsking({ job, ...found });
+      } else if (found.todo.length > 0) await work(drive, job, found.todo, run, true);
+      else endRun(run.id, "None are left that can be made: the missing ones have nothing to make them from, or wait for a rewrite.");
+    } catch {
+      endRun(run.id, "The drive couldn't be looked through.");
+    }
+  }
+
+  async function read(what: "dates" | "songs" | "lengths") {
+    setNotice(null);
+    setStarting(true);
+    try {
+      const { added } = await api.readMissing(drive, what);
+      if (added === 0) setNotice("Nothing is left to read: the missing ones were read before and have none, can't be read here, or are being read now.");
+      await queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      // Over before it was ever listed: nothing else says to count again.
+      const kind = what === "songs" ? "tags" : what;
+      const listed = queryClient.getQueryData<TaskList>(["tasks"])?.tasks.some((t) => t.kind === kind && t.drive === drive);
+      if (added > 0 && !listed) void queryClient.invalidateQueries({ queryKey: ["debug", drive], exact: true });
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : String(e));
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  const task = (kind: Task["kind"]) => tasks.find((t) => t.kind === kind);
+  const status = (t: Task) => [
+    t.state === "paused" ? "Paused" : t.state === "held" ? "Held with other background work" : "Working",
+    t.progress && `${n(t.progress.done)} of ${n(t.progress.total ?? 0)}`,
+    t.error,
+  ].filter(Boolean).join(" · ");
+
+  return {
+    /** A run of this tab's. */
+    here: (kind: "makethumbs" | "makepreviews") => {
+      const run = runs.find((r) => r.kind === kind);
+      if (run) {
+        return (
+          <Going text={run.total ? `${run.what} · ${n(run.done)} of ${n(run.total)}` : run.what} label="Stop" onStop={() => stopRun(run.id)} />
+        );
+      }
+      return <Button size="sm" onClick={() => void look(kind === "makethumbs" ? THUMBNAILS : PREVIEWS)}>Make missing</Button>;
+    },
+    /** A job of the server's. */
+    onServer: (what: "dates" | "songs" | "lengths", kind: Task["kind"]) => {
+      const t = task(kind);
+      if (t && t.state !== "paused") return <Going text={status(t)} label="Stop" disabled={busy} onStop={() => void act(t, "cancel")} />;
+      return (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" disabled={starting} onClick={() => void read(what)}>{t ? "Go on" : "Read missing"}</Button>
+          {t && <span className="text-muted">{status(t)}</span>}
+        </div>
+      );
+    },
+    /** Files are read whole for these, so its dialog says how much that is first. */
+    hashes: (
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" onClick={() => setHashing(true)}>{task("hashes") ? "Details" : "Hash missing…"}</Button>
+        {task("hashes") && <span className="tabular-nums text-muted">{status(task("hashes") as Task)}</span>}
+      </div>
+    ),
+    after: (
+      <>
+        {(notice || stopError) && <p role="status" className="mt-2 text-muted">{notice ?? stopError}</p>}
+        {hashing && <HashDialog drive={drive} onClose={() => setHashing(false)} />}
+        {asking && (
+          <MakeDialog
+            what={asking.job.kind === "makethumbs" ? "thumbnail" : "video preview"}
+            todo={asking.todo}
+            failed={asking.failed}
+            start={(files) => start(asking.job, files)}
+            onClose={() => setAsking(null)}
+          />
+        )}
+      </>
+    ),
+  };
+}
+
+function Going({ text, label, disabled = false, onStop }: { text: string; label: string; disabled?: boolean; onStop: () => void }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <Button size="sm" disabled={disabled} onClick={onStop}>{label}</Button>
+      <span className="tabular-nums text-muted">{text}</span>
+    </div>
+  );
+}
+
 /** How many have something, of those that could. */
-function Coverage({ title, have, total, note = [], parts = [] }: {
+function Coverage({ title, action, have, total, note = [], parts = [] }: {
   title: string;
+  /** What makes the missing ones, shown while some are. */
+  action?: ReactNode;
   have: number;
   total: number;
   note?: (string | false)[];
@@ -319,6 +474,7 @@ function Coverage({ title, have, total, note = [], parts = [] }: {
         </p>
       )}
       {notes.length > 0 && <p className="mt-0.5 text-xs text-muted">{notes.join(" · ")}</p>}
+      {have < total && action && <div className="mt-2">{action}</div>}
     </div>
   );
 }

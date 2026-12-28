@@ -32,6 +32,7 @@ from .config import Config
 from .drivestats import drive_stats
 from .gallery import Gallery
 from .hashing import HashScanner
+from .lengths import LengthScanner
 from .photodates import DateScanner
 from .music import library as music
 from .music import mixes, namida, playlists, queues, smart
@@ -435,6 +436,10 @@ class ReformatStart(BaseModel):
 class HashStart(BaseModel):
     #: Every file with no hash, not only those that share their size with another.
     all: bool = False
+
+
+class ReadMissing(BaseModel):
+    what: Literal["dates", "songs", "lengths"]
 
 
 class ChunkCount(BaseModel):
@@ -977,6 +982,7 @@ async def delete_drive(name: str, body: Unlock, request: Request, session: Sessi
     request.app.state.music_access.forget_drive(drive.id)
     request.app.state.dates.cancel(drive)
     request.app.state.hashes.cancel(drive)
+    request.app.state.lengths.cancel(drive)
     request.app.state.vision.cancel(drive)
     request.app.state.faces.cancel(drive)
     _changed(request)
@@ -2018,6 +2024,28 @@ async def debug_drive(request: Request, drive: Drive = Depends(unlocked_drive), 
                     "served": sum(traffic.served.get(i, 0) for i in ids)},
         "reformat": request.app.state.reformat.status(drive),
     }
+
+
+@router.post("/drives/{name}/debug/read")
+async def read_missing(body: ReadMissing, request: Request, drive: Drive = Depends(unlocked_drive),
+                       store: Storage = Depends(get_store), gallery: Gallery = Depends(get_gallery)):
+    """Reads what isn't known yet of every file in the drive that could have
+    it, in the background: `dates` taken, `songs`' details (with or without a
+    music library) or videos' `lengths`. `added` says how many files that
+    queued; a paused job goes on. Only when TGDRIVE_DEBUG is on."""
+    state = request.app.state
+    if not state.cfg.debug:
+        raise HTTPException(404, "debug details are off; set TGDRIVE_DEBUG=true")
+    if body.what == "dates":
+        scanner, ids = state.dates, gallery.undated(drive)
+    elif body.what == "songs":
+        songs = [e.id for e in store.files_under(drive) if music.is_audio(e.name)]
+        scanner, ids = state.scanner, [i for i, info in store.infos(drive, songs).items() if music.needs_tags(info)]
+    else:
+        scanner, ids = state.lengths, state.lengths.missing(drive)
+    added = scanner.add(drive, ids)["added"]
+    scanner.resume(drive)
+    return {"added": added}
 
 
 @router.post("/drives/{name}/traffic")
@@ -3847,6 +3875,7 @@ async def lifespan(app: FastAPI):
     app.state.gallery = Gallery(store)
     app.state.dates = DateScanner(store)
     app.state.hashes = HashScanner(store)
+    app.state.lengths = LengthScanner(store)
     store.watch = functools.partial(passing.watcher, store)
     store.watch_stored = functools.partial(passing.stored_watcher, store)
     app.state.history = History(store.conn)
@@ -3881,6 +3910,7 @@ async def lifespan(app: FastAPI):
         if ffmpeg is not None:
             app.state.server_sheets = ServerSheets(store, ffmpeg, auto=cfg.ffmpeg_after_upload)
             app.state.server_sheets.sharp = app.state.sharp
+            app.state.lengths.sheets = app.state.server_sheets
             app.state.server_sheets.on_made = functools.partial(_look_at_new, app)
             await app.state.server_sheets.start()
             live = store.live_video = LiveSheets(store, app.state.server_sheets)
@@ -3911,7 +3941,7 @@ async def lifespan(app: FastAPI):
     app.state.tasks = Tasks(store, app.state.uploads, app.state.imports, app.state.torrents, app.state.reformat,
                             app.state.scanner, app.state.server_sheets, backup, dates=app.state.dates,
                             hashes=app.state.hashes, vision=app.state.vision, faces=app.state.faces,
-                            vector_backup=vector_backup)
+                            vector_backup=vector_backup, lengths=app.state.lengths)
     try:
         yield
     finally:
@@ -3923,6 +3953,7 @@ async def lifespan(app: FastAPI):
         await app.state.torrents.stop()
         if live is not None:
             await live.stop()
+        await app.state.lengths.stop()   # before what serves files to its ffprobe
         if app.state.server_sheets is not None:
             await app.state.server_sheets.stop()
         await app.state.sharp.stop()

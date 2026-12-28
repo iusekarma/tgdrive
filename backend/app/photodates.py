@@ -68,7 +68,16 @@ def taken_at(created: int | None) -> dict:
 
 async def mp4_created(fetch: Fetch, size: int) -> int | None:
     """The movie's creation time (Unix seconds, UTC), or None."""
-    steps = mp4_steps(size)
+    return await _follow(mp4_steps(size), fetch)
+
+
+async def mp4_duration(fetch: Fetch, size: int) -> float | None:
+    """How long the movie is, in seconds, or None where its header doesn't say (a fragmented one)."""
+    return _mvhd_duration(await _follow(_mvhd_steps(size), fetch))
+
+
+async def _follow(steps: Generator, fetch: Fetch):
+    """Gives `steps` each range it asks for, and returns what it comes to."""
     try:
         want = next(steps)
         while True:
@@ -81,6 +90,11 @@ def mp4_steps(size: int) -> Generator[tuple[int, int], bytes, int | None]:
     """The reading itself: yields each range it needs, is sent its bytes
     (fewer if the file ends first) and returns the creation time or None.
     Each range starts after the one before it did, and is at most MOOV_HEAD long."""
+    return _mvhd_created((yield from _mvhd_steps(size)))
+
+
+def _mvhd_steps(size: int) -> Generator[tuple[int, int], bytes, bytes | None]:
+    """mp4_steps, returning what is in the `mvhd` box."""
     pos = 0
     for _ in range(64):   # top-level boxes are few; more is a broken file
         if pos + 8 > size:
@@ -96,25 +110,38 @@ def mp4_steps(size: int) -> Generator[tuple[int, int], bytes, int | None]:
         if box < header:
             return None
         if kind == b"moov":
-            return _mvhd_created((yield pos + header, min(pos + box, pos + header + MOOV_HEAD, size)))
+            return _mvhd((yield pos + header, min(pos + box, pos + header + MOOV_HEAD, size)))
         pos += box
     return None
 
 
-def _mvhd_created(moov: bytes) -> int | None:
+def _mvhd(moov: bytes) -> bytes | None:
     pos = 0
     while pos + 8 <= len(moov):
         box, kind = int.from_bytes(moov[pos:pos + 4], "big"), moov[pos + 4:pos + 8]
         if kind == b"mvhd":
-            body = moov[pos + 8:pos + box]
-            if len(body) < 12:
-                return None
-            created = int.from_bytes(body[4:12] if body[0] == 1 else body[4:8], "big") - MP4_EPOCH
-            return created if created >= EARLIEST else None
+            return moov[pos + 8:pos + box]
         if box < 8:
             return None
         pos += box
     return None
+
+
+def _mvhd_created(body: bytes | None) -> int | None:
+    if body is None or len(body) < 12:
+        return None
+    created = int.from_bytes(body[4:12] if body[0] == 1 else body[4:8], "big") - MP4_EPOCH
+    return created if created >= EARLIEST else None
+
+
+def _mvhd_duration(body: bytes | None) -> float | None:
+    if body is None or len(body) < 20:
+        return None
+    scale, length = (body[20:24], body[24:32]) if body[0] == 1 else (body[12:16], body[16:20])
+    if len(length) < (8 if body[0] == 1 else 4) or length == b"\xff" * len(length):   # all ones: not known
+        return None
+    per_second = int.from_bytes(scale, "big")
+    return (int.from_bytes(length, "big") / per_second or None) if per_second else None
 
 
 def needs_date(info: dict) -> bool:

@@ -845,6 +845,17 @@ size, and what the drive's photos, music and rows amount to. The
 queries run on the event loop; decrypting every name and file's details is
 done in a thread.
 
+`POST /api/drives/{name}/debug/read` (`{"what": "dates" | "songs" | "lengths"}`,
+`TGDRIVE_DEBUG` too) queues every file in the drive still without it, with
+`DateScanner`, the music `TagScanner` (no library needed) or `LengthScanner`.
+
+## lengths.py
+
+`LengthScanner` reads how long stored videos are: the `TagScanner` once more,
+listed in Tasks as `lengths`. An MP4 or MOV has it in its `mvhd` box
+(`photodates.mp4_duration`), found as its date is; other videos, and an MP4
+that doesn't say, are given to ffprobe, and left out where the server has none.
+
 ## passing.py
 
 Reads new files as their chunks pass through on the way to Telegram, so

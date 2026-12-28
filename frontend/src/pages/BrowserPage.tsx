@@ -26,7 +26,6 @@ import {
   Users,
   X,
   Wrench,
-  type LucideIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -45,8 +44,9 @@ import { DeleteMenuItem, Menu, MENU_ROW, MenuDivider, MenuItem } from "../compon
 import { Dock, Page, Toast, Topbar } from "../components/shell";
 import { SortMenu } from "../components/SortMenu";
 import { Viewer } from "../components/viewer";
-import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, TileSizeToggle, useSavedTileSize, useSavedView, ViewToggle } from "../components/ui";
+import { Button, ErrorNote, ICON_BUTTON, TileSizeToggle, useSavedTileSize, useSavedView, ViewToggle } from "../components/ui";
 import { LinksDialog } from "../components/LinksDialog";
+import { MakeDialog } from "../components/MakeDialog";
 import { Progress, useWork, WorkChip } from "../components/work";
 import { pickedFromInput, readDropped, useUploads, type Picked } from "../components/uploads";
 import { Finds, useFinds } from "../components/finds";
@@ -54,19 +54,19 @@ import { SongFileItems, songsAmongQuery, useSongsAmong } from "../music/files";
 import { usePlayer } from "../music/player";
 import { category, countCategories, type Category } from "../filters";
 import { refreshSoon } from "../refresh";
+import { canThumbnail, lookThrough, makeJobs, thumbnailFailed, work, type Job } from "../making";
 import type { RenameItem } from "../rename";
 import { useFuzzySearch, useSavedFlag } from "../saved";
 import {
-  canSheet, checkOldFormat, doneWaiting, FIRST_LEVELS, forgetSheets, isOldFormat, lacksSheet, makeStoredSheets, queueSheets, rewrittenVideos, sheetFailed,
-  sheetsAfterRewrite, sheetsOnServer, useWaitingForRewrite, type Waiting,
+  canSheet, doneWaiting, forgetSheets, isOldFormat, lacksSheet, rewrittenVideos, sheetFailed,
+  sheetsAfterRewrite, useWaitingForRewrite, type Waiting,
 } from "../sheets";
-import { beginRun, endRun, stopRun, takeNote, updateRun, useRuns, type Run, type RunKind } from "../runs";
-import { driveDebugPath, startMeasuring, useDebug } from "../debug";
+import { beginRun, endRun, stopRun, takeNote, useRuns, type Run, type RunKind } from "../runs";
+import { driveDebugPath, useDebug } from "../debug";
 import { DEFAULT_SORT, sortByColumn, sortEntries, useSavedSort, type Sort } from "../sorting";
-import { canHaveThumbnail, driveUrl, duplicatesUrl, formatSize, peopleUrl, previewKind, settingsUrl, trashUrl } from "../format";
+import { driveUrl, duplicatesUrl, formatSize, peopleUrl, previewKind, settingsUrl, trashUrl } from "../format";
 import {
-  forgetThumbnails, hasNoCover, hasNoTags, hasSongInfo, inMakeLane, makeThumbnail, MAKE_PARALLEL, readSongDetails,
-  regenerateThumbnail,
+  forgetThumbnails, hasNoCover, hasNoTags, hasSongInfo, regenerateThumbnail,
 } from "../thumbs";
 
 type Open =
@@ -654,11 +654,6 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     return { items: list, others };
   }
 
-  /** Images, videos, comics, PDFs and audio (its cover art); others have nothing to draw one from. */
-  const canThumbnail = (entry: Entry) =>
-    entry.kind === "file" && canHaveThumbnail(entry.name, entry.size);
-
-  const thumbnailFailed = (entry: Entry) => canThumbnail(entry) && !entry.thumb && !!entry.thumb_failed;
   const failedThumbnails = gathered ? [] : everything.filter(thumbnailFailed);
   const missingThumbnails = gathered ? [] : everything.filter((e) => canThumbnail(e) && !e.thumb && !e.thumb_failed && !hasNoCover(drive, e.id));
 
@@ -688,92 +683,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   const missingPreviews = gathered ? [] : everything.filter((e) => lacksSheet(e) && !isOldFormat(drive, e.id));
   const failedPreviews = gathered ? [] : everything.filter((e) => sheetFailed(e) && !isOldFormat(drive, e.id));
 
-  type Outcome = "done" | "bare" | "failed" | "cancelled";
-  type Job = {
-    kind: RunKind;
-    what: string;
-    Icon: LucideIcon;
-    /** Works on one file; "bare" when it has nothing to give (no cover art, no tags). */
-    /** `progress` says how far along the file is, 0 to 1, for files that take a while. */
-    /** `queued`: whether `queue` gave them all to the server already. */
-    step: (entry: Entry, signal: AbortSignal, progress: (fraction: number) => void, queued: boolean) => Promise<Outcome>;
-    /** Gives the whole run to the server at once, if it does this work. */
-    queue?: (todo: Entry[], signal: AbortSignal) => Promise<boolean>;
-    notes: (failed: number, bare: number, total: number) => string[];
-  };
-
-  const THUMBNAILS: Job = {
-    kind: "makethumbs",
-    what: "Making thumbnails",
-    Icon: Images,
-    step: async (entry, signal) => {
-      const made = await makeThumbnail(drive, entry, signal, learned);
-      refreshSoon(queryClient, drive);   // without one, it may be marked now, as one to leave out
-      if (made) return "done";
-      return hasNoCover(drive, entry.id) ? "bare" : "failed";
-    },
-    notes: (failed, bare, total) => [
-      failed ? `${failed} of ${total} files couldn't get a thumbnail.` : "",
-      bare ? `${bare} audio ${bare === 1 ? "file has" : "files have"} no cover art.` : "",
-    ],
-  };
-
-  const SONGS: Job = {
-    kind: "readsongs",
-    what: "Reading song details",
-    Icon: Music,
-    step: async (entry, signal) => {
-      const info = await readSongDetails(drive, entry, signal);
-      if (info) learned(info, entry.id);
-      return info ? "done" : hasNoTags(drive, entry.id) ? "bare" : "failed";
-    },
-    notes: (failed, bare, total) => [
-      failed ? `${failed} of ${total} songs couldn't be read.` : "",
-      bare ? `${bare} ${bare === 1 ? "song has" : "songs have"} no details in them.` : "",
-    ],
-  };
-
-  /** A video's first levels of preview sheets, from the server's copy: at the
-   * keyframes nearest each moment, or `exact`ly at them, which costs more. One in
-   * the old format is left for when it is rewritten: each frame would cost a
-   * whole piece of it from Telegram. */
-  const previewJob = (exact: boolean): Job => ({
-    kind: "makepreviews",
-    what: exact ? "Making exact video previews" : "Making video previews",
-    Icon: Film,
-    queue: (todo, signal) => queueSheets(drive, todo.map((e) => e.id), FIRST_LEVELS, exact, todo.some((e) => e.sheet_failed), signal),
-    step: (entry, signal, progress, queued) => {
-      const make = async (): Promise<Outcome> => {
-        if (signal.aborted) return "failed";
-        if (queued ? isOldFormat(drive, entry.id) : await checkOldFormat(drive, entry)) return "bare";
-        let cancelled = false;
-        const info = await makeStoredSheets(drive, entry, {
-          upTo: FIRST_LEVELS,
-          exact,
-          signal,
-          onProgress: progress,
-          queued,
-          keep: queued,   // stopping the run cancels them together
-          onCancelled: () => (cancelled = true),
-        });
-        if (!info) {
-          refreshSoon(queryClient, drive);   // it may be marked now, as one to leave out
-          return cancelled ? "cancelled" : "failed";
-        }
-        queryClient.setQueryData(infoKey(drive, entry.id), info);
-        refreshSoon(queryClient, drive);
-        return "done";
-      };
-      // Only followed while the server makes it, which mustn't hold up thumbnails being made here.
-      return queued || sheetsOnServer() ? make() : inMakeLane(make);
-    },
-    notes: (failed, bare, total) => [
-      failed ? `${failed} of ${total} videos couldn't get a preview.` : "",
-      bare === 1 ? "1 video is stored in the old format: it gets its preview once it's rewritten." : "",
-      bare > 1 ? `${bare} videos are stored in the old format: they get their previews once they're rewritten.` : "",
-    ],
-  });
-  const PREVIEWS = previewJob(false);
+  const { THUMBNAILS, SONGS, PREVIEWS, previewJob } = makeJobs(drive, queryClient, learned);
 
   /** Starts a run, unless this folder has one of the kind going. */
   function startRun(job: Job, what = job.what): Run | null {
@@ -782,51 +692,10 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     return run;
   }
 
-  /** A few files at a time, so Telegram and the browser's connections stay free for browsing. */
-  async function work(job: Job, todo: Entry[], run: Run) {
-    const { signal } = run.abort;
-    // With TGDRIVE_DEBUG, what the run took and moved is said when it's over.
-    const measured = debug ? await startMeasuring(drive, todo.map((e) => e.id)) : null;
-    if (signal.aborted) return;
-    const total = todo.length;
-    const count = { done: 0, bare: 0, failed: 0, cancelled: 0 };
-    let finished = 0;
-    // How far along each file being worked on is.
-    const partly = new Map<string, number>();
-    const show = () => {
-      if (signal.aborted) return;
-      const progress = finished + [...partly.values()].reduce((a, b) => a + b, 0);
-      updateRun(run.id, { what: job.what, done: finished, total, progress });
-    };
-    show();
-    if (job.kind === "makepreviews" && sheetsOnServer()) updateRun(run.id, { onServer: true });
-    const queued = todo.length > 1 && !!(await job.queue?.(todo, signal).catch(() => false));
-    if (signal.aborted) return;
-    const rest = todo.values();   // shared: each worker takes the next file
-    async function worker() {
-      for (const entry of rest) {
-        if (signal.aborted) return;
-        const outcome = await job.step(entry, signal, (fraction) => {
-          partly.set(entry.id, Math.min(1, Math.max(0, fraction)));
-          show();
-        }, queued);
-        partly.delete(entry.id);
-        if (signal.aborted) return;
-        count[outcome] += 1;
-        finished += 1;
-        show();
-      }
-    }
-    await Promise.all(Array.from({ length: MAKE_PARALLEL }, worker));
-    const notes = job.notes(count.failed, count.bare, total).filter(Boolean);
-    if (measured && !signal.aborted) notes.push(await measured(total));
-    endRun(run.id, notes.join(" ") || undefined);
-  }
-
   function runHere(job: Job, todo: Entry[]) {
     if (todo.length === 0) return;
     const run = startRun(job);
-    if (run) void work(job, todo, run);
+    if (run) void work(drive, job, todo, run, debug);
   }
 
   /** The same for many, asking first whether to try those that `failed` before too, if any did. */
@@ -846,25 +715,11 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     const run = startRun(job, "Looking through subfolders…");
     if (!run) return;
     let todo: Entry[];
-    let failed: Entry[] = [];
+    let failed: Entry[];
     try {
-      const { entries: files } = await api.tree(drive, parent);
-      if (run.abort.signal.aborted) return;
-      if (job === THUMBNAILS) {
-        todo = files.filter((e) => canThumbnail(e) && !e.thumb && !e.thumb_failed && !hasNoCover(drive, e.id));
-        failed = files.filter(thumbnailFailed);
-      } else if (job === PREVIEWS) {
-        todo = files.filter((e) => lacksSheet(e) && !isOldFormat(drive, e.id));
-        failed = files.filter((e) => sheetFailed(e) && !isOldFormat(drive, e.id));
-      } else {
-        const songs = files.filter((e) => previewKind(e.name, e.size) === "audio" && !hasNoTags(drive, e.id));
-        const known: Record<string, FileInfo> = {};
-        for (let i = 0; i < songs.length; i += 5000) {
-          Object.assign(known, await api.filesInfo(drive, songs.slice(i, i + 5000).map((e) => e.id)));
-          if (run.abort.signal.aborted) return;
-        }
-        todo = songs.filter((e) => e.id in known && !hasSongInfo(known[e.id]));
-      }
+      const found = await lookThrough(drive, parent, job.kind, run.abort.signal);
+      if (!found) return;   // stopped
+      ({ todo, failed } = found);
     } catch {
       return endRun(run.id, "The subfolders couldn't be looked through.");
     }
@@ -880,7 +735,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
           ? "Every video here and in the subfolders that can have a preview already has one."
           : "Every song here and in the subfolders already has its details.");
     }
-    await work(job, todo, run);
+    await work(drive, job, todo, run, debug);
   }
 
   function stopMaking(run: Run) {
@@ -949,7 +804,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     void queryClient.invalidateQueries({ queryKey: ["info", drive] });
     refreshSoon(queryClient, drive);
     if (todo === null) return endRun(run.id, "Rewritten videos couldn't be looked for; their previews will be made later.");
-    if (todo.length > 0) await work(PREVIEWS, todo, run);
+    if (todo.length > 0) await work(drive, PREVIEWS, todo, run, debug);
     else endRun(run.id);
     // Leaving the folder stops it and it starts again in the next; Stop gives up on them.
     if (!run.abort.signal.aborted) doneWaiting(drive, waiting);
@@ -1755,46 +1610,4 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
 function makeLabel(missing: number, failed: number, what: string) {
   const n = missing || failed;
   return `${missing ? "Make" : "Retry"} ${n.toLocaleString()} ${missing ? "" : "failed "}${what}${n === 1 ? "" : "s"}`;
-}
-
-/** Before a run over many files, some of which it failed on before: whether to try those again. */
-function MakeDialog({ what, todo, failed, start, onClose }: {
-  what: "thumbnail" | "video preview";
-  todo: Entry[];
-  failed: Entry[];
-  start: (files: Entry[]) => void;
-  onClose: () => void;
-}) {
-  const [again, setAgain] = useState(todo.length === 0);
-  const count = todo.length + (again ? failed.length : 0);
-  const files = (n: number) => `${n.toLocaleString()} ${what === "thumbnail" ? "file" : "video"}${n === 1 ? "" : "s"}`;
-  return (
-    <Dialog title={`Make ${what}s`} onClose={onClose}>
-      <p className="text-sm text-muted">
-        {todo.length > 0
-          ? `${files(todo.length)} here ${todo.length === 1 ? "has" : "have"} no ${what} yet.`
-          : `The only files here without a ${what} are ones it couldn't be made for.`}
-      </p>
-      <label className="mt-4 flex items-start gap-2.5 text-sm">
-        <input type="checkbox" className="mt-0.5" checked={again} onChange={(e) => setAgain(e.target.checked)} />
-        <span>
-          <span className="font-medium">Include {files(failed.length)} that failed before</span>
-          <span className="block text-muted">Each is read again, and will most likely fail again.</span>
-        </span>
-      </label>
-      <DialogActions>
-        <Button onClick={onClose}>Cancel</Button>
-        <Button
-          variant="primary"
-          disabled={count === 0}
-          onClick={() => {
-            onClose();
-            start(again ? [...todo, ...failed] : todo);
-          }}
-        >
-          Make {count.toLocaleString()} {what}{count === 1 ? "" : "s"}
-        </Button>
-      </DialogActions>
-    </Dialog>
-  );
 }

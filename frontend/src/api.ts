@@ -808,7 +808,7 @@ export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss"
 /** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line, "now" does what waits for its time. */
 export type Task = {
   id: string;
-  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "vision" | "faces" | "fullfaces" | "model" | "preview" | "pack" | "thumbs" | "backup"
+  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "lengths" | "vision" | "faces" | "fullfaces" | "model" | "preview" | "pack" | "thumbs" | "backup"
     /** What this tab itself is making (runs.ts); the server doesn't know of these. */
     | "makethumbs" | "makepreviews" | "readsongs";
   /** The drive it is in; null for uploads from browsers and the server's own work. */
@@ -1256,6 +1256,9 @@ export const api = {
     request<DebugDetails>("GET", `${drivePath(drive)}/nodes/${id}/debug`),
   /** Only when the server runs with TGDRIVE_DEBUG; 404 otherwise. */
   debugDrive: (drive: string) => request<DriveDebug>("GET", `${drivePath(drive)}/debug`),
+  /** Has the server read what is missing of every file in the drive; `added` says how many. Only with TGDRIVE_DEBUG. */
+  readMissing: (drive: string, what: "dates" | "songs" | "lengths") =>
+    request<{ added: number }>("POST", `${drivePath(drive)}/debug/read`, { what }),
   chunkFormats: (drive: string, id: string) =>
     request<FileChunks>("GET", `${drivePath(drive)}/files/${id}/chunks`),
   reformat: (drive: string) => request<ReformatStatus>("GET", `${drivePath(drive)}/reformat`),
