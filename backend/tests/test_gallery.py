@@ -154,9 +154,89 @@ class GalleryTest(unittest.TestCase):
         self.assertTrue(all(f["hidden"] for f in self.c.get(f"{DRIVE}/gallery/folders").json()["folders"]
                             if f["id"] != "root"))
         self.assertEqual(self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [top]}).status_code, 400)
+        # A hidden folder in the trash drops out of the list, and out of what is
+        # sent back to change it, but is hidden still once restored.
+        other = self.c.post(f"{DRIVE}/folders", json={"name": "Other"}).json()["id"]
+        self.c.post(f"{DRIVE}/nodes/trash", json={"ids": [shots]})
+        self.assertEqual(self.c.get(f"{DRIVE}/gallery/hidden").json(), {"folders": []})
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [other]})
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": []})
+        self.c.post(f"{DRIVE}/trash/restore", json={"ids": [shots]})
+        self.assertEqual([f["id"] for f in self.c.get(f"{DRIVE}/gallery/hidden").json()["folders"]], [shots])
         # A hidden folder deleted drops out of the list.
         self.c.post(f"{DRIVE}/nodes/delete", json={"ids": [shots]})
         self.assertEqual(self.c.get(f"{DRIVE}/gallery/hidden").json(), {"folders": []})
+
+    def test_feed(self):
+        trip = self.c.post(f"{DRIVE}/folders", json={"name": "Trip"}).json()["id"]
+        shots = self.c.post(f"{DRIVE}/folders", json={"name": "Shots", "parent_id": trip}).json()["id"]
+        hidden = self.c.post(f"{DRIVE}/folders", json={"name": "Hidden"}).json()["id"]
+        photo = self.upload("a.jpg", trip)
+        upright = self.upload("up.mp4", trip, {"duration": 20, "width": 1080, "height": 1920})
+        wide = self.upload("wide.mp4", None, {"duration": 30, "width": 1920, "height": 1080})
+        long = self.upload("long.mp4", shots, {"duration": 3600, "width": 720, "height": 1280})
+        unknown = self.upload("unknown.mp4", None)
+        secret = self.upload("secret.jpg", hidden)
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [hidden]})
+        url = f"{DRIVE}/gallery/feed"
+
+        def feed(seed=1, **settings):
+            if settings:
+                r = self.c.put(f"{url}/settings", json=settings)
+                self.assertEqual(r.status_code, 200, r.text)
+            r = self.c.get(url, params={"seed": seed, "limit": 200})
+            self.assertEqual(r.status_code, 200, r.text)
+            return r.json()
+
+        r = self.c.get(f"{url}/settings").json()
+        self.assertEqual(r, {"enabled": False, "photos": True, "videos": True, "vertical_only": False,
+                             "max_length": None, "include": [], "exclude": [], "count": 5, "unread": 1})
+        everything = {photo, upright, wide, long, unknown}
+        self.assertEqual({e["id"] for e in feed()["entries"]}, everything)   # the hidden folder left out
+        # The same seed, the same order, page after page; another, another order.
+        orders = {tuple(e["id"] for e in feed(seed)["entries"]) for seed in range(20)}
+        self.assertGreater(len(orders), 1)
+        paged = [e["id"] for o in (0, 2, 4) for e in self.c.get(url, params={"seed": 7, "offset": o, "limit": 2}).json()["entries"]]
+        self.assertEqual(paged, [e["id"] for e in feed(7)["entries"]])
+        self.assertEqual(next(e for e in feed()["entries"] if e["id"] == upright)["height"], 1920)
+
+        self.assertEqual({e["id"] for e in feed(photos=False)["entries"]}, {upright, wide, long, unknown})
+        # Unknown sizes and lengths are left out when they matter.
+        self.assertEqual({e["id"] for e in feed(vertical_only=True)["entries"]}, {upright, long})
+        self.assertEqual({e["id"] for e in feed(max_length=60)["entries"]}, {upright})
+        # Those two read the videos not read yet: here, one that isn't an MP4 at all.
+        end = time.monotonic() + 10
+        while (job := self._client.app.state.lengths.status(next(iter(self._client.app.state.lengths.jobs.values())).drive))["state"] != "done" and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertEqual((job["done"], job["failed"]), (0, 1))
+        self.assertEqual(feed(max_length=None, vertical_only=False, photos=True)["total"], 5)
+        # Settings not given stay as they are.
+        self.assertTrue(self.c.put(f"{url}/settings", json={"enabled": True}).json()["photos"])
+
+        self.assertEqual({e["id"] for e in feed(include=[trip])["entries"]}, {photo, upright, long})
+        self.assertEqual({e["id"] for e in feed(exclude=[shots])["entries"]}, {photo, upright})
+        # One in both is only excluded; a hidden folder shows when chosen.
+        r = self.c.put(f"{url}/settings", json={"include": [trip, hidden], "exclude": [trip]}).json()
+        self.assertEqual((r["include"], r["exclude"]), ([hidden], [trip]))
+        self.assertEqual({e["id"] for e in feed()["entries"]}, {secret})
+        # A folder's own feed: all in it, at any depth, whatever the folders chosen; what shows, as set.
+        own = lambda folder: {e["id"] for e in self.c.get(url, params={"seed": 1, "folder": folder}).json()["entries"]}
+        self.assertEqual(own(trip), {photo, upright, long})
+        self.assertEqual(own(shots), {long})
+        self.c.put(f"{url}/settings", json={"vertical_only": True, "max_length": 60})
+        self.assertEqual(own(trip), {photo, upright})
+        self.c.put(f"{url}/settings", json={"vertical_only": False, "max_length": None})
+        self.assertEqual(own("root"), {photo, upright, wide, long, unknown, secret})
+        self.assertEqual(self.c.get(url, params={"seed": 1, "folder": photo}).status_code, 400)
+        self.assertEqual(self.c.put(f"{url}/settings", json={"include": [photo]}).status_code, 400)
+        # A folder deleted drops out of the settings.
+        self.c.post(f"{DRIVE}/nodes/delete", json={"ids": [hidden]})
+        r = self.c.get(f"{url}/settings").json()
+        self.assertEqual((r["include"], r["exclude"]), ([], [trip]))
+        # Changing the feed leaves the hidden folders as they were, and the other way round.
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [shots]})
+        self.assertEqual(self.c.get(f"{url}/settings").json()["exclude"], [trip])
+        self.assertEqual([f["id"] for f in self.c.get(f"{DRIVE}/gallery/hidden").json()["folders"]], [shots])
 
     def test_starred_filter(self):
         trip = self.c.post(f"{DRIVE}/folders", json={"name": "Trip"}).json()["id"]

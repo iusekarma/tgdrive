@@ -18,6 +18,14 @@ the drive's gallery settings, sealed with the album key.
 A file whose date isn't when it was taken, and that hasn't been read for
 one (`dated` in its details), is `undated`: photodates.py reads it.
 
+The feed is the gallery shuffled, one at a time, as a phone app shows short
+videos: by its own settings (kept with the hidden folders), only photos or
+only videos, only upright videos, none longer than so long, only from some
+folders, never from others. A seed makes each shuffle, so one feed's pages
+follow on with nothing twice; a feed opened again has a new one. Each file's
+place comes from the seed and its own id alone, so one taken out or added
+leaves the others in the order they were in.
+
 An album is a name, sealed with the drive's album key, and a set of files.
 Its files show in the gallery's order, newest first. An album holds only
 photos and videos; anything else given is left out. A file in the trash
@@ -26,6 +34,7 @@ stays in its albums and shows again when restored; deleting it takes it out.
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import os
 import sqlite3
@@ -71,6 +80,11 @@ class Item:
     sheet: bool = False
     #: How many preview frames a video has, on all its levels.
     frames: int = 0
+    #: Seconds, of a video whose length is known.
+    duration: float | None = None
+    #: As shown; 0 when not known.
+    width: int = 0
+    height: int = 0
 
 
 def _taken(text: str) -> int | None:
@@ -145,9 +159,12 @@ class Gallery:
                     elif isinstance(info.get("modified"), int):
                         at, source = info["modified"], "modified"
                 sheets = (info.get("sheets") or {}) if kind == "video" else {}
+                duration = info.get("duration") if kind == "video" else None
                 items.append(Item(r["id"], kind, at, source, r["parent_id"], hidden,
                                   source != "taken" and not info.get("dated"),
-                                  sheets.get("levels", 0) > 0, frames_made(sheets)))
+                                  sheets.get("levels", 0) > 0, frames_made(sheets),
+                                  float(duration) if isinstance(duration, (int, float)) and duration > 0 else None,
+                                  _size(info.get("width")), _size(info.get("height"))))
         items.sort(key=lambda i: (-i.at, i.id))
         return items
 
@@ -291,20 +308,33 @@ class Gallery:
         """Photos and videos with no date taken and not read for one yet, newest first."""
         return [i.id for i in self.items(drive) if i.undated]
 
-    # --- hidden folders -------------------------------------------------------
+    # --- settings: hidden folders and the feed ---------------------------------
+
+    def _settings(self, drive: Drive) -> dict:
+        row = self.conn.execute("SELECT settings_enc FROM gallery_settings WHERE drive_id = ?", (drive.id,)).fetchone()
+        return {} if row is None else json.loads(drive.keys.open_gallery(drive.id, row["settings_enc"]))
+
+    def _save(self, drive: Drive, **changed) -> None:
+        blob = drive.keys.seal_gallery(drive.id, json.dumps({**self._settings(drive), **changed}).encode())
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO gallery_settings (drive_id, settings_enc, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (drive_id) DO UPDATE SET settings_enc = excluded.settings_enc, updated_at = excluded.updated_at",
+                (drive.id, blob, int(time.time())))
 
     def hidden(self, drive: Drive) -> list[str]:
         """The folders hidden from the gallery, as chosen (some may be gone since)."""
-        row = self.conn.execute("SELECT settings_enc FROM gallery_settings WHERE drive_id = ?", (drive.id,)).fetchone()
-        if row is None:
-            return []
-        return json.loads(drive.keys.open_gallery(drive.id, row["settings_enc"]))["hidden"]
+        return self._settings(drive).get("hidden", [])
 
     def hidden_folders(self, drive: Drive) -> list[dict]:
-        """The hidden folders still in the drive, each with the folders it is in."""
+        """The hidden folders still in the drive, each with the folders it is in.
+        Those in the trash, or in a folder there, are left out: nothing in them
+        shows in Photos anyway. They stay chosen, so one restored is hidden again."""
         out = []
         for folder_id in self.hidden(drive):
             try:
+                if self.store.in_trash(drive, folder_id):
+                    continue
                 path = self.store.path(drive, folder_id)
             except NotFound:
                 continue
@@ -313,8 +343,15 @@ class Gallery:
 
     def set_hidden(self, drive: Drive, folder_ids: list[str]) -> None:
         """Replaces the hidden folders. Each must be a folder in the drive;
-        ones since deleted are dropped."""
+        ones since deleted are dropped. Ones hidden before and in the trash
+        now are kept, as hidden_folders doesn't list them to be sent back."""
         keep = []
+        for folder_id in self.hidden(drive):
+            try:
+                if folder_id not in folder_ids and self.store.in_trash(drive, folder_id):
+                    keep.append(folder_id)
+            except NotFound:
+                pass
         for folder_id in dict.fromkeys(folder_ids):
             try:
                 if self.store.stat(drive, folder_id).kind != "dir":
@@ -324,12 +361,72 @@ class Gallery:
                     continue   # deleted since it was hidden
                 raise
             keep.append(folder_id)
-        blob = drive.keys.seal_gallery(drive.id, json.dumps({"hidden": keep}).encode())
-        with self.conn:
-            self.conn.execute(
-                "INSERT INTO gallery_settings (drive_id, settings_enc, updated_at) VALUES (?, ?, ?) "
-                "ON CONFLICT (drive_id) DO UPDATE SET settings_enc = excluded.settings_enc, updated_at = excluded.updated_at",
-                (drive.id, blob, int(time.time())))
+        self._save(drive, hidden=keep)
+
+    def feed_settings(self, drive: Drive) -> dict:
+        """The feed's settings (FEED_DEFAULTS for those never set). Folders
+        since deleted, or in the trash, are left out of `include` and `exclude`."""
+        out = {**FEED_DEFAULTS, **self._settings(drive).get("feed", {})}
+        for key in ("include", "exclude"):
+            out[key] = [f for f in out[key] if self._live_folder(drive, f)]
+        return out
+
+    def set_feed(self, drive: Drive, settings: Mapping) -> dict:
+        """Changes the feed's settings given; the rest stay. Each folder
+        given must be one in the drive; one in both lists is only excluded."""
+        old = {**FEED_DEFAULTS, **self._settings(drive).get("feed", {})}
+        new = {**old, **{k: v for k, v in settings.items() if k in FEED_DEFAULTS}}
+        for key in ("include", "exclude"):
+            new[key] = list(dict.fromkeys(new[key]))
+            for folder_id in new[key]:
+                if folder_id not in old[key] and self.store.stat(drive, folder_id).kind != "dir":
+                    raise StorageError("only folders can be chosen")
+        new["include"] = [f for f in new["include"] if f not in new["exclude"]]
+        self._save(drive, feed=new)
+        return self.feed_settings(drive)
+
+    def _live_folder(self, drive: Drive, folder_id: str) -> bool:
+        try:
+            return self.store.stat(drive, folder_id).kind == "dir" and not self.store.in_trash(drive, folder_id)
+        except NotFound:
+            return False
+
+    def feed(self, drive: Drive, seed: int, settings: Mapping | None = None, within: str | None = None) -> list[Item]:
+        """The photos and videos the feed shows, in the order `seed` shuffles
+        them to. Folders hidden from the gallery are left out, unless one is
+        chosen in `include`, or is in one chosen there that is itself hidden:
+        a folder chosen doesn't bring back those hidden inside it. Videos of
+        a length or a size not known yet are left out when it matters.
+
+        `within`: what is in this folder instead, at any depth, hidden or not,
+        as a folder's own feed: what it shows is chosen as above, but not where from."""
+        s = self.feed_settings(drive) if settings is None else {**FEED_DEFAULTS, **settings}
+        kinds = {k for k, on in (("image", s["photos"]), ("video", s["videos"])) if on}
+        if within is not None:
+            items = self.within(drive, self._folder(drive, within))
+            shown_hidden, left_out = {i.parent_id for i in items}, set()
+        else:
+            include = set(s["include"])
+            items = self.under(drive, include) if include else self.items(drive)
+            shown_hidden = self._under(drive, include & self._under(drive, set(self.hidden(drive))))
+            left_out = self._under(drive, set(s["exclude"]))
+        longest = s["max_length"]
+
+        def shows(item: Item) -> bool:
+            if item.kind not in kinds or item.parent_id in left_out:
+                return False
+            if item.hidden and item.parent_id not in shown_hidden:
+                return False
+            if item.kind == "video":
+                if longest and (item.duration is None or item.duration > longest):
+                    return False
+                if s["vertical_only"] and not item.height > item.width:
+                    return False
+            return True
+
+        salt = str(seed).encode()
+        return sorted((i for i in items if shows(i)),
+                      key=lambda i: hashlib.blake2b(i.id.encode(), digest_size=8, key=salt).digest())
 
     @staticmethod
     def months(items: list[Item]) -> list[tuple[str, int]]:
@@ -448,6 +545,15 @@ class Gallery:
         self._row(drive, album_id)
         with self.conn:
             self.conn.execute("DELETE FROM albums WHERE id = ?", (album_id,))
+
+
+#: The feed's settings as they are until changed. `max_length`: seconds, or None for any.
+FEED_DEFAULTS: dict = {"enabled": False, "photos": True, "videos": True, "vertical_only": False,
+                       "max_length": None, "include": [], "exclude": []}
+
+
+def _size(value) -> int:
+    return value if isinstance(value, int) and value > 0 else 0
 
 
 def _check_name(name: str) -> str:

@@ -71,9 +71,19 @@ async def mp4_created(fetch: Fetch, size: int) -> int | None:
     return await _follow(mp4_steps(size), fetch)
 
 
-async def mp4_duration(fetch: Fetch, size: int) -> float | None:
-    """How long the movie is, in seconds, or None where its header doesn't say (a fragmented one)."""
-    return _mvhd_duration(await _follow(_mvhd_steps(size), fetch))
+async def mp4_length(fetch: Fetch, size: int) -> dict:
+    """How long the movie is, in seconds (`duration`), and its picture's
+    `width` and `height` as shown (turned a quarter if its track says so), of
+    what its header says: a fragmented one doesn't say how long. {} if neither."""
+    moov = await _follow(_moov_steps(size), fetch)
+    found: dict = {}
+    duration = _mvhd_duration(_mvhd(moov))
+    if duration:
+        found["duration"] = round(duration, 3)
+    shape = tkhd_shape(moov)
+    if shape:
+        found["width"], found["height"] = shape
+    return found
 
 
 async def _follow(steps: Generator, fetch: Fetch):
@@ -90,11 +100,11 @@ def mp4_steps(size: int) -> Generator[tuple[int, int], bytes, int | None]:
     """The reading itself: yields each range it needs, is sent its bytes
     (fewer if the file ends first) and returns the creation time or None.
     Each range starts after the one before it did, and is at most MOOV_HEAD long."""
-    return _mvhd_created((yield from _mvhd_steps(size)))
+    return _mvhd_created(_mvhd((yield from _moov_steps(size))))
 
 
-def _mvhd_steps(size: int) -> Generator[tuple[int, int], bytes, bytes | None]:
-    """mp4_steps, returning what is in the `mvhd` box."""
+def _moov_steps(size: int) -> Generator[tuple[int, int], bytes, bytes | None]:
+    """mp4_steps, returning the start of what is in the `moov` box: at most MOOV_HEAD."""
     pos = 0
     for _ in range(64):   # top-level boxes are few; more is a broken file
         if pos + 8 > size:
@@ -110,20 +120,43 @@ def _mvhd_steps(size: int) -> Generator[tuple[int, int], bytes, bytes | None]:
         if box < header:
             return None
         if kind == b"moov":
-            return _mvhd((yield pos + header, min(pos + box, pos + header + MOOV_HEAD, size)))
+            return (yield pos + header, min(pos + box, pos + header + MOOV_HEAD, size))
         pos += box
     return None
 
 
-def _mvhd(moov: bytes) -> bytes | None:
+def _children(data: bytes):
+    """(kind, body) of each box in `data`, those cut off at its end cut short too."""
     pos = 0
-    while pos + 8 <= len(moov):
-        box, kind = int.from_bytes(moov[pos:pos + 4], "big"), moov[pos + 4:pos + 8]
-        if kind == b"mvhd":
-            return moov[pos + 8:pos + box]
+    while pos + 8 <= len(data):
+        box, kind = int.from_bytes(data[pos:pos + 4], "big"), data[pos + 4:pos + 8]
         if box < 8:
-            return None
+            return
+        yield kind, data[pos + 8:pos + box]
         pos += box
+
+
+def _mvhd(moov: bytes | None) -> bytes | None:
+    return next((body for kind, body in _children(moov or b"") if kind == b"mvhd"), None)
+
+
+def tkhd_shape(moov: bytes | None) -> tuple[int, int] | None:
+    """(width, height) of the first track with a picture, as shown: its
+    `tkhd` box has the size, and a matrix that may turn it a quarter (as a
+    phone holds a video upright). None if no track in `moov` says."""
+    for kind, trak in _children(moov or b""):
+        if kind != b"trak":
+            continue
+        body = next((b for k, b in _children(trak) if k == b"tkhd"), None)
+        if not body:
+            continue
+        at = 52 if body[0] == 1 else 40   # the matrix, after the times, ids and volume
+        if len(body) < at + 44:
+            continue
+        a, b = (int.from_bytes(body[at + i:at + i + 4], "big", signed=True) for i in (0, 4))
+        w, h = (int.from_bytes(body[at + i:at + i + 4], "big") >> 16 for i in (36, 40))
+        if w > 0 and h > 0:   # sound has none
+            return (h, w) if abs(b) > abs(a) else (w, h)
     return None
 
 

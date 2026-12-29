@@ -30,7 +30,7 @@ from .backup import BackupScheduler
 from .chunkcache import DiskCache
 from .config import Config
 from .drivestats import drive_stats
-from .gallery import Gallery
+from .gallery import Gallery, Item as GalleryItem
 from .hashing import HashScanner
 from .lengths import LengthScanner
 from .photodates import DateScanner
@@ -338,6 +338,18 @@ class AlbumUpdate(BaseModel):
 
 class HiddenFolders(BaseModel):
     ids: list[str] = Field(max_length=10_000)
+
+
+class FeedSettings(BaseModel):
+    """The feed in Photos (see gallery.py); those left out stay as they are.
+    `max_length`: seconds a video may last at most, or null for any."""
+    enabled: bool | None = None
+    photos: bool | None = None
+    videos: bool | None = None
+    vertical_only: bool | None = None
+    max_length: Annotated[int | None, Field(ge=1, le=86_400)] = None
+    include: list[str] | None = Field(None, max_length=1000)
+    exclude: list[str] | None = Field(None, max_length=1000)
 
 
 class DatesStart(BaseModel):
@@ -1210,12 +1222,70 @@ async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] 
         # Of these, how many have no date taken and weren't read for one yet.
         "undated": sum(i.undated for i in items) if first else None,
         "entries": [
-            {**asdict(e), "media": item.kind, "at": item.at, "source": item.source, "local": item.source == "taken",
-             "path": [{"id": p.id, "name": p.name} for p in path],
+            {**_gallery_entry(e, item, path),
              **({"score": ranked[e.id].score, "moment": ranked[e.id].moment} if ranked is not None else {})}
             for e, item, path in gallery.page(drive, items, offset, limit)
         ],
     }
+
+
+def _gallery_entry(e: Entry, item: GalleryItem, path: list[Entry]) -> dict:
+    return {**asdict(e), "media": item.kind, "at": item.at, "source": item.source, "local": item.source == "taken",
+            "path": [{"id": p.id, "name": p.name} for p in path]}
+
+
+@router.get("/drives/{name}/gallery/feed")
+async def gallery_feed(seed: Annotated[int, Query(ge=0, le=2**53)], folder: str | None = None,
+                       offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=200)] = 20,
+                       drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+    """The feed: photos and videos as its settings choose (see
+    /gallery/feed/settings), shuffled by `seed`, `limit` from `offset`. The
+    same seed gives the same order while the drive doesn't change, so pages
+    follow on; a new one, a new shuffle. With `folder`, only what is in that
+    folder ("root": all of the drive), at any depth, hidden or not, whatever
+    the settings' folders. Entries are as in /gallery, with a video's
+    `duration`, `width` and `height` where known (0 for not known)."""
+    items = gallery.feed(drive, seed, within=folder)
+    return {
+        "total": len(items),
+        "entries": [
+            {**_gallery_entry(e, item, path), "duration": item.duration, "width": item.width, "height": item.height}
+            for e, item, path in gallery.page(drive, items, offset, limit)
+        ],
+    }
+
+
+@router.get("/drives/{name}/gallery/feed/settings")
+async def gallery_feed_settings(request: Request, drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+    """Whether the feed is on (`enabled`: Photos offers it), whether it shows
+    `photos` and `videos`, only upright videos (`vertical_only`), none longer
+    than `max_length` seconds (null: any), only from folders in `include`
+    (none: all of the drive) and never from those in `exclude`, at any depth.
+    Folders hidden from Photos stay out unless chosen in `include`. `count`:
+    how many it shows; `unread`: how many videos of the drive have no length
+    or size read yet, which those two settings leave out until they have."""
+    return _feed_settings(request, drive, gallery, gallery.feed_settings(drive))
+
+
+@router.put("/drives/{name}/gallery/feed/settings")
+async def set_gallery_feed_settings(body: FeedSettings, request: Request, drive: Drive = Depends(unlocked_drive),
+                                    gallery: Gallery = Depends(get_gallery)):
+    """Changes the feed's settings given (a `max_length` given as null: any
+    length). With `vertical_only` or a `max_length`, the videos of no known
+    length or size are read for them, on the server, in the background."""
+    given = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None or k == "max_length"}
+    settings = gallery.set_feed(drive, given)
+    if settings["videos"] and (settings["vertical_only"] or settings["max_length"]):
+        lengths = request.app.state.lengths
+        ids = lengths.missing(drive)
+        if ids:
+            lengths.add(drive, ids)
+            lengths.resume(drive)
+    return _feed_settings(request, drive, gallery, settings)
+
+
+def _feed_settings(request: Request, drive: Drive, gallery: Gallery, settings: dict) -> dict:
+    return {**settings, "count": len(gallery.feed(drive, 0)), "unread": len(request.app.state.lengths.missing(drive))}
 
 
 # Searching photos and videos by what is in them: see app/vision/search.py.

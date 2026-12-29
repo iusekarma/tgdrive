@@ -1860,7 +1860,7 @@ class Storage:
 
     def _live_dir(self, drive: Drive, folder: str | None) -> None:
         self._dir(drive, folder)
-        if self._in_trash(drive, folder):
+        if self.in_trash(drive, folder):
             raise NotFound("that folder is in the trash")
 
     def duplicates(self, drive: Drive, limit: int | None = None, folder: str | None = None,
@@ -2096,7 +2096,7 @@ class Storage:
         for node_id in made:
             self._dir(drive, node_id)
         self.restore(drive, trashed)
-        homes = {p: None if self._in_trash(drive, p) else p for p in {p for _, p, _ in moved}}
+        homes = {p: None if self.in_trash(drive, p) else p for p in {p for _, p, _ in moved}}
         taken = {p: self._names_in(drive, p) for p in set(homes.values())}
         with self.conn:
             for node_id, parent_id, name in moved:
@@ -3239,7 +3239,7 @@ class Storage:
                 [(int(time.time()), n) for n in node_ids])
         self.version += 1
 
-    def _in_trash(self, drive: Drive, node_id: str | None) -> bool:
+    def in_trash(self, drive: Drive, node_id: str | None) -> bool:
         """Whether the node or a folder above it is in the trash."""
         while node_id is not None:
             row = self._node(drive, node_id)
@@ -3266,7 +3266,7 @@ class Storage:
             if row["trashed_at"] is None:
                 continue
             parent_id = row["parent_id"]
-            if self._in_trash(drive, parent_id):
+            if self.in_trash(drive, parent_id):
                 parent_id = None
             if parent_id not in taken:
                 taken[parent_id] = self._names_in(drive, parent_id)
@@ -3322,7 +3322,7 @@ class Storage:
         starred = {r["id"] for r in rows}
         out = []
         for r in rows:
-            if r["trashed_at"] is not None or self._in_trash(drive, r["parent_id"]):
+            if r["trashed_at"] is not None or self.in_trash(drive, r["parent_id"]):
                 continue
             out.append((self._entry(drive, r, starred), r["starred_at"], self.path(drive, r["parent_id"])))
         return out

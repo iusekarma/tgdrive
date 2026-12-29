@@ -5,6 +5,7 @@ import {
   EyeOff,
   ImagePlus,
   Fingerprint,
+  GalleryVerticalEnd,
   HardDrive,
   KeyRound,
   Layers,
@@ -33,19 +34,20 @@ import { SearchDrive } from "../components/finds";
 import { FolderName } from "../components/FolderPicker";
 import { MusicAppsDialog } from "../components/MusicAppsDialog";
 import { Trail } from "../components/pageBars";
+import { FeedSettingsDialog, useFeedSettings } from "../components/feed";
 import { FacesDialog, facesWaiting, useFaces } from "../components/people";
 import { Page, Topbar } from "../components/shell";
 import { Button, ErrorNote, Switch, useSubmit } from "../components/ui";
 import { useUploads } from "../components/uploads";
 import { useWork, WorkChip } from "../components/work";
 import { driveDebugPath, useDebug } from "../debug";
-import { driveUrl, duplicatesUrl, photoFoldersUrl, settingsUrl } from "../format";
+import { driveUrl, duplicatesUrl, feedUrl, photoFoldersUrl, settingsUrl } from "../format";
 import { LibraryDialog } from "../music/LibraryDialog";
 import { plural } from "../music/pieces";
 import { forgetThumbnails } from "../thumbs";
 
 type Open =
-  | { type: "faces" | "content" | "library" | "apps" | "hashes" | "reformat" | "rename" | "webdav" | "delete" }
+  | { type: "faces" | "content" | "feed" | "library" | "apps" | "hashes" | "reformat" | "rename" | "webdav" | "delete" }
   | { type: "password"; action: PasswordAction }
   | { type: "recoveryKey"; recoveryKey: string }
   | null;
@@ -113,6 +115,7 @@ export default function SettingsPage() {
   const vision = useContentSearch(drive);
   const dates = useQuery({ queryKey: ["dates", drive], queryFn: () => api.datesJob(drive) });
   const hidden = useQuery({ queryKey: hiddenKey(drive), queryFn: () => api.galleryHidden(drive) });
+  const feed = useFeedSettings(drive);
   const music = useQuery({ queryKey: ["music", drive, "overview"], queryFn: () => api.music(drive) });
   const apps = useQuery({ queryKey: ["music-access", drive], queryFn: () => api.musicAccess(drive) });
   const hashes = useQuery({ queryKey: ["hashes", drive], queryFn: () => api.hashes(drive) });
@@ -227,7 +230,15 @@ export default function SettingsPage() {
               title="Hidden folders"
               state={hidden.data && (hiddenCount > 0 ? `${plural(hiddenCount, "folder")} kept out of Photos` : "None. A folder’s menu in Files hides it from Photos")}
             >
-              {hiddenCount > 0 && button("See them", "Hidden folders", () => navigate(photoFoldersUrl(drive)))}
+              {hiddenCount > 0 && button("See them", "Hidden folders", () => navigate(`${photoFoldersUrl(drive)}#hidden-folders`))}
+            </Setting>
+            <Setting
+              Icon={GalleryVerticalEnd}
+              title="Feed"
+              state={feed.data && (feed.data.enabled ? `On: ${countText(feed.data.count)}, shuffled, one at a time` : "Off")}
+            >
+              {feed.data?.enabled && button("Open", "Feed", () => navigate(feedUrl(drive)))}
+              {feed.data && button("Change", "Feed", set("feed"))}
             </Setting>
           </Section>
 
@@ -315,6 +326,7 @@ export default function SettingsPage() {
 
       {open?.type === "faces" && <FacesDialog drive={drive} onClose={close} />}
       {open?.type === "content" && <ContentSearchDialog drive={drive} onClose={close} />}
+      {open?.type === "feed" && feed.data && <FeedSettingsDialog drive={drive} settings={feed.data} onClose={close} />}
       {open?.type === "library" && music.data && <LibraryDialog drive={drive} settings={music.data.settings} onClose={close} />}
       {open?.type === "apps" && <MusicAppsDialog drive={drive} isProtected={info?.protected ?? true} onClose={close} />}
       {open?.type === "hashes" && <HashDialog drive={drive} onClose={close} />}

@@ -35,6 +35,7 @@ import { infoKey } from "../fileinfo";
 import { ReformatDialog, useRewrite } from "../components/driveDialogs";
 import { AddCards, AddMenu, Breadcrumbs, downloadZip as zip, FilterTabs, RewriteMenuItem, SearchBox, SelectionBar, ShortcutsDialog } from "../components/browserBars";
 import { AddToAlbumDialog, hiddenKey, PhotosMenuItem, useHideFolder } from "../components/albums";
+import { FeedMenuItem } from "../components/feed";
 import { usePeopleHere } from "../components/people";
 import { DetailsDialog, DetailsPanel } from "../components/details";
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
@@ -884,6 +885,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                 </MenuItem>
               )}
               {entry.kind === "dir" && <PhotosMenuItem drive={drive} folder={entry.id} close={closeMenu} />}
+              {entry.kind === "dir" && <FeedMenuItem drive={drive} folder={entry.id} close={closeMenu} />}
               {entry.kind === "dir" && people && (
                 <MenuItem onSelect={() => (closeMenu(), navigate(peopleUrl(drive, entry.id)))}>
                   <Users size={16} />
@@ -1179,39 +1181,6 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                     {wide ? "Search this folder only" : "Search whole drive"}
                   </button>
                 )}
-                {!busy("makethumbs") && missingThumbnails.length + failedThumbnails.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => runMany(THUMBNAILS, missingThumbnails, failedThumbnails)}
-                    title={`${missingThumbnails.length + failedThumbnails.length} images, videos, comics, PDFs and audio files here have no thumbnail${failedThumbnails.length ? `; ${failedThumbnails.length} couldn't get one before` : ""}`}
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-ink/6 px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/10"
-                  >
-                    <Images size={14} aria-hidden="true" />
-                    {makeLabel(missingThumbnails.length, failedThumbnails.length, "thumbnail")}
-                  </button>
-                )}
-                {!makingPreviews && missingPreviews.length + failedPreviews.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => runMany(PREVIEWS, missingPreviews, failedPreviews)}
-                    title={`Make frames to scrub through for the videos here that don't have them yet${failedPreviews.length ? `; ${failedPreviews.length} couldn't get them before` : ""}`}
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-ink/6 px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/10"
-                  >
-                    <Film size={14} aria-hidden="true" />
-                    {makeLabel(missingPreviews.length, failedPreviews.length, "video preview")}
-                  </button>
-                )}
-                {!busy("readsongs") && unreadSongs.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => runHere(SONGS, unreadSongs)}
-                    title={`Read the title, artist and album of ${unreadSongs.length} ${unreadSongs.length === 1 ? "song" : "songs"} here that don't have them yet`}
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-ink/6 px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/10"
-                  >
-                    <Music size={14} aria-hidden="true" />
-                    Read details of {unreadSongs.length.toLocaleString()} {unreadSongs.length === 1 ? "song" : "songs"}
-                  </button>
-                )}
                 <WorkChip tasks={rewriteWork} onDetails={() => setOpen({ type: "reformat" })} />
                 {!gathered && (!allBusy || parent !== null || debug) && (
                   <Menu label="More for this folder" trigger={<MoreHorizontal size={16} />} buttonClass={`${ICON_BUTTON} !h-7 !w-7`} width="w-72">
@@ -1224,6 +1193,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                               Find duplicates here
                             </MenuItem>
                             <PhotosMenuItem drive={drive} folder={parent} close={close} />
+                            <FeedMenuItem drive={drive} folder={parent} close={close} />
                             {people && (
                               <MenuItem onSelect={() => (close(), navigate(peopleUrl(drive, parent)))}>
                                 <Users size={16} />
@@ -1246,6 +1216,26 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                               ))}
                             {!allBusy && <MenuDivider />}
                           </>
+                        )}
+                        {parent === null && <FeedMenuItem drive={drive} folder="root" close={close} />}
+                        {/* What is right here, with how many, when some are still to do. */}
+                        {!busy("makethumbs") && missingThumbnails.length + failedThumbnails.length > 0 && (
+                          <MenuItem onSelect={() => (close(), runMany(THUMBNAILS, missingThumbnails, failedThumbnails))}>
+                            <Images size={16} />
+                            {makeLabel(missingThumbnails.length, failedThumbnails.length, "thumbnail")}
+                          </MenuItem>
+                        )}
+                        {!makingPreviews && missingPreviews.length + failedPreviews.length > 0 && (
+                          <MenuItem onSelect={() => (close(), runMany(PREVIEWS, missingPreviews, failedPreviews))}>
+                            <Film size={16} />
+                            {makeLabel(missingPreviews.length, failedPreviews.length, "video preview")}
+                          </MenuItem>
+                        )}
+                        {!busy("readsongs") && unreadSongs.length > 0 && (
+                          <MenuItem onSelect={() => (close(), runHere(SONGS, unreadSongs))}>
+                            <Music size={16} />
+                            Read details of {unreadSongs.length.toLocaleString()} {unreadSongs.length === 1 ? "song" : "songs"}
+                          </MenuItem>
                         )}
                         {!busy("makethumbs") && (
                           <MenuItem onSelect={() => (close(), void runDeep(THUMBNAILS))}>

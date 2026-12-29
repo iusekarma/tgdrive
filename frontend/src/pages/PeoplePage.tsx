@@ -5,7 +5,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 
 import { api, type Person } from "../api";
 import { countText } from "../components/albums";
-import { Bar, Empty, Tabs } from "../components/galleryBars";
+import { Bar, CardsSkeleton, Empty, Tabs } from "../components/galleryBars";
 import { Menu, MenuChoice, MenuItem } from "../components/menu";
 import { BarButton, SelectionFrame } from "../components/browserBars";
 import { OrderMenu } from "../components/SortMenu";
@@ -340,6 +340,7 @@ export default function PeoplePage() {
             </Empty>
           )}
           {faces.list}
+          {here?.enabled && !byFace && people.isPending && <CardsSkeleton columns={columns} count={12} round lines={1} />}
           {shown.length > 0 && cards(shown)}
           {unsure.length > 0 && (
             <section className={shown.length > 0 ? "mt-12" : "mt-6"} aria-labelledby="unsure-people">

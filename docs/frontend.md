@@ -56,6 +56,7 @@ invalidation refreshes everything affected:
 | `["nodes", drive, "search-folders", q, fuzzy]` | `GET /search?folders=true`, for the folder pickers (`useFolderSearch`) | Same prefix |
 | `["nodes", drive, "gallery", kind, album, folder, person, starred, oldestFirst, q, fuzzy, byContent, like]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
 | `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
+| `["nodes", drive, "feed", seed]`, `["nodes", drive, "feed-settings"]` | Pages of `GET /gallery/feed`, and its settings | Same prefix; set from the settings dialog's answer |
 | `["dates", drive]` | `GET /gallery/dates`: the date-reading job, and how many files are undated | Polled every 1.5 s while it runs, every 10 s while the timeline has undated files |
 | `["vision"]`, `["vision", drive]` | `GET /vision` and `/drives/{name}/vision` (`useContentSearch`) | Polled every 1 s while a model downloads, every 2 s while files are looked at |
 | `["faces"]`, `["faces", drive]` | `GET /faces` and `/drives/{name}/faces` (`useFaces`) | Polled every 1 s while the model downloads, every 2 s while photos are looked at or faces grouped; when that changes who is who, everything below and the gallery is refreshed |
@@ -727,6 +728,25 @@ name. Where a search finds someone by one of those, it says which (`foundBy`).
 folders they are in instead, until something is searched for, and `/folders/:folderId` after it their photos
 right in one of them. Unlike `/photos/folders/:folderId/people/:personId`, that leaves out the folders inside it,
 so it has as many as its card says.
+
+## pages/FeedPage.tsx
+
+`/photos/feed`: photos and videos one at a time, full screen, shuffled by a
+seed picked as it opens (and again by Shuffle, or after its settings change).
+The slides are one CSS scroll-snap column, a screen tall each. Which one is on
+screen comes from `scrollTop`, and only those two either side of it have their
+media mounted. The video on screen plays muted, unless sound was turned on
+(remembered in the browser), and loops. It is a plain `<video>`, not the
+player, and one the browser can't play offers the viewer instead. The server is
+asked to fetch the next two videos' starts (`POST /files/{id}/ahead`). A video
+whose shape isn't known yet sends it once its metadata loads. Down the side:
+star, sound, add to album, open in the viewer, trash (with Undo), and Show in
+folder, Download and Delete permanently. Keys: arrows, `j`/`k`, space, `m`,
+`s`, Delete, Esc. `components/feed.tsx` is the settings dialog, opened from the
+feed, the Photos menu and Settings. With the feed on, the timeline has a Feed button.
+`?folder=ID` is one folder's feed: a folder in Photos has the button too, and
+"Open in feed" (`FeedMenuItem`) is in the folder's menu there and in Files, and in a row's menu in Files.
+Close goes back to wherever it was opened from.
 
 ## pages/PeoplePage.tsx
 

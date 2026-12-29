@@ -710,6 +710,25 @@ are decrypted for each search, not kept in the index.
 `Item.undated` marks a file whose date isn't when it was taken and that
 hasn't been read for one (`dated` in its details).
 
+The feed (`GET /gallery/feed?seed=`) is the gallery shuffled, for Photos'
+full-screen feed. Its settings (`GET`/`PUT /gallery/feed/settings`) are kept in
+`gallery_settings` beside the hidden folders, under `feed` (`_save` changes one
+key and keeps the other): `enabled`, `photos`, `videos`, `vertical_only`,
+`max_length` and the folders to `include` and `exclude`, at any depth.
+`feed()` filters `items()` by them. `Item` carries a video's `duration`,
+`width` and `height` from its details for this, and a video with neither known
+is left out when the filter needs it. Hidden folders stay out unless one is
+included, or is inside an included folder that is itself hidden. A folder's
+own feed (`folder=`, `within` in `feed()`) is all of that folder at any depth,
+hidden or not, in place of `include` and `exclude`; the other settings still apply. The order sorts
+by a keyed hash of the seed and each id, not a shuffle, so trashing one keeps
+the rest where they were and a page refetched lines up with the ones before.
+Saving `vertical_only` or a `max_length` queues `lengths.missing()`, which now
+also counts videos with no size: an MP4's comes from its first track's `tkhd`
+(`photodates.tkhd_shape`, its matrix turning it a quarter for upright phone
+video), and other videos' from ffprobe. One with no size found gets `sized`, so
+it isn't read again.
+
 Albums (`albums`, `album_items`) hold photos and videos only: `add()`
 leaves out anything else and says how many were new. The name is sealed
 with `DriveKeys.seal_album`. `albums()` counts only what the index has, so

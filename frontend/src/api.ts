@@ -56,6 +56,22 @@ export type GalleryPage = {
 /** A folder with photos or videos right in it; `id` "root" is the top of the drive. */
 export type GalleryFolder = { id: string; name: string; path: Crumb[]; count: number; cover: string; at: number; hidden: boolean };
 export type HiddenFolder = { id: string; name: string; path: Crumb[] };
+/** One of the feed: a video's length and size where known (0 for a size not known). */
+export type FeedEntry = GalleryEntry & { duration: number | null; width: number; height: number };
+/** What the feed in Photos shows. `max_length`: seconds, null for any; `include` none: all of the drive.
+ * `count`: how many it shows, with these. */
+export type FeedSettings = {
+  enabled: boolean;
+  photos: boolean;
+  videos: boolean;
+  vertical_only: boolean;
+  max_length: number | null;
+  include: string[];
+  exclude: string[];
+  count: number;
+  /** Videos of the drive with no length or shape read yet, which `vertical_only` and `max_length` leave out. */
+  unread: number;
+};
 /** `starred`: only what is starred, or in a starred folder. */
 export type GalleryQuery = {
   kind?: "image" | "video" | null;
@@ -1147,6 +1163,13 @@ export const api = {
   /** Replaces the folders hidden from the gallery. */
   setGalleryHidden: (drive: string, ids: string[]) =>
     request<{ folders: HiddenFolder[] }>("PUT", `${drivePath(drive)}/gallery/hidden`, { ids }),
+  /** The feed, shuffled by `seed`: the same seed, the same order, so pages follow on. */
+  galleryFeed: (drive: string, seed: number, folder: string | null, offset: number, limit: number) =>
+    request<{ total: number; entries: FeedEntry[] }>("GET", `${drivePath(drive)}/gallery/feed${query({ seed, folder, offset, limit })}`),
+  feedSettings: (drive: string) => request<FeedSettings>("GET", `${drivePath(drive)}/gallery/feed/settings`),
+  /** Changes those given; the rest stay. */
+  setFeedSettings: (drive: string, changed: Partial<Omit<FeedSettings, "count" | "unread">>) =>
+    request<FeedSettings>("PUT", `${drivePath(drive)}/gallery/feed/settings`, changed),
   /** The job reading dates, and how many files in the drive (hidden ones too) still have none read. */
   datesJob: (drive: string) => request<{ job: ScanJob | null; undated: number }>("GET", `${drivePath(drive)}/gallery/dates`),
   /** Reads when every undated photo and video was taken, on the server. */

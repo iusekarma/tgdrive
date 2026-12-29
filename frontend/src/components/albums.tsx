@@ -56,12 +56,13 @@ export function Picture({ drive, id, className = "", fallback }: { drive: string
   }, [near, drive, id, version]);
 
   return (
-    <span ref={ref} className={`flex items-center justify-center overflow-hidden bg-ink/5 ${className}`}>
+    // Undefined while it loads: a pulse; null once known to have none: the icon.
+    <span ref={ref} className={`flex items-center justify-center overflow-hidden bg-ink/5 ${url === undefined ? "animate-pulse" : ""} ${className}`}>
       {url ? (
         <img src={url} alt="" className="h-full w-full object-cover" draggable={false} />
-      ) : (
+      ) : url === null ? (
         (fallback ?? <Images size={22} className="text-muted" aria-hidden="true" />)
-      )}
+      ) : null}
     </span>
   );
 }

@@ -205,8 +205,17 @@ class ApiTest(unittest.TestCase):
         def box(kind, data):
             return struct.pack(">I", len(data) + 8) + kind + data
 
-        def movie(mvhd):
-            return box(b"ftyp", b"isom" + bytes(4)) + box(b"mdat", os.urandom(3000)) + box(b"moov", box(b"mvhd", mvhd))
+        def movie(mvhd, *traks):
+            return (box(b"ftyp", b"isom" + bytes(4)) + box(b"mdat", os.urandom(3000))
+                    + box(b"moov", box(b"mvhd", mvhd) + b"".join(traks)))
+
+        def trak(w, h, turned=False, version=0):
+            """A track's tkhd: a phone holding a video upright stores it wide, turned a quarter."""
+            one = 1 << 16
+            matrix = (0, one, 0, -one, 0, 0, 0, 0, 1 << 30) if turned else (one, 0, 0, 0, one, 0, 0, 0, 1 << 30)
+            times = bytes(32) if version else bytes(20)
+            tkhd = bytes([version]) + bytes(3) + times + bytes(16) + struct.pack(">9i", *matrix) + struct.pack(">II", w << 16, h << 16)
+            return box(b"trak", box(b"tkhd", tkhd) + box(b"mdia", bytes(40)))
 
         def put(name, data):
             return c.put("/api/drives/main/files", params={"filename": name}, content=data).json()["id"]
@@ -224,24 +233,33 @@ class ApiTest(unittest.TestCase):
             self.fail("the job never finished")
         info = lambda i: c.get(f"/api/drives/main/files/{i}/info").json()
 
-        short = put("a.mp4", movie(bytes(12) + struct.pack(">II", 1000, 12500) + bytes(80)))
-        long = put("b.mov", movie(b"\1" + bytes(19) + struct.pack(">IQ", 600, 600 * 7200) + bytes(80)))
+        short = put("a.mp4", movie(bytes(12) + struct.pack(">II", 1000, 12500) + bytes(80),
+                                   trak(0, 0), trak(1920, 1080, turned=True)))   # sound first, which has no picture
+        long = put("b.mov", movie(b"\1" + bytes(19) + struct.pack(">IQ", 600, 600 * 7200) + bytes(80), trak(640, 480, version=1)))
+        unsized = put("e.mp4", movie(bytes(12) + struct.pack(">II", 1000, 3000) + bytes(80)))
         unsaid = put("c.mp4", movie(bytes(12) + struct.pack(">II", 1000, 0) + bytes(80)))
         put("d.mkv", b"needs ffprobe, which isn't there")
-        self.assertEqual(read("lengths"), (3, 2, 1))
+        self.assertEqual(read("lengths"), (4, 3, 1))
         self.assertEqual((info(short)["duration"], info(long)["duration"]), (12.5, 7200))
+        self.assertEqual((info(short)["width"], info(short)["height"]), (1080, 1920))
+        self.assertEqual((info(long)["width"], info(long)["height"]), (640, 480))
+        self.assertNotIn("width", info(unsized))
         self.assertNotIn("duration", info(unsaid))
-        self.assertEqual(read("lengths")[0], 1)   # only the one without
+        self.assertEqual(read("lengths")[0], 1)   # only the one without a length: a size not found isn't looked for again
+        # One read before sizes were: its size is read once, its length kept.
+        store = self._client.app.state.store
+        drive = next(iter(self._client.app.state.lengths.jobs.values())).drive
+        store.replace_info(drive, long, {"duration": 7000})
+        self.assertEqual(read("lengths")[:2], (2, 1))
+        self.assertEqual((info(long)["duration"], info(long)["width"]), (7200, 640))
 
         # Songs need no music library.
         song = put("song.mp3", os.urandom(3000))
-        store = self._client.app.state.store
-        drive = next(iter(self._client.app.state.lengths.jobs.values())).drive
         store.replace_info(drive, song, {})
         self.assertEqual(read("songs")[:2], (1, 1))
         self.assertEqual(read("songs")[0], 0)
         store.replace_info(drive, short, {})
-        self.assertEqual(read("dates")[0], 2)   # and the .mkv, never read for one
+        self.assertEqual(read("dates")[0], 3)   # and the .mkv and e.mp4, never read for one
         self.assertEqual(read("dates")[0], 0)
 
     def test_debug_activity(self):

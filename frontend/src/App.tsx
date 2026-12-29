@@ -11,6 +11,7 @@ import DebugPage from "./pages/DebugPage";
 import DriveDebugPage from "./pages/DriveDebugPage";
 import DrivesPage from "./pages/DrivesPage";
 import DuplicatesPage from "./pages/DuplicatesPage";
+import FeedPage from "./pages/FeedPage";
 import GalleryPage from "./pages/GalleryPage";
 import PeoplePage from "./pages/PeoplePage";
 import MusicPage from "./pages/MusicPage";
@@ -40,6 +41,7 @@ export default function App() {
                 {/* Starred items stand in for a folder, as search results do. */}
                 <Route path="/d/:drive/starred" element={<BrowserPage starred />} />
                 <Route path="/d/:drive/photos" element={<GalleryPage key="photos" view="photos" />} />
+                <Route path="/d/:drive/photos/feed" element={<FeedPage />} />
                 <Route path="/d/:drive/photos/folders" element={<GalleryPage view="folders" />} />
                 <Route path="/d/:drive/photos/folders/:folderId" element={<GalleryPage view="folder" />} />
                 <Route path="/d/:drive/photos/people" element={<PeoplePage />} />

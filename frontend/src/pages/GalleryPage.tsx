@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   Folder,
+  GalleryVerticalEnd,
   FolderInput,
   Image as ImageIcon,
   ImageMinus,
@@ -24,7 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { api, ApiError, type PhotoAlbum, type Entry, type FileFace, type GalleryEntry, type GalleryFolder, type GalleryPage as GalleryResults, type Task } from "../api";
 import {
@@ -34,10 +35,11 @@ import { BarButton, downloadZip, SearchBox, SelectionBar } from "../components/b
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
 import { OrderMenu } from "../components/SortMenu";
 import { ContentSearchDialog, useContentSearch } from "../components/ContentSearch";
+import { FeedMenuItem, FeedSettingsDialog, useFeedSettings } from "../components/feed";
 import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
 import { Menu, MENU_ROW, MenuChoice, MenuDivider, MenuHeading, MenuItem } from "../components/menu";
 import { ShowMenu } from "../components/pageBars";
-import { Bar, Empty, Tabs } from "../components/galleryBars";
+import { Bar, CardsSkeleton, Empty, Tabs, TilesSkeleton } from "../components/galleryBars";
 import { FolderName } from "../components/FolderPicker";
 import { MaybeReview, MaybeStrip, useUndo } from "../components/maybeFaces";
 import { ChoosePictureDialog } from "../components/ChoosePicture";
@@ -49,7 +51,7 @@ import { useWork, WorkChip } from "../components/work";
 import { SearchAll } from "../components/finds";
 import { useFuzzySearch, useSavedFlag } from "../saved";
 import { compareNames } from "../sorting";
-import { albumsUrl, albumUrl, driveUrl, formatLength, photoFoldersUrl, photoFolderUrl, peopleUrl, personFoldersUrl, personUrl } from "../format";
+import { albumsUrl, albumUrl, driveUrl, feedUrl, formatLength, photoFoldersUrl, photoFolderUrl, peopleUrl, personFoldersUrl, personUrl } from "../format";
 
 /** How many are fetched at a time, as the page nears the end of what it has. */
 const PAGE = 300;
@@ -144,12 +146,13 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<number | null>(null);
   const [viewing, setViewing] = useState<Entry | null>(null);
-  const [dialog, setDialog] = useState<"add" | "rename" | "delete" | "content" | "who" | "otherNames" | "merge" | "picture" | "regroup" | "renameFiles" | "bulkRename" | "move" | "deleteFiles" | null>(null);
+  const [dialog, setDialog] = useState<"add" | "feed" | "rename" | "delete" | "content" | "who" | "otherNames" | "merge" | "picture" | "regroup" | "renameFiles" | "bulkRename" | "move" | "deleteFiles" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [trashed, setTrashed] = useState<string[] | null>(null);
   const [renamed, setRenamed] = useState<Renamed[] | null>(null);
   const end = useRef<HTMLDivElement>(null);
   const timeline = albumId === null && folderId === null && personId === null;
+  const feedSettings = useFeedSettings(drive);
 
   const folders = useQuery({ queryKey: foldersKey(drive), queryFn: () => api.galleryFolders(drive), enabled: folderId !== null });
   const folder = folders.data?.folders.find((f) => f.id === folderId);
@@ -528,13 +531,31 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                 )}
               </p>
             </div>
-            {timeline && vision.server && (
+            {(timeline || (folderId && folderId !== "root" && !personId)) && feedSettings.data?.enabled && (
+              <Link
+                to={feedUrl(drive, timeline ? null : folderId)}
+                title={timeline ? "Photos and videos one at a time, shuffled" : "This folder’s photos and videos, and those of the folders in it, one at a time, shuffled"}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/5"
+              >
+                <GalleryVerticalEnd size={14} aria-hidden="true" />
+                Feed
+              </Link>
+            )}
+            {timeline && (
               <Menu label="Photos settings">
                 {(close) => (
-                  <MenuItem onSelect={() => (close(), setDialog("content"))}>
-                    <ScanSearch size={16} />
-                    Search by content…
-                  </MenuItem>
+                  <>
+                    {vision.server && (
+                      <MenuItem onSelect={() => (close(), setDialog("content"))}>
+                        <ScanSearch size={16} />
+                        Search by content…
+                      </MenuItem>
+                    )}
+                    <MenuItem onSelect={() => (close(), setDialog("feed"))}>
+                      <GalleryVerticalEnd size={16} />
+                      Feed…
+                    </MenuItem>
+                  </>
                 )}
               </Menu>
             )}
@@ -597,6 +618,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                       <FolderInput size={16} />
                       Open in Files
                     </MenuItem>
+                    {folderId !== "root" && <FeedMenuItem drive={drive} folder={folderId} close={close} />}
                     {folderId !== "root" && peopleHere && (
                       <MenuItem onSelect={() => (close(), navigate(peopleUrl(drive, folderId)))}>
                         <Users size={16} />
@@ -768,6 +790,9 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                 Photos.
               </Empty>
             ))}
+
+          {!foldersShown && gallery.isPending && !missing && <TilesSkeleton columns={columns} />}
+          {foldersShown && theirFolders.isPending && <CardsSkeleton columns={CARDS} />}
 
           {months.map(({ month, items }) => (
             <section key={month} className="mt-5" aria-label={month ? monthName(month) : "Best matches"}>
@@ -1038,6 +1063,9 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
           }}
         />
       )}
+      {dialog === "feed" && feedSettings.data && (
+        <FeedSettingsDialog drive={drive} settings={feedSettings.data} onClose={() => setDialog(null)} />
+      )}
       {dialog === "deleteFiles" && chosen.length > 0 && (
         <DeleteNodeDialog
           entries={chosen}
@@ -1219,6 +1247,12 @@ function FoldersView({ drive }: { drive: string }) {
   const shown = all.filter((f) => !f.hidden);
   const hiddenOnes = all.filter((f) => f.hidden);
   const grid = "mt-5 grid gap-x-4 gap-y-6";
+  // Come from Settings to see the hidden ones: they are below every folder shown.
+  const { hash } = useLocation();
+  const toHidden = hash === "#hidden-folders" && folders.isSuccess && hidden.isSuccess;
+  useEffect(() => {
+    if (toHidden) document.getElementById("hidden-folders")?.scrollIntoView({ block: "start" });
+  }, [toHidden]);
 
   return (
     <Page>
@@ -1232,6 +1266,7 @@ function FoldersView({ drive }: { drive: string }) {
           {menu}
         </Tabs>
         <ErrorNote>{error ?? (folders.error ? folders.error.message : null)}</ErrorNote>
+        {folders.isPending && <CardsSkeleton columns={CARDS} />}
         {folders.isSuccess && all.length === 0 && (
           <Empty title="No photos or videos yet">Folders with photos or videos in them show up here.</Empty>
         )}
@@ -1308,6 +1343,7 @@ function AlbumsView({ drive }: { drive: string }) {
             </Button>
           </Tabs>
           <ErrorNote>{albums.error ? albums.error.message : null}</ErrorNote>
+          {albums.isPending && <CardsSkeleton columns={CARDS} count={4} />}
           {albums.isSuccess && list.length === 0 && (
             <Empty title="No albums yet">
               Make one here, or select photos and videos in Photos or in a folder and choose Add to album.
