@@ -8,6 +8,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import { api, ApiError, type FeedEntry } from "../api";
 import { AddToAlbumDialog } from "../components/albums";
 import { FeedSettingsDialog, useFeedSettings } from "../components/feed";
+import { usePeople } from "../components/people";
 import { DeleteNodeDialog } from "../components/fileDialogs";
 import { FolderName } from "../components/FolderPicker";
 import { Loading } from "../components/loading";
@@ -30,7 +31,7 @@ const VIDEO_AHEAD = 4 * 1024 * 1024;
 
 type Feed = InfiniteData<{ total: number; entries: FeedEntry[] }, number>;
 const newSeed = () => Math.floor(Math.random() * 2 ** 31);
-const feedKey = (drive: string, folder: string | null, seed: number) => ["nodes", drive, "feed", folder, seed];
+const feedKey = (drive: string, folder: string | null, person: string | null, seed: number) => ["nodes", drive, "feed", folder, person, seed];
 
 function useThumb(drive: string, id: string): string | null {
   const [url, setUrl] = useState(() => cachedThumbnail(drive, id) ?? null);
@@ -180,10 +181,14 @@ function Side({ label, onClick, children }: { label: string; onClick: () => void
 const TOP_BUTTON = "inline-flex rounded-lg p-2 text-white/85 hover:bg-white/10 hover:text-white";
 
 /** Photos and videos one at a time, full screen, shuffled: /d/:drive/photos/feed, and
- * `?folder=ID` for only what is in one folder, at any depth. */
+ * `?folder=ID` for only what is in one folder, at any depth, and `?person=ID` for only what they are in. */
 export default function FeedPage() {
   const { drive = "" } = useParams();
-  const folder = useSearchParams()[0].get("folder");
+  const [params] = useSearchParams();
+  const folder = params.get("folder");
+  const person = params.get("person");
+  const people = usePeople(drive, person !== null);
+  const personName = person ? (people.data?.people.find((p) => p.id === person)?.name ?? "No name yet") : null;
   const navigate = useNavigate();
   // Back where it was opened from: Files, a folder in Photos, the timeline.
   const leave = () => ((window.history.state?.idx ?? 0) > 0 ? navigate(-1) : navigate(photosUrl(drive)));
@@ -200,8 +205,8 @@ export default function FeedPage() {
   const warmed = useRef(new Set<string>());
 
   const feed = useInfiniteQuery({
-    queryKey: feedKey(drive, folder, seed),
-    queryFn: ({ pageParam }) => api.galleryFeed(drive, seed, folder, pageParam, PAGE),
+    queryKey: feedKey(drive, folder, person, seed),
+    queryFn: ({ pageParam }) => api.galleryFeed(drive, seed, folder, person, pageParam, PAGE),
     initialPageParam: 0,
     getNextPageParam: (last, all) => {
       const had = all.reduce((n, p) => n + p.entries.length, 0);
@@ -254,7 +259,7 @@ export default function FeedPage() {
 
   async function star(e: FeedEntry, on = !e.starred) {
     // At once here; the feed is fetched again after.
-    queryClient.setQueryData<Feed>(feedKey(drive, folder, seed), (old) => old && {
+    queryClient.setQueryData<Feed>(feedKey(drive, folder, person, seed), (old) => old && {
       ...old,
       pages: old.pages.map((p) => ({ ...p, entries: p.entries.map((x) => (x.id === e.id ? { ...x, starred: on } : x)) })),
     });
@@ -313,7 +318,11 @@ export default function FeedPage() {
       <Middle>
         <p className="font-medium">Nothing to show</p>
         <p className="mt-1 max-w-xs text-white/70">
-          {folder ? "No photos or videos in this folder are what the feed is set to show." : "No photos or videos are what the feed is set to show."}
+          {person
+            ? "No photos or videos they are in are what the feed is set to show."
+            : folder
+              ? "No photos or videos in this folder are what the feed is set to show."
+              : "No photos or videos are what the feed is set to show."}
         </p>
         {settings.data && (
           <button type="button" onClick={() => setDialog("settings")} className="mt-4 rounded-lg bg-white/15 px-3 py-1.5 hover:bg-white/25">
@@ -367,6 +376,7 @@ export default function FeedPage() {
         </button>
         <span className="!pointer-events-none flex-1 truncate px-1 text-sm font-medium">
           Feed
+          {personName !== null && people.data && <span className="font-normal text-white/80">{" · "}{personName}</span>}
           {folder && folder !== "root" && (
             <span className="font-normal text-white/80">
               {" · "}

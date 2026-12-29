@@ -81,9 +81,11 @@ export const photosUrl = (drive: string) => `${driveUrl(drive)}/photos`;
 export const albumsUrl = (drive: string) => `${photosUrl(drive)}/albums`;
 export const albumUrl = (drive: string, id: string) => `${albumsUrl(drive)}/${id}`;
 export const photoFoldersUrl = (drive: string) => `${photosUrl(drive)}/folders`;
-/** With `folder`, only what is in it, at any depth ("root": all of the drive). */
-export const feedUrl = (drive: string, folder?: string | null) =>
-  `${photosUrl(drive)}/feed${folder ? `?${new URLSearchParams({ folder })}` : ""}`;
+/** With `folder`, only what is in it, at any depth ("root": all of the drive); with `person`, only what they are in. */
+export const feedUrl = (drive: string, folder?: string | null, person?: string | null) => {
+  const params = new URLSearchParams({ ...(folder ? { folder } : {}), ...(person ? { person } : {}) });
+  return `${photosUrl(drive)}/feed${params.size ? `?${params}` : ""}`;
+};
 /** `folderId`: only who is in that folder and those in it. */
 export const peopleUrl = (drive: string, folderId?: string | null) =>
   `${folderId ? photoFolderUrl(drive, folderId) : photosUrl(drive)}/people`;

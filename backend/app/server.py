@@ -1235,17 +1235,21 @@ def _gallery_entry(e: Entry, item: GalleryItem, path: list[Entry]) -> dict:
 
 
 @router.get("/drives/{name}/gallery/feed")
-async def gallery_feed(seed: Annotated[int, Query(ge=0, le=2**53)], folder: str | None = None,
+async def gallery_feed(seed: Annotated[int, Query(ge=0, le=2**53)], folder: str | None = None, person: str | None = None,
                        offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=200)] = 20,
-                       drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+                       drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery),
+                       faces: FaceFinder = Depends(get_faces)):
     """The feed: photos and videos as its settings choose (see
     /gallery/feed/settings), shuffled by `seed`, `limit` from `offset`. The
     same seed gives the same order while the drive doesn't change, so pages
     follow on; a new one, a new shuffle. With `folder`, only what is in that
     folder ("root": all of the drive), at any depth, hidden or not, whatever
-    the settings' folders. Entries are as in /gallery, with a video's
-    `duration`, `width` and `height` where known (0 for not known)."""
-    items = gallery.feed(drive, seed, within=folder)
+    the settings' folders. With `person`, only what they are in, as their
+    page in Photos shows (of `folder`, with it), whatever the settings' folders.
+    Entries are as in /gallery, with a video's `duration`, `width` and
+    `height` where known (0 for not known)."""
+    items = gallery.feed(drive, seed, within=folder,
+                         only=None if person is None else faces.people.files_of(drive, person))
     return {
         "total": len(items),
         "entries": [

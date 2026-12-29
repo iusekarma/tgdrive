@@ -228,6 +228,13 @@ class GalleryTest(unittest.TestCase):
         self.c.put(f"{url}/settings", json={"vertical_only": False, "max_length": None})
         self.assertEqual(own("root"), {photo, upright, wide, long, unknown, secret})
         self.assertEqual(self.c.get(url, params={"seed": 1, "folder": photo}).status_code, 400)
+        # A person's own feed: what they are in, from the timeline or one folder, whatever the folders chosen.
+        people = self._client.app.state.faces.people
+        with mock.patch.object(people, "files_of", return_value={photo, wide, long, secret}):
+            theirs = lambda **p: {e["id"] for e in self.c.get(url, params={"seed": 1, "person": "p", **p}).json()["entries"]}
+            self.assertEqual(theirs(), {photo, wide, long})   # the hidden folder left out
+            self.assertEqual(theirs(folder=trip), {photo, long})
+            self.assertEqual(theirs(folder=hidden), {secret})
         self.assertEqual(self.c.put(f"{url}/settings", json={"include": [photo]}).status_code, 400)
         # A folder deleted drops out of the settings.
         self.c.post(f"{DRIVE}/nodes/delete", json={"ids": [hidden]})

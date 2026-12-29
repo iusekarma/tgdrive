@@ -175,6 +175,57 @@ function Scrub({ drive, entry }: { drive: string; entry: Entry }) {
   );
 }
 
+/** Wait this long on a tile before its frames start: the mouse passing over a grid fetches nothing. */
+const CYCLE_DELAY = 250;
+/** How long each frame shows. */
+const CYCLE_STEP = 700;
+
+/** While `active` (the mouse is over the tile), a video's preview frames one
+ * after another, round and round, from the coarse levels a run over a folder
+ * makes. Nothing until the first has arrived, so the thumbnail shows till then. */
+export function Cycle({ drive, entry, active, className = "object-cover" }: { drive: string; entry: Entry; active: boolean; className?: string }) {
+  const [step, setStep] = useState<number | null>(null);
+  useEffect(() => {
+    if (!active) return setStep(null);
+    let timer = 0;
+    let ticker = 0;
+    timer = window.setTimeout(() => {
+      setStep(1);   // the thumbnail is about the first: the second shows something has changed
+      ticker = window.setInterval(() => setStep((s) => (s ?? 0) + 1), CYCLE_STEP);
+    }, CYCLE_DELAY);
+    return () => {
+      clearTimeout(timer);
+      clearInterval(ticker);
+    };
+  }, [active]);
+
+  const on = step !== null;
+  const info = useQuery({
+    queryKey: infoKey(drive, entry.id),
+    queryFn: () => api.fileInfo(drive, entry.id),
+    enabled: on,
+    staleTime: Infinity,
+  });
+  useSheetsVersion(on);
+  const sheets = info.data?.sheets;
+  if (!on || !sheets || sheets.levels <= 0) return null;
+  const levels = Math.min(sheets.levels, FIRST_LEVELS);
+  const count = sheets.base * 2 ** (levels - 1);
+  const k = step % count;
+  const frame = frameAt(drive, entry.id, { ...sheets, levels }, k / count);
+  // Ask for the next one now, so it is there when its turn comes.
+  frameAt(drive, entry.id, { ...sheets, levels }, ((k + 1) % count) / count);
+  if (!frame) return null;
+  return (
+    <span aria-hidden="true" className="pointer-events-none absolute inset-0">
+      <SheetFrame frame={frame} className={`h-full w-full bg-black ${className}`} />
+      <span className="absolute inset-x-0 bottom-0 h-0.5 bg-black/40">
+        <span className="block h-full bg-accent" style={{ width: `${((k + 1) / count) * 100}%` }} />
+      </span>
+    </span>
+  );
+}
+
 const BADGES = {
   video: { Icon: Play, label: "Video" },
   comic: { Icon: BookOpen, label: "Comic" },

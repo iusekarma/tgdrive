@@ -46,6 +46,8 @@ import { ChoosePictureDialog } from "../components/ChoosePicture";
 import { confirmShown, FrameDialog, OtherNamesDialog, PersonPicture, useFrames, usePeople, usePeopleHere, useFaces, useRefreshPeople, WhoDialog } from "../components/people";
 import { Dock, Page, Toast } from "../components/shell";
 import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, Segmented, TileSizeToggle, useSavedTileSize, type TileSize } from "../components/ui";
+import { Cycle } from "../components/listing";
+import { canSheet } from "../sheets";
 import { Viewer } from "../components/viewer";
 import { useWork, WorkChip } from "../components/work";
 import { SearchAll } from "../components/finds";
@@ -531,10 +533,16 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                 )}
               </p>
             </div>
-            {(timeline || (folderId && folderId !== "root" && !personId)) && feedSettings.data?.enabled && (
+            {(timeline || (folderId && folderId !== "root" && !personId) || (personId && folderId === null && !byFolder)) && feedSettings.data?.enabled && (
               <Link
-                to={feedUrl(drive, timeline ? null : folderId)}
-                title={timeline ? "Photos and videos one at a time, shuffled" : "This folder’s photos and videos, and those of the folders in it, one at a time, shuffled"}
+                to={personId ? feedUrl(drive, within, personId) : feedUrl(drive, timeline ? null : folderId)}
+                title={
+                  personId
+                    ? "The photos and videos they are in, one at a time, shuffled"
+                    : timeline
+                      ? "Photos and videos one at a time, shuffled"
+                      : "This folder’s photos and videos, and those of the folders in it, one at a time, shuffled"
+                }
                 className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/5"
               >
                 <GalleryVerticalEnd size={14} aria-hidden="true" />
@@ -1137,8 +1145,14 @@ function Tile({
   onToggle: (range: boolean) => void;
   onStar: () => void;
 }) {
+  const [hovered, setHovered] = useState(false);
+  const cycles = entry.media === "video" && !!entry.sheet && canSheet(entry);
   return (
-    <li className="group relative aspect-square select-none">
+    <li
+      className="group relative aspect-square select-none"
+      onPointerEnter={cycles ? (e) => e.pointerType === "mouse" && setHovered(true) : undefined}
+      onPointerLeave={cycles ? () => setHovered(false) : undefined}
+    >
       <button
         type="button"
         onClick={onClick}
@@ -1148,6 +1162,7 @@ function Tile({
         className={`block h-full w-full overflow-hidden rounded-md outline-none transition focus-visible:ring-2 focus-visible:ring-accent ${selected ? "ring-2 ring-accent ring-offset-2 ring-offset-paper brightness-90" : ""}`}
       >
         <Picture drive={drive} id={entry.id} className="h-full w-full" />
+        {cycles && <Cycle drive={drive} entry={entry} active={hovered} />}
         {entry.media === "video" && (
           <span className="absolute bottom-1.5 left-1.5 flex items-center gap-1 rounded bg-black/65 p-1 text-white" title="Video">
             <Play size={11} className="fill-current" aria-hidden="true" />

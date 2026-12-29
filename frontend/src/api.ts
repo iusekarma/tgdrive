@@ -1164,8 +1164,8 @@ export const api = {
   setGalleryHidden: (drive: string, ids: string[]) =>
     request<{ folders: HiddenFolder[] }>("PUT", `${drivePath(drive)}/gallery/hidden`, { ids }),
   /** The feed, shuffled by `seed`: the same seed, the same order, so pages follow on. */
-  galleryFeed: (drive: string, seed: number, folder: string | null, offset: number, limit: number) =>
-    request<{ total: number; entries: FeedEntry[] }>("GET", `${drivePath(drive)}/gallery/feed${query({ seed, folder, offset, limit })}`),
+  galleryFeed: (drive: string, seed: number, folder: string | null, person: string | null, offset: number, limit: number) =>
+    request<{ total: number; entries: FeedEntry[] }>("GET", `${drivePath(drive)}/gallery/feed${query({ seed, folder, person, offset, limit })}`),
   feedSettings: (drive: string) => request<FeedSettings>("GET", `${drivePath(drive)}/gallery/feed/settings`),
   /** Changes those given; the rest stay. */
   setFeedSettings: (drive: string, changed: Partial<Omit<FeedSettings, "count" | "unread">>) =>

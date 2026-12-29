@@ -391,7 +391,8 @@ class Gallery:
         except NotFound:
             return False
 
-    def feed(self, drive: Drive, seed: int, settings: Mapping | None = None, within: str | None = None) -> list[Item]:
+    def feed(self, drive: Drive, seed: int, settings: Mapping | None = None, within: str | None = None,
+             only: Collection[str] | None = None) -> list[Item]:
         """The photos and videos the feed shows, in the order `seed` shuffles
         them to. Folders hidden from the gallery are left out, unless one is
         chosen in `include`, or is in one chosen there that is itself hidden:
@@ -399,11 +400,16 @@ class Gallery:
         a length or a size not known yet are left out when it matters.
 
         `within`: what is in this folder instead, at any depth, hidden or not,
-        as a folder's own feed: what it shows is chosen as above, but not where from."""
+        as a folder's own feed: what it shows is chosen as above, but not where from.
+        `only`: none but these, as a person's own feed, from the timeline (hidden
+        folders left out) or from `within`; again not where the settings choose."""
         s = self.feed_settings(drive) if settings is None else {**FEED_DEFAULTS, **settings}
         kinds = {k for k, on in (("image", s["photos"]), ("video", s["videos"])) if on}
-        if within is not None:
-            items = self.within(drive, self._folder(drive, within))
+        if within is not None or only is not None:
+            items = self.within(drive, self._folder(drive, within)) if within is not None else [
+                i for i in self.items(drive) if not i.hidden]
+            if only is not None:
+                items = [i for i in items if i.id in only]
             shown_hidden, left_out = {i.parent_id for i in items}, set()
         else:
             include = set(s["include"])
