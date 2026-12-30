@@ -1,13 +1,13 @@
 import { useInfiniteQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import {
-  Download, Expand, FolderInput, ImagePlus, Pause, Settings2, Shuffle, Star, Trash, Trash2, Volume2, VolumeX, X,
+  Download, FolderInput, ImagePlus, Pause, Settings2, Shuffle, SquareArrowOutUpRight, Star, Trash, Trash2, Volume2, VolumeX, X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { api, ApiError, type FeedEntry } from "../api";
+import { api, ApiError, type FeedEntry, type FeedOrder, type FeedScope } from "../api";
 import { AddToAlbumDialog } from "../components/albums";
-import { FeedSettingsDialog, useFeedSettings } from "../components/feed";
+import { FeedOrderMenu, FeedSettingsDialog, savedFeedOrder, saveFeedOrder, useFeedSettings } from "../components/feed";
 import { usePeople } from "../components/people";
 import { DeleteNodeDialog } from "../components/fileDialogs";
 import { FolderName } from "../components/FolderPicker";
@@ -31,7 +31,20 @@ const VIDEO_AHEAD = 4 * 1024 * 1024;
 
 type Feed = InfiniteData<{ total: number; entries: FeedEntry[] }, number>;
 const newSeed = () => Math.floor(Math.random() * 2 ** 31);
-const feedKey = (drive: string, folder: string | null, person: string | null, seed: number) => ["nodes", drive, "feed", folder, person, seed];
+/** The seed is only part of it for a shuffle. */
+const feedKey = (drive: string, scope: FeedScope, order: FeedOrder, seed: number) =>
+  ["nodes", drive, "feed", scope, order.by === "shuffle" ? seed : order];
+
+/** How long a feed left for another page is kept, to go on from where it was. */
+const HELD = 30 * 60 * 1000;
+/** Where each feed was left, by its address: `id` was on screen, `at` places down of `total`. Only in memory, so a refresh starts afresh. */
+type Place = { order: FeedOrder; seed: number; id: string | null; at: number; total: number; left: number };
+const places = new Map<string, Place>();
+
+function heldPlace(address: string): Place | null {
+  const place = places.get(address);
+  return place && Date.now() - place.left < HELD ? place : null;
+}
 
 function useThumb(drive: string, id: string): string | null {
   const [url, setUrl] = useState(() => cachedThumbnail(drive, id) ?? null);
@@ -180,13 +193,19 @@ function Side({ label, onClick, children }: { label: string; onClick: () => void
 
 const TOP_BUTTON = "inline-flex rounded-lg p-2 text-white/85 hover:bg-white/10 hover:text-white";
 
-/** Photos and videos one at a time, full screen, shuffled: /d/:drive/photos/feed, and
- * `?folder=ID` for only what is in one folder, at any depth, and `?person=ID` for only what they are in. */
+/** Photos and videos one at a time, full screen, shuffled or in order: /d/:drive/photos/feed, and
+ * `?folder=ID` for only what is in one folder, at any depth, `?person=ID` for only what they are in,
+ * and `?starred=true` for only what is starred. */
 export default function FeedPage() {
   const { drive = "" } = useParams();
   const [params] = useSearchParams();
-  const folder = params.get("folder");
-  const person = params.get("person");
+  const scope = { folder: params.get("folder"), person: params.get("person"), starred: params.get("starred") === "true" };
+  const address = JSON.stringify([drive, scope]);
+  return <FeedOf key={address} address={address} drive={drive} scope={scope} />;
+}
+
+function FeedOf({ address, drive, scope }: { address: string; drive: string; scope: FeedScope }) {
+  const { folder, person, starred } = scope;
   const people = usePeople(drive, person !== null);
   const personName = person ? (people.data?.people.find((p) => p.id === person)?.name ?? "No name yet") : null;
   const navigate = useNavigate();
@@ -194,19 +213,34 @@ export default function FeedPage() {
   const leave = () => ((window.history.state?.idx ?? 0) > 0 ? navigate(-1) : navigate(photosUrl(drive)));
   const queryClient = useQueryClient();
   const settings = useFeedSettings(drive);
-  const [seed, setSeed] = useState(newSeed);
-  const [at, setAt] = useState(0);
+  // Back where it was left, if that wasn't long ago and what it showed is still here.
+  const [held] = useState(() => {
+    const place = heldPlace(address);
+    if (!place) return null;
+    const had = queryClient.getQueryData<Feed>(feedKey(drive, scope, place.order, place.seed))?.pages.flatMap((p) => p.entries) ?? [];
+    const index = had.findIndex((e) => e.id === place.id);
+    return { ...place, at: index >= 0 ? index : Math.max(0, Math.min(place.at, had.length - 1)) };
+  });
+  const [order, setOrder] = useState(() => held?.order ?? savedFeedOrder());
+  const [seed, setSeed] = useState(() => held?.seed ?? newSeed());
+  const [at, setAt] = useState(held?.at ?? 0);
+  /** The one on screen, kept there when others come or go before it. */
+  const onScreen = useRef<string | null>(held?.id ?? null);
+  /** How many there were when it was last found. */
+  const totalThen = useRef(held?.total ?? 0);
   const [paused, setPaused] = useState(false);
   const [sound, setSound] = useSavedFlag("tgdrive.feedSound");
   const [dialog, setDialog] = useState<"settings" | "album" | "delete" | "view" | null>(null);
-  const [trashed, setTrashed] = useState<string[] | null>(null);
+  /** What was just taken out of the feed, and how to put it back. */
+  const [undo, setUndo] = useState<{ message: string; id: string; failed: string; run: () => Promise<unknown> } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const warmed = useRef(new Set<string>());
 
   const feed = useInfiniteQuery({
-    queryKey: feedKey(drive, folder, person, seed),
-    queryFn: ({ pageParam }) => api.galleryFeed(drive, seed, folder, person, pageParam, PAGE),
+    queryKey: feedKey(drive, scope, order, seed),
+    queryFn: ({ pageParam }) => api.galleryFeed(drive, scope, order, seed, pageParam, PAGE),
+    gcTime: HELD,
     initialPageParam: 0,
     getNextPageParam: (last, all) => {
       const had = all.reduce((n, p) => n + p.entries.length, 0);
@@ -216,6 +250,31 @@ export default function FeedPage() {
   const entries = feed.data?.pages.flatMap((p) => p.entries) ?? [];
   const total = feed.data?.pages[0]?.total ?? 0;
   const entry: FeedEntry | undefined = entries[Math.min(at, entries.length - 1)];
+
+  // The place, for coming back to it.
+  const place = useRef({ order, seed, at });
+  place.current = { order, seed, at };
+  useEffect(() => () => void places.set(address, { ...place.current, id: onScreen.current, total: totalThen.current, left: Date.now() }), [address]);
+
+  // Fetched again, the list may have changed before the one on screen: stay with it, or, if it is gone, at its place.
+  const shown = !feed.isPending && !feed.isError && !settings.isPending && entries.length > 0;
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!shown || !el) return;
+    const index = entries.findIndex((e) => e.id === onScreen.current);
+    // It may be further down than is loaded, by as many as were added.
+    const added = onScreen.current && totalThen.current ? total - totalThen.current : 0;
+    if (index < 0 && feed.hasNextPage && entries.length <= at + added) {
+      if (!feed.isFetchingNextPage) void feed.fetchNextPage();
+      return;
+    }
+    const to = index >= 0 ? index : Math.min(at, entries.length - 1);
+    totalThen.current = total;
+    onScreen.current = entries[to]!.id;
+    if (to !== at) setAt(to);
+    if (Math.round(el.scrollTop / Math.max(1, el.clientHeight)) !== to) el.scrollTo({ top: to * el.clientHeight, behavior: "instant" });
+    // Only as the list changes: scrolling sets both itself.
+  }, [feed.data, shown]);
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = feed;
   useEffect(() => {
@@ -238,10 +297,18 @@ export default function FeedPage() {
     if (el) el.scrollTo({ top: index * el.clientHeight, behavior: "smooth" });
   }, []);
 
-  function reshuffle() {
+  /** From the top, shuffled anew if it is shuffled. */
+  function restart() {
     setSeed(newSeed());
     setAt(0);
+    onScreen.current = null;
     scroller.current?.scrollTo({ top: 0 });
+  }
+
+  function reorder(next: FeedOrder) {
+    setOrder(next);
+    saveFeedOrder(next);
+    restart();
   }
 
   async function act(what: () => Promise<unknown>, failed: string) {
@@ -259,17 +326,36 @@ export default function FeedPage() {
 
   async function star(e: FeedEntry, on = !e.starred) {
     // At once here; the feed is fetched again after.
-    queryClient.setQueryData<Feed>(feedKey(drive, folder, person, seed), (old) => old && {
+    queryClient.setQueryData<Feed>(feedKey(drive, scope, order, seed), (old) => old && {
       ...old,
       pages: old.pages.map((p) => ({ ...p, entries: p.entries.map((x) => (x.id === e.id ? { ...x, starred: on } : x)) })),
     });
-    return act(() => api.starMany(drive, [e.id], on), "Couldn't change the star.");
+    const failed = "Couldn't change the star.";
+    const done = await act(() => api.starMany(drive, [e.id], on), failed);
+    // Without its star it leaves the feed of what is starred.
+    if (done && starred && !on) {
+      setUndo({ message: "Removed from starred", id: e.id, failed, run: () => api.starMany(drive, [e.id], true) });
+    }
+    return done;
   }
 
   async function trash(e: FeedEntry) {
     const done = await act(() => api.trashMany(drive, [e.id]), "Couldn't move that to the trash.");
-    if (done) setTrashed([e.id]);
+    if (done) {
+      setUndo({
+        message: "Moved to the trash", id: e.id, failed: "Couldn't take that out of the trash.",
+        run: () => api.restore(drive, [e.id]),
+      });
+    }
     return done;
+  }
+
+  async function putBack({ id, failed, run }: NonNullable<typeof undo>) {
+    await act(async () => {
+      await run();
+      onScreen.current = id;   // shown again once the feed is fetched
+    }, failed);
+    setUndo(null);
   }
 
   function showInFolder(e: FeedEntry) {
@@ -322,7 +408,9 @@ export default function FeedPage() {
             ? "No photos or videos they are in are what the feed is set to show."
             : folder
               ? "No photos or videos in this folder are what the feed is set to show."
-              : "No photos or videos are what the feed is set to show."}
+              : starred
+                ? "Nothing starred, or in a starred folder, is what the feed is set to show."
+                : "No photos or videos are what the feed is set to show."}
         </p>
         {settings.data && (
           <button type="button" onClick={() => setDialog("settings")} className="mt-4 rounded-lg bg-white/15 px-3 py-1.5 hover:bg-white/25">
@@ -342,7 +430,10 @@ export default function FeedPage() {
           onScroll={(e) => {
             const el = e.currentTarget;
             const index = Math.round(el.scrollTop / Math.max(1, el.clientHeight));
-            if (index !== at) setAt(Math.max(0, Math.min(index, entries.length - 1)));
+            if (index === at) return;
+            const to = Math.max(0, Math.min(index, entries.length - 1));
+            onScreen.current = entries[to]?.id ?? null;
+            setAt(to);
           }}
           className="h-dvh snap-y snap-mandatory overflow-y-scroll overscroll-contain [scrollbar-width:none]"
         >
@@ -377,6 +468,7 @@ export default function FeedPage() {
         <span className="!pointer-events-none flex-1 truncate px-1 text-sm font-medium">
           Feed
           {personName !== null && people.data && <span className="font-normal text-white/80">{" · "}{personName}</span>}
+          {starred && <span className="font-normal text-white/80">{" · Starred"}</span>}
           {folder && folder !== "root" && (
             <span className="font-normal text-white/80">
               {" · "}
@@ -385,9 +477,12 @@ export default function FeedPage() {
           )}
           {entries.length > 0 && <span className="ml-2 font-normal text-white/60 tabular-nums">{(at + 1).toLocaleString()} of {total.toLocaleString()}</span>}
         </span>
-        <button type="button" onClick={reshuffle} aria-label="Shuffle again" title="Shuffle again" className={TOP_BUTTON}>
-          <Shuffle size={19} />
-        </button>
+        {order.by === "shuffle" && (
+          <button type="button" onClick={restart} aria-label="Shuffle again" title="Shuffle again" className={TOP_BUTTON}>
+            <Shuffle size={19} />
+          </button>
+        )}
+        <FeedOrderMenu order={order} onChange={reorder} buttonClass={TOP_BUTTON} />
         {settings.data && (
           <button type="button" onClick={() => setDialog("settings")} aria-label="What the feed shows" title="What the feed shows" className={TOP_BUTTON}>
             <Settings2 size={19} />
@@ -410,7 +505,7 @@ export default function FeedPage() {
               <ImagePlus size={20} aria-hidden="true" />
             </Side>
             <Side label="Open in the viewer" onClick={() => setDialog("view")}>
-              <Expand size={19} aria-hidden="true" />
+              <SquareArrowOutUpRight size={19} aria-hidden="true" />
             </Side>
             <Side label="Move to the trash (Delete)" onClick={() => void trash(entry)}>
               <Trash size={19} aria-hidden="true" />
@@ -454,20 +549,20 @@ export default function FeedPage() {
         </>
       )}
 
-      {(trashed || notice) && (
+      {(undo || notice) && (
         <div className="absolute inset-x-0 bottom-24 flex justify-center px-3">
           <div role="status" className="flex max-w-full items-center gap-3 rounded-xl bg-neutral-900/95 py-1.5 pl-4 pr-1.5 text-sm shadow-xl">
-            <span className="min-w-0 truncate">{notice ?? "Moved to the trash"}</span>
-            {trashed && !notice && (
+            <span className="min-w-0 truncate">{notice ?? undo?.message}</span>
+            {undo && !notice && (
               <button
                 type="button"
                 className="rounded-lg px-2.5 py-1 font-medium hover:bg-white/10"
-                onClick={() => void act(() => api.restore(drive, trashed), "Couldn't take that out of the trash.").then(() => setTrashed(null))}
+                onClick={() => void putBack(undo)}
               >
                 Undo
               </button>
             )}
-            <button type="button" aria-label="Dismiss" className={TOP_BUTTON} onClick={() => (setTrashed(null), setNotice(null))}>
+            <button type="button" aria-label="Dismiss" className={TOP_BUTTON} onClick={() => (setUndo(null), setNotice(null))}>
               <X size={16} />
             </button>
           </div>
@@ -475,7 +570,7 @@ export default function FeedPage() {
       )}
 
       {dialog === "settings" && settings.data && (
-        <FeedSettingsDialog drive={drive} settings={settings.data} onClose={() => setDialog(null)} onSaved={reshuffle} />
+        <FeedSettingsDialog drive={drive} settings={settings.data} onClose={() => setDialog(null)} onSaved={restart} />
       )}
       {dialog === "album" && entry && (
         <AddToAlbumDialog
@@ -507,7 +602,11 @@ export default function FeedPage() {
           start={entry}
           pathOf={(e) => (e as FeedEntry).path}
           onClose={() => setDialog(null)}
-          onStar={(e, on) => star(e as FeedEntry, on)}
+          onStar={async (e, on) => {
+            const done = await star(e as FeedEntry, on);
+            if (done && starred && !on) setDialog(null);
+            return done;
+          }}
           onTrash={async (e) => {
             const done = await trash(e as FeedEntry);
             if (done) setDialog(null);

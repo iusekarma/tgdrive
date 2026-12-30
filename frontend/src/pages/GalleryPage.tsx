@@ -35,7 +35,7 @@ import { BarButton, downloadZip, SearchBox, SelectionBar } from "../components/b
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
 import { OrderMenu } from "../components/SortMenu";
 import { ContentSearchDialog, useContentSearch } from "../components/ContentSearch";
-import { FeedMenuItem, FeedSettingsDialog, useFeedSettings } from "../components/feed";
+import { FeedLink, FeedMenuItem, FeedSettingsDialog, useFeedSettings } from "../components/feed";
 import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
 import { Menu, MENU_ROW, MenuChoice, MenuDivider, MenuHeading, MenuItem } from "../components/menu";
 import { ShowMenu } from "../components/pageBars";
@@ -533,21 +533,18 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                 )}
               </p>
             </div>
-            {(timeline || (folderId && folderId !== "root" && !personId) || (personId && folderId === null && !byFolder)) && feedSettings.data?.enabled && (
-              <Link
-                to={personId ? feedUrl(drive, within, personId) : feedUrl(drive, timeline ? null : folderId)}
+            {(timeline || (folderId && folderId !== "root" && !personId) || (personId && folderId === null && !byFolder)) && (
+              <FeedLink
+                drive={drive}
+                to={personId ? feedUrl(drive, within, personId, starredOnly) : feedUrl(drive, timeline ? null : folderId, null, starredOnly)}
                 title={
                   personId
-                    ? "The photos and videos they are in, one at a time, shuffled"
+                    ? "The photos and videos they are in, one at a time"
                     : timeline
-                      ? "Photos and videos one at a time, shuffled"
-                      : "This folder’s photos and videos, and those of the folders in it, one at a time, shuffled"
+                      ? "Photos and videos one at a time"
+                      : "This folder’s photos and videos, and those of the folders in it, one at a time"
                 }
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/5"
-              >
-                <GalleryVerticalEnd size={14} aria-hidden="true" />
-                Feed
-              </Link>
+              />
             )}
             {timeline && (
               <Menu label="Photos settings">

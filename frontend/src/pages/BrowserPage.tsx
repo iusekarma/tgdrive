@@ -35,7 +35,7 @@ import { infoKey } from "../fileinfo";
 import { ReformatDialog, useRewrite } from "../components/driveDialogs";
 import { AddCards, AddMenu, Breadcrumbs, downloadZip as zip, FilterTabs, RewriteMenuItem, SearchBox, SelectionBar, ShortcutsDialog } from "../components/browserBars";
 import { AddToAlbumDialog, hiddenKey, PhotosMenuItem, useHideFolder } from "../components/albums";
-import { FeedMenuItem } from "../components/feed";
+import { FeedLink, FeedMenuItem } from "../components/feed";
 import { usePeopleHere } from "../components/people";
 import { DetailsDialog, DetailsPanel } from "../components/details";
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
@@ -65,7 +65,7 @@ import {
 import { beginRun, endRun, stopRun, takeNote, useRuns, type Run, type RunKind } from "../runs";
 import { driveDebugPath, useDebug } from "../debug";
 import { DEFAULT_SORT, sortByColumn, sortEntries, useSavedSort, type Sort } from "../sorting";
-import { driveUrl, duplicatesUrl, formatSize, peopleUrl, previewKind, settingsUrl, trashUrl } from "../format";
+import { driveUrl, duplicatesUrl, feedUrl, formatSize, peopleUrl, previewKind, settingsUrl, trashUrl } from "../format";
 import {
   forgetThumbnails, hasNoCover, hasNoTags, hasSongInfo, regenerateThumbnail,
 } from "../thumbs";
@@ -1180,6 +1180,9 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                     {wide ? <Folder size={14} aria-hidden="true" /> : <HardDrive size={14} aria-hidden="true" />}
                     {wide ? "Search this folder only" : "Search whole drive"}
                   </button>
+                )}
+                {starred && !searching && entries.length > 0 && (
+                  <FeedLink drive={drive} to={feedUrl(drive, null, null, true)} title="Starred photos and videos, and those in starred folders, one at a time" />
                 )}
                 <WorkChip tasks={rewriteWork} onDetails={() => setOpen({ type: "reformat" })} />
                 {!gathered && (!allBusy || parent !== null || debug) && (

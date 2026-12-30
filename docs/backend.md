@@ -720,9 +720,14 @@ key and keeps the other): `enabled`, `photos`, `videos`, `vertical_only`,
 is left out when the filter needs it. Hidden folders stay out unless one is
 included, or is inside an included folder that is itself hidden. A folder's
 own feed (`folder=`, `within` in `feed()`) is all of that folder at any depth,
-hidden or not, in place of `include` and `exclude`; the other settings still apply. The order sorts
+hidden or not, in place of `include` and `exclude`; the other settings still apply. `starred=true` is
+what is starred or in a starred folder, hidden or not, as `select()` has it. The shuffle sorts
 by a keyed hash of the seed and each id, not a shuffle, so trashing one keeps
 the rest where they were and a page refetched lines up with the ones before.
+`order=date|name|size` with `desc` goes in order instead (`_in_order`), and
+`by_folder` one folder after another down the tree: a folder's own files, then
+the folders in it by name. Names sort as in Files ("2" before "10"); only each
+one's place is kept, until the tree changes (`_name_places`).
 Saving `vertical_only` or a `max_length` queues `lengths.missing()`, which now
 also counts videos with no size: an MP4's comes from its first track's `tkhd`
 (`photodates.tkhd_shape`, its matrix turning it a quarter for upright phone

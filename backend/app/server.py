@@ -1241,7 +1241,10 @@ def _gallery_entry(e: Entry, item: GalleryItem, path: list[Entry]) -> dict:
 
 
 @router.get("/drives/{name}/gallery/feed")
-async def gallery_feed(seed: Annotated[int, Query(ge=0, le=2**53)], folder: str | None = None, person: str | None = None,
+async def gallery_feed(seed: Annotated[int, Query(ge=0, le=2**53)] = 0, folder: str | None = None, person: str | None = None,
+                       starred: bool = False,
+                       order: Annotated[str, Query(pattern="^(shuffle|date|name|size)$")] = "shuffle",
+                       desc: bool = False, by_folder: bool = False,
                        offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=200)] = 20,
                        drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery),
                        faces: FaceFinder = Depends(get_faces)):
@@ -1252,10 +1255,16 @@ async def gallery_feed(seed: Annotated[int, Query(ge=0, le=2**53)], folder: str 
     folder ("root": all of the drive), at any depth, hidden or not, whatever
     the settings' folders. With `person`, only what they are in, as their
     page in Photos shows (of `folder`, with it), whatever the settings' folders.
+    With `starred`, only what is starred or in a starred folder, hidden or not,
+    again whatever the settings' folders. With an `order` other than "shuffle",
+    by "date" (`at`), "name" or "size" instead, the other way round with `desc`;
+    `by_folder` goes through one folder after another, each one's own files
+    first, then the folders in it by name.
     Entries are as in /gallery, with a video's `duration`, `width` and
     `height` where known (0 for not known)."""
     items = gallery.feed(drive, seed, within=folder,
-                         only=None if person is None else faces.people.files_of(drive, person))
+                         only=None if person is None else faces.people.files_of(drive, person),
+                         starred=starred, order=order, desc=desc, by_folder=by_folder)
     return {
         "total": len(items),
         "entries": [

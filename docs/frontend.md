@@ -56,7 +56,7 @@ invalidation refreshes everything affected:
 | `["nodes", drive, "search-folders", q, fuzzy]` | `GET /search?folders=true`, for the folder pickers (`useFolderSearch`) | Same prefix |
 | `["nodes", drive, "gallery", kind, album, folder, person, starred, oldestFirst, q, fuzzy, byContent, like]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
 | `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
-| `["nodes", drive, "feed", seed]`, `["nodes", drive, "feed-settings"]` | Pages of `GET /gallery/feed`, and its settings | Same prefix; set from the settings dialog's answer |
+| `["nodes", drive, "feed", scope, seed or order]`, `["nodes", drive, "feed-settings"]` | Pages of `GET /gallery/feed`, and its settings | Same prefix; set from the settings dialog's answer |
 | `["dates", drive]` | `GET /gallery/dates`: the date-reading job, and how many files are undated | Polled every 1.5 s while it runs, every 10 s while the timeline has undated files |
 | `["vision"]`, `["vision", drive]` | `GET /vision` and `/drives/{name}/vision` (`useContentSearch`) | Polled every 1 s while a model downloads, every 2 s while files are looked at |
 | `["faces"]`, `["faces", drive]` | `GET /faces` and `/drives/{name}/faces` (`useFaces`) | Polled every 1 s while the model downloads, every 2 s while photos are looked at or faces grouped; when that changes who is who, everything below and the gallery is refreshed |
@@ -732,7 +732,12 @@ so it has as many as its card says.
 ## pages/FeedPage.tsx
 
 `/photos/feed`: photos and videos one at a time, full screen, shuffled by a
-seed picked as it opens (and again by Shuffle, or after its settings change).
+seed picked as it opens (and again by Shuffle, or after its settings change),
+or in order (`FeedOrderMenu`: date, name or size, and folder by folder), which
+the browser remembers. Left for another page, each feed's order, seed and the
+item on screen are held in memory for 30 minutes (`places`, and `gcTime` for
+its pages), so opening it again goes on from there; a refresh starts afresh.
+When the list changes, the item on screen stays on screen.
 The slides are one CSS scroll-snap column, a screen tall each. Which one is on
 screen comes from `scrollTop`, and only those two either side of it have their
 media mounted. The video on screen plays muted, unless sound was turned on
@@ -745,7 +750,9 @@ folder, Download and Delete permanently. Keys: arrows, `j`/`k`, space, `m`,
 `s`, Delete, Esc. `components/feed.tsx` is the settings dialog, opened from the
 feed, the Photos menu and Settings. With the feed on, the timeline has a Feed button.
 `?folder=ID` is one folder's feed: a folder in Photos has the button too, and
-"Open in feed" (`FeedMenuItem`) is in the folder's menu there and in Files, and in a row's menu in Files.
+"Open in feed" (`FeedMenuItem`) is in the folder's menu there and in Files, in a row's menu in Files, and in
+an unlocked drive's menu on the Drives page. `?starred=true` is what is starred:
+the Feed button on Starred, and in Photos with only starred showing.
 Close goes back to wherever it was opened from.
 
 ## pages/PeoplePage.tsx

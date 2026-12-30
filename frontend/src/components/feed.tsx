@@ -1,13 +1,13 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { FolderPlus, GalleryVerticalEnd } from "lucide-react";
+import { ArrowDownUp, Check, FolderPlus, GalleryVerticalEnd } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 
-import { api, type FeedSettings } from "../api";
+import { api, type FeedOrder, type FeedSettings } from "../api";
 import { feedUrl } from "../format";
 import { plural } from "../music/pieces";
 import { FolderList, FolderPicker, ROOT } from "./FolderPicker";
-import { MenuItem } from "./menu";
+import { Menu, MENU_ROW, MenuChoice, MenuDivider, MenuHeading, MenuItem } from "./menu";
 import { Button, Dialog, DialogActions, ErrorNote, Switch, useSubmit } from "./ui";
 
 /** Under "nodes", so how many it shows is counted again when the drive changes. */
@@ -27,6 +27,96 @@ export function FeedMenuItem({ drive, folder, close }: { drive: string; folder: 
       <GalleryVerticalEnd size={16} />
       Open in feed
     </MenuItem>
+  );
+}
+
+/** The button to a feed, on the page of what it shows. Only with the feed on. */
+export function FeedLink({ drive, to, title }: { drive: string; to: string; title: string }) {
+  const settings = useFeedSettings(drive);
+  if (!settings.data?.enabled) return null;
+  return (
+    <Link
+      to={to}
+      title={title}
+      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-line px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/5"
+    >
+      <GalleryVerticalEnd size={14} aria-hidden="true" />
+      Feed
+    </Link>
+  );
+}
+
+/** What it can go by, each with its [ascending, descending] and whether it starts descending. */
+const ORDERS: Record<FeedOrder["by"], { label: string; ways?: readonly [string, string]; desc: boolean }> = {
+  shuffle: { label: "Shuffled", desc: false },
+  date: { label: "Date", ways: ["Oldest first", "Newest first"], desc: true },
+  name: { label: "Name", ways: ["A to Z", "Z to A"], desc: false },
+  size: { label: "Size", ways: ["Smallest first", "Largest first"], desc: true },
+};
+const ORDER_KEY = "tgdrive.feedOrder";
+
+/** The order last chosen in this browser: a feed opened anew goes by it. */
+export function savedFeedOrder(): FeedOrder {
+  try {
+    const saved = JSON.parse(localStorage.getItem(ORDER_KEY) ?? "null") as Partial<FeedOrder> | null;
+    if (saved?.by && Object.hasOwn(ORDERS, saved.by)) return { by: saved.by, desc: !!saved.desc, byFolder: !!saved.byFolder };
+  } catch {
+    /* unreadable: shuffled */
+  }
+  return { by: "shuffle", desc: false, byFolder: false };
+}
+
+export function saveFeedOrder(order: FeedOrder) {
+  try {
+    localStorage.setItem(ORDER_KEY, JSON.stringify(order));
+  } catch {
+    /* private mode: just not remembered */
+  }
+}
+
+/** The order of the feed: shuffled, or by date, name or size, all together or folder by folder. */
+export function FeedOrderMenu({ order, onChange, buttonClass }: {
+  order: FeedOrder;
+  onChange: (order: FeedOrder) => void;
+  buttonClass: string;
+}) {
+  const { label, ways } = ORDERS[order.by];
+  const name = ways ? `${label}, ${ways[order.desc ? 1 : 0].toLowerCase()}${order.byFolder ? ", folder by folder" : ""}` : label;
+  return (
+    <Menu label={`Order: ${name}`} buttonClass={buttonClass} trigger={<ArrowDownUp size={19} aria-hidden="true" />}>
+      {() => (
+        <>
+          <MenuHeading>Order</MenuHeading>
+          {(Object.keys(ORDERS) as FeedOrder["by"][]).map((by) => (
+            <MenuChoice key={by} on={order.by === by} onSelect={() => by !== order.by && onChange({ ...order, by, desc: ORDERS[by].desc })}>
+              {ORDERS[by].label}
+            </MenuChoice>
+          ))}
+          {ways && (
+            <>
+              <MenuDivider />
+              {([false, true] as const).map((desc) => (
+                <MenuChoice key={String(desc)} on={order.desc === desc} onSelect={() => desc !== order.desc && onChange({ ...order, desc })}>
+                  {ways[desc ? 1 : 0]}
+                </MenuChoice>
+              ))}
+              <MenuDivider />
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={order.byFolder}
+                title="One folder after another, each one’s own files first, then the folders in it"
+                className={MENU_ROW}
+                onClick={() => onChange({ ...order, byFolder: !order.byFolder })}
+              >
+                <Check size={15} className={order.byFolder ? "text-accent" : "invisible"} aria-hidden="true" />
+                Folder by folder
+              </button>
+            </>
+          )}
+        </>
+      )}
+    </Menu>
   );
 }
 
@@ -115,13 +205,15 @@ export function FeedSettingsDialog({ drive, settings, onClose, onSaved }: {
             const { count: _count, unread: _unread, ...changed } = form;
             const saved = await api.setFeedSettings(drive, changed);
             queryClient.setQueryData(feedSettingsKey(drive), saved);
+            // A feed gone back to shows what it is set to now.
+            void queryClient.invalidateQueries({ queryKey: ["nodes", drive, "feed"] });
             onSaved?.(saved);
             onClose();
           });
         }}
       >
         <p className="text-sm text-muted">
-          Photos and videos one at a time, full screen, in a random order: scroll or swipe for the next.
+          Photos and videos one at a time, full screen, shuffled or in order: scroll or swipe for the next.
         </p>
         <Row title="Show the feed in Photos" note="A Feed button on the timeline opens it.">
           <Switch label="Show the feed in Photos" on={form.enabled} onChange={(enabled) => set({ enabled })} />

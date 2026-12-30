@@ -58,6 +58,10 @@ export type GalleryFolder = { id: string; name: string; path: Crumb[]; count: nu
 export type HiddenFolder = { id: string; name: string; path: Crumb[] };
 /** One of the feed: a video's length and size where known (0 for a size not known). */
 export type FeedEntry = GalleryEntry & { duration: number | null; width: number; height: number };
+/** What a feed is of: what is in `folder` at any depth, what `person` is in, what is `starred`; none of them: the settings' choice. */
+export type FeedScope = { folder: string | null; person: string | null; starred: boolean };
+/** `byFolder`: one folder after another. It and `desc` mean nothing to a shuffle. */
+export type FeedOrder = { by: "shuffle" | "date" | "name" | "size"; desc: boolean; byFolder: boolean };
 /** What the feed in Photos shows. `max_length`: seconds, null for any; `include` none: all of the drive.
  * `count`: how many it shows, with these. */
 export type FeedSettings = {
@@ -1163,9 +1167,9 @@ export const api = {
   /** Replaces the folders hidden from the gallery. */
   setGalleryHidden: (drive: string, ids: string[]) =>
     request<{ folders: HiddenFolder[] }>("PUT", `${drivePath(drive)}/gallery/hidden`, { ids }),
-  /** The feed, shuffled by `seed`: the same seed, the same order, so pages follow on. */
-  galleryFeed: (drive: string, seed: number, folder: string | null, person: string | null, offset: number, limit: number) =>
-    request<{ total: number; entries: FeedEntry[] }>("GET", `${drivePath(drive)}/gallery/feed${query({ seed, folder, person, offset, limit })}`),
+  /** The feed, in order or shuffled by `seed`: the same seed, the same order, so pages follow on. */
+  galleryFeed: (drive: string, { folder, person, starred }: FeedScope, order: FeedOrder, seed: number, offset: number, limit: number) =>
+    request<{ total: number; entries: FeedEntry[] }>("GET", `${drivePath(drive)}/gallery/feed${query({ seed, folder, person, starred, order: order.by, desc: order.desc, by_folder: order.byFolder, offset, limit })}`),
   feedSettings: (drive: string) => request<FeedSettings>("GET", `${drivePath(drive)}/gallery/feed/settings`),
   /** Changes those given; the rest stay. */
   setFeedSettings: (drive: string, changed: Partial<Omit<FeedSettings, "count" | "unread">>) =>

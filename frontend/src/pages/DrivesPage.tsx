@@ -23,6 +23,7 @@ import {
   WebDavDialog,
   type PasswordAction,
 } from "../components/driveDialogs";
+import { FeedMenuItem } from "../components/feed";
 import LockDial from "../components/LockDial";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
 import { Page, Topbar } from "../components/shell";
@@ -125,10 +126,13 @@ export default function DrivesPage() {
                 </MenuItem>
               )}
               {d.unlocked ? (
-                <MenuItem onSelect={() => (closeMenu(), navigate(settingsUrl(d.name)))}>
-                  <SlidersHorizontal size={16} />
-                  Settings
-                </MenuItem>
+                <>
+                  <FeedMenuItem drive={d.name} folder="root" close={closeMenu} />
+                  <MenuItem onSelect={() => (closeMenu(), navigate(settingsUrl(d.name)))}>
+                    <SlidersHorizontal size={16} />
+                    Settings
+                  </MenuItem>
+                </>
               ) : (
                 <>
                   <MenuItem onSelect={pick({ type: "password", drive: d.name, action: "change" })}>

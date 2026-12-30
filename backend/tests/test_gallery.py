@@ -245,6 +245,47 @@ class GalleryTest(unittest.TestCase):
         self.assertEqual(self.c.get(f"{url}/settings").json()["exclude"], [trip])
         self.assertEqual([f["id"] for f in self.c.get(f"{DRIVE}/gallery/hidden").json()["folders"]], [shots])
 
+    def test_feed_in_order(self):
+        def folder(name, parent=None):
+            return self.c.post(f"{DRIVE}/folders", json={"name": name, "parent_id": parent}).json()["id"]
+
+        b = folder("b")
+        a10, a2 = folder("A10"), folder("a2")
+        deep = folder("deep", a2)
+        names = {}
+        for name, parent, day in (("z.jpg", None, 1), ("img10.jpg", a2, 6), ("IMG2.jpg", a2, 5), ("c.jpg", deep, 2),
+                                  ("d.jpg", a10, 4), ("e.jpg", b, 3)):
+            names[self.upload(name, parent, {"taken": f"2024-01-0{day} 10:00:00"})] = name[:-4]
+        url = f"{DRIVE}/gallery/feed"
+
+        def feed(**params):
+            r = self.c.get(url, params=params)
+            self.assertEqual(r.status_code, 200, r.text)
+            return " ".join(names[e["id"]] for e in r.json()["entries"])
+
+        self.assertEqual(feed(order="name"), "c d e IMG2 img10 z")
+        self.assertEqual(feed(order="name", desc=True), "z img10 IMG2 e d c")
+        self.assertEqual(feed(order="date"), "z c e d IMG2 img10")
+        self.assertEqual(feed(order="date", desc=True, offset=1, limit=2), "IMG2 d")
+        # Folder by folder: a folder's own first, then those in it, by name.
+        self.assertEqual(feed(order="name", by_folder=True), "z IMG2 img10 c d e")
+        self.assertEqual(feed(order="date", desc=True, by_folder=True), "z img10 IMG2 c d e")
+        self.assertEqual(feed(order="name", desc=True, by_folder=True), "z e d img10 IMG2 c")
+        self.assertEqual(feed(order="name", by_folder=True, folder=a2), "IMG2 img10 c")
+        self.assertEqual(self.c.get(url, params={"order": "best"}).status_code, 422)
+        # A rename shows at once.
+        self.c.patch(f"{DRIVE}/nodes/{b}", json={"name": "a1"})
+        self.assertEqual(feed(order="name", by_folder=True), "z e IMG2 img10 c d")
+
+        # What is starred, and in starred folders, hidden or not, whatever folders the settings choose.
+        self.assertEqual(feed(starred=True), "")
+        z = next(i for i, n in names.items() if n == "z")
+        self.c.post(f"{DRIVE}/nodes/star", json={"ids": [a2, z]})
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [a2]})
+        self.c.put(f"{url}/settings", json={"include": [a10]})
+        self.assertEqual(feed(starred=True, order="name"), "c IMG2 img10 z")
+        self.assertEqual(feed(starred=True, order="name", folder=deep), "c")
+
     def test_starred_filter(self):
         trip = self.c.post(f"{DRIVE}/folders", json={"name": "Trip"}).json()["id"]
         day = self.c.post(f"{DRIVE}/folders", json={"name": "Day 1", "parent_id": trip}).json()["id"]

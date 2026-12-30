@@ -24,7 +24,8 @@ only videos, only upright videos, none longer than so long, only from some
 folders, never from others. A seed makes each shuffle, so one feed's pages
 follow on with nothing twice; a feed opened again has a new one. Each file's
 place comes from the seed and its own id alone, so one taken out or added
-leaves the others in the order they were in.
+leaves the others in the order they were in. It can go in order instead: by
+date, name or size, all together or folder by folder.
 
 An album is a name, sealed with the drive's album key, and a set of files.
 Its files show in the gallery's order, newest first. An album holds only
@@ -37,6 +38,7 @@ import calendar
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -51,6 +53,8 @@ from .videosheets import frames_made, is_video
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".heic", ".heif", ".hif"}
 KINDS = ("image", "video")
+#: What the feed can go by.
+FEED_ORDERS = ("shuffle", "date", "name", "size")
 #: The top of the drive, as a folder id.
 ROOT = "root"
 NAME_MAX = 200
@@ -85,6 +89,8 @@ class Item:
     #: As shown; 0 when not known.
     width: int = 0
     height: int = 0
+    #: Bytes.
+    size: int = 0
 
 
 def _taken(text: str) -> int | None:
@@ -98,6 +104,8 @@ class Gallery:
     def __init__(self, store: Storage):
         self.store = store
         self._cache: dict[str, tuple[int, frozenset[str], list[Item]]] = {}   # drive id -> (tree version, hidden, items)
+        # drive id -> (tree version, file id -> its place by name, folder id -> its place in the tree)
+        self._places: dict[str, tuple[int, dict[str, int], dict[str | None, tuple[int, ...]]]] = {}
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -164,7 +172,7 @@ class Gallery:
                                   source != "taken" and not info.get("dated"),
                                   sheets.get("levels", 0) > 0, frames_made(sheets),
                                   float(duration) if isinstance(duration, (int, float)) and duration > 0 else None,
-                                  _size(info.get("width")), _size(info.get("height"))))
+                                  _size(info.get("width")), _size(info.get("height")), r["size"]))
         items.sort(key=lambda i: (-i.at, i.id))
         return items
 
@@ -392,9 +400,10 @@ class Gallery:
             return False
 
     def feed(self, drive: Drive, seed: int, settings: Mapping | None = None, within: str | None = None,
-             only: Collection[str] | None = None) -> list[Item]:
+             only: Collection[str] | None = None, starred: bool = False,
+             order: str = "shuffle", desc: bool = False, by_folder: bool = False) -> list[Item]:
         """The photos and videos the feed shows, in the order `seed` shuffles
-        them to. Folders hidden from the gallery are left out, unless one is
+        them to, or in another of FEED_ORDERS (see `_in_order`). Folders hidden from the gallery are left out, unless one is
         chosen in `include`, or is in one chosen there that is itself hidden:
         a folder chosen doesn't bring back those hidden inside it. Videos of
         a length or a size not known yet are left out when it matters.
@@ -402,14 +411,13 @@ class Gallery:
         `within`: what is in this folder instead, at any depth, hidden or not,
         as a folder's own feed: what it shows is chosen as above, but not where from.
         `only`: none but these, as a person's own feed, from the timeline (hidden
-        folders left out) or from `within`; again not where the settings choose."""
+        folders left out) or from `within`; again not where the settings choose.
+        `starred`: only what is starred, or in a starred folder at any depth, as
+        `select` has it: hidden folders too, and not where the settings choose."""
         s = self.feed_settings(drive) if settings is None else {**FEED_DEFAULTS, **settings}
         kinds = {k for k, on in (("image", s["photos"]), ("video", s["videos"])) if on}
-        if within is not None or only is not None:
-            items = self.within(drive, self._folder(drive, within)) if within is not None else [
-                i for i in self.items(drive) if not i.hidden]
-            if only is not None:
-                items = [i for i in items if i.id in only]
+        if within is not None or only is not None or starred:
+            items = self.select(drive, starred=starred, only=only, within=within)
             shown_hidden, left_out = {i.parent_id for i in items}, set()
         else:
             include = set(s["include"])
@@ -430,9 +438,57 @@ class Gallery:
                     return False
             return True
 
+        shown = [i for i in items if shows(i)]
+        if order != "shuffle":
+            return self._in_order(drive, shown, order, desc, by_folder)
         salt = str(seed).encode()
-        return sorted((i for i in items if shows(i)),
-                      key=lambda i: hashlib.blake2b(i.id.encode(), digest_size=8, key=salt).digest())
+        return sorted(shown, key=lambda i: hashlib.blake2b(i.id.encode(), digest_size=8, key=salt).digest())
+
+    def _in_order(self, drive: Drive, items: list[Item], order: str, desc: bool, by_folder: bool) -> list[Item]:
+        """`items` by "date", "name" or "size", ties by name. With `by_folder`,
+        one folder after another down the tree: what is right in a folder, then
+        the folders in it, by name (Z to A when the files are too)."""
+        names, folders = self._name_places(drive)
+        way = -1 if desc else 1
+        folder_way = way if order == "name" else 1
+        above = {f: tuple(n * folder_way for n in place) for f, place in folders.items()} if by_folder else {}
+
+        def key(item: Item) -> tuple:
+            name = names.get(item.id, 0)
+            value = {"date": item.at, "size": item.size}.get(order, name)
+            return above.get(item.parent_id, ()), value * way, name
+
+        return sorted(items, key=key)
+
+    def _name_places(self, drive: Drive) -> tuple[dict[str, int], dict[str | None, tuple[int, ...]]]:
+        """Each photo's and video's place by name in the whole drive, and each
+        folder's in the tree: its place among its siblings, after those of the
+        folders it is in, so a folder sorts right before what is inside it.
+        Kept until the tree changes, as `items` is; the names themselves aren't."""
+        cached = self._places.get(drive.id)
+        if cached and cached[0] == self.store.version:
+            return cached[1], cached[2]
+        version = self.store.version
+        wanted = {i.id for i in self.items(drive)}
+        files: list[tuple] = []
+        children: dict[str | None, list[tuple]] = {}
+        for r in self.conn.execute(
+                "SELECT id, parent_id, kind, name_enc FROM nodes "
+                "WHERE drive_id = ? AND state = 'ready' AND trashed_at IS NULL", (drive.id,)):
+            if r["kind"] == "dir" or r["id"] in wanted:
+                name = drive.keys.decrypt_name(r["id"], r["name_enc"])
+                place = (_natural(name), name, r["id"])
+                (children.setdefault(r["parent_id"], []) if r["kind"] == "dir" else files).append(place)
+        names = {place[-1]: n for n, place in enumerate(sorted(files))}
+        folders: dict[str | None, tuple[int, ...]] = {None: ()}
+        todo: list[str | None] = [None]
+        while todo:
+            parent = todo.pop()
+            for n, place in enumerate(sorted(children.get(parent, ())), 1):   # from 1, so none is its own opposite
+                folders[place[-1]] = (*folders[parent], n)
+                todo.append(place[-1])
+        self._places[drive.id] = (version, names, folders)
+        return names, folders
 
     @staticmethod
     def months(items: list[Item]) -> list[tuple[str, int]]:
@@ -556,6 +612,11 @@ class Gallery:
 #: The feed's settings as they are until changed. `max_length`: seconds, or None for any.
 FEED_DEFAULTS: dict = {"enabled": False, "photos": True, "videos": True, "vertical_only": False,
                        "max_length": None, "include": [], "exclude": []}
+
+
+def _natural(name: str) -> list:
+    """To sort names as Files does: "2" before "10", case and accents aside."""
+    return [int(part) if n % 2 else part for n, part in enumerate(re.split(r"([0-9]+)", fold(name)))]
 
 
 def _size(value) -> int:
