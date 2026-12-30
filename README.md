@@ -488,6 +488,8 @@ everything.
 **Backups.** Within 5 minutes of any change, the server uploads a snapshot
 of the database to the channel and pins it, and it uploads a final one on
 shutdown. What photos are searched by is backed up apart, within 30 minutes.
+While a big upload is going (512 MB or more left), these wait for it: the
+snapshot for up to 30 minutes more, the other for up to 6 hours.
 If the database file is missing on startup, it is restored from
 that snapshot. The snapshot contains only wrapped keys and encrypted names,
 but drive names, sizes and timestamps are readable unless you set

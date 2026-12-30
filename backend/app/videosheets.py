@@ -16,8 +16,9 @@ at the keyframe at or before its moment (or exactly there, when asked).
 
 ffmpeg parses whatever was uploaded, so it is kept on a short lead: only the
 container formats in FORMATS are opened (no playlists, which could point
-anywhere), only over http and tcp, one run at a time, at a lower priority,
-for at most RUN_SECONDS.
+anywhere), only over http and tcp, a few runs at a time, at a lower priority,
+for at most RUN_SECONDS. Frames of a video read from Telegram, where nearly all
+of the time is spent waiting, are taken FRAMES_AT_ONCE at a time.
 
 Jobs come from two places. After an upload (after_upload), a video that
 still has no sheet AFTER_UPLOAD seconds later gets FIRST_LEVELS levels: by
@@ -52,7 +53,7 @@ import shutil
 import signal
 import socket
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from io import BytesIO
 from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable
@@ -76,6 +77,7 @@ LAST_LEVEL = 4
 SHORT = 30           # videos shorter than this get 8 frames, not 16, and no more
 MISSES = 3           # frames missed in a row, after some came, before giving up
 FIRST_LEVELS = 2     # what a video gets without being opened
+FRAMES_AT_ONCE = 3   # ffmpeg runs at once for a video read from Telegram; one read from disk gets one
 THUMB_SIDE = 320     # as thumbs.SIZE
 STILL_SIDE = 4096    # longest side of one frame taken whole (ServerSheets.still)
 
@@ -864,36 +866,56 @@ class ServerSheets:
             w, h, done = plan["w"], plan["h"], 0
             held: Image.Image | None = None   # the last frame had, standing in for one that can't be
             good, missed = first > 0, 0
+
+            async def take(level: int, m: int) -> tuple[Image.Image, bytes | None, float]:
+                """Frame m of a level, the larger one to look at if wanted, and when it is."""
+                # The first frame exactly: the keyframe before it is the black start.
+                exact = job.exact or frame_place(plan["base"], level, m) == 0
+                at = frame_time(plan, level, m)
+                if feed is not None and level < feed.levels:
+                    im = await self.ffmpeg.frame(url, at, *size, exact)
+                    return *(await asyncio.to_thread(split, im, w, h)), at
+                return await self.ffmpeg.frame(url, at, w, h, exact), None, at
+
             for level in range(first, target):
                 count = level_frames(plan["base"], level)
                 for part in range(-(-count // PER_PART)):
                     n = min(PER_PART, count - part * PER_PART)
                     sheet = Image.new("RGB", (COLUMNS * w, -(-n // COLUMNS) * h))
-                    for i in range(n):
-                        m = part * PER_PART + i
-                        # The first frame exactly: the keyframe before it is the black start.
-                        exact = job.exact or frame_place(plan["base"], level, m) == 0
-                        at = frame_time(plan, level, m)
-                        try:
-                            if feed is not None and level < feed.levels:
-                                im = await self.ffmpeg.frame(url, at, *size, exact)
-                                im, picture = await asyncio.to_thread(split, im, w, h)
-                                await feed.send(level, m, at, picture)
+                    # Several are on their way at once, and used in order. One alone until
+                    # one came: it reads the index for the rest, and a video that can't be
+                    # read costs one try.
+                    coming_in: deque[asyncio.Task] = deque()
+                    asked = 0
+                    try:
+                        for i in range(n):
+                            m = part * PER_PART + i
+                            at_once = FRAMES_AT_ONCE if good and local is None else 1
+                            while asked < n and len(coming_in) < at_once:
+                                coming_in.append(asyncio.create_task(take(level, part * PER_PART + asked)))
+                                asked += 1
+                            try:
+                                im, picture, at = await coming_in[0]
+                            except FFmpegError as e:
+                                missed += 1
+                                if not good or missed >= MISSES:
+                                    if level == 0:
+                                        give_up(e, "sheet")
+                                    raise
+                                im = held
                             else:
-                                im = await self.ffmpeg.frame(url, at, w, h, exact)
-                        except FFmpegError as e:
-                            missed += 1
-                            if not good or missed >= MISSES:
-                                if level == 0:
-                                    give_up(e, "sheet")
-                                raise
-                            im = held
-                        else:
-                            good, missed, held = True, 0, im
-                        if im is not None:
-                            sheet.paste(im, ((i % COLUMNS) * w, (i // COLUMNS) * h))
-                        done += 1
-                        job.progress = done / total
+                                good, missed, held = True, 0, im
+                                if picture is not None and feed is not None:
+                                    await feed.send(level, m, at, picture)
+                            coming_in.popleft()
+                            if im is not None:
+                                sheet.paste(im, ((i % COLUMNS) * w, (i // COLUMNS) * h))
+                            done += 1
+                            job.progress = done / total
+                    finally:   # given up, or stopped: no ffmpeg goes on without its job
+                        for task in coming_in:
+                            task.cancel()
+                        await asyncio.gather(*coming_in, return_exceptions=True)
                     await store.set_sheet(drive, node_id, level, part, _png(sheet))
                 if feed is not None and level + 1 == min(feed.levels, target):
                     feed.done()

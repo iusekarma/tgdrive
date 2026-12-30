@@ -1630,6 +1630,10 @@ class Storage:
                           self.path(drive, r["parent_id"]), state))
         return found
 
+    def upload_left(self) -> int:
+        """Bytes still to be stored of the uploads being sent right now, the server's own downloads too."""
+        return sum(max(0, s.size - s.stored) for s in self._uploads.values() if s.phase != "idle" and not s.gone)
+
     def upload_state(self, drive: Drive, node_id: str) -> UploadState:
         state = self._uploads.get(node_id)
         if state is None or self._node(drive, node_id)["state"] != "uploading":

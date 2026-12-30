@@ -204,7 +204,8 @@ class Tasks:
             can = backup.dirty and not backup.running and not (self.held and backup is self.vector_backup)
             add(None, {"id": task_id, "kind": "backup", "name": name,
                        "state": "running" if backup.running else "waiting" if error else "queued",
-                       "note": None if backup.running or due is None else _due_note(due),
+                       "note": (None if backup.running or due is None else
+                                "Waiting for the uploads to finish" if backup.held else _due_note(due)),
                        "error": error, "actions": ["now"] if can else []})
         order = {"running": 0, "waiting": 1, "queued": 2, "held": 3, "paused": 4, "error": 5, "cancelled": 6,
                  "done": 7}

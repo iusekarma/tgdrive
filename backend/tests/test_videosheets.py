@@ -221,6 +221,50 @@ class ServerSheetsTest(unittest.TestCase):
         r = self.c.get(f"/api/drives/main/files/{node['id']}/sheets/1/0")
         self.assertEqual(Image.open(BytesIO(r.content)).size, (960, 540))
 
+    def frames_noted(self, fail=lambda n: False):
+        """FFmpeg.frame as a stand-in: how many run at once, and which are of what."""
+        noted = {"now": 0, "most": 0, "asked": []}
+
+        async def frame(ffmpeg, url, at, w, h, exact):
+            n = len(noted["asked"])
+            noted["asked"].append(at)
+            noted["now"] += 1
+            noted["most"] = max(noted["most"], noted["now"])
+            try:
+                await asyncio.sleep(0.03 if n % 2 else 0.01)   # they don't come in order
+                if fail(n):
+                    raise videosheets.FFmpegError("no frame there")
+                return Image.new("RGB", (w, h), (round(at * 6), 0, 0))
+            finally:
+                noted["now"] -= 1
+        return noted, mock.patch.object(videosheets.FFmpeg, "frame", frame)
+
+    def test_several_frames_at_once_in_their_places(self):
+        node = self.upload("a.mp4", make_video(os.path.join(self.tmp.name, "a.mp4"), "-c:v", "libx264"))
+        noted, patch = self.frames_noted()
+        with patch:
+            self.c.post(f"/api/drives/main/files/{node['id']}/sheets/make", json={})
+            self.assertEqual(self.wait(node["id"])["state"], "done")
+        self.assertEqual((noted["most"], noted["now"]), (videosheets.FRAMES_AT_ONCE, 0))
+        sheet = Image.open(BytesIO(self.c.get(f"/api/drives/main/files/{node['id']}/sheets/0/0").content)).convert("RGB")
+        reds = [sheet.getpixel(((i % 4) * 240 + 120, (i // 4) * 135 + 67))[0] for i in range(16)]
+        self.assertEqual(reds, sorted(reds))
+        self.assertGreater(reds[-1] - reds[0], 150)
+
+    def test_frames_that_fail_with_others_on_their_way(self):
+        data = make_video(os.path.join(self.tmp.name, "a.mp4"), "-c:v", "libx264")
+        for fail, asked in ((lambda n: n > 0, 2), (lambda n: n > 4, None)):   # n 0 is the thumbnail
+            node = self.upload("a.mp4" if asked else "b.mp4", data)
+            noted, patch = self.frames_noted(fail)
+            with patch:
+                self.c.post(f"/api/drives/main/files/{node['id']}/sheets/make", json={})
+                self.assertEqual(self.wait(node["id"])["state"], "failed")
+            self.assertEqual(noted["now"], 0)
+            if asked:   # the first frame can't be had: no others are tried
+                self.assertEqual(len(noted["asked"]), asked)
+            else:
+                self.assertLess(len(noted["asked"]), 12)
+
     def test_after_upload_only_without_a_browser_sheet(self):
         with mock.patch.object(videosheets, "AFTER_UPLOAD", 0.5):
             done_by_browser = self.upload("a.mp4", make_video(os.path.join(self.tmp.name, "a.mp4")))

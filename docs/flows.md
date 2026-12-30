@@ -301,7 +301,8 @@ sequenceDiagram
 ```
 
 On shutdown, `BackupScheduler.stop()` uploads one final snapshot if
-anything changed since the last one. What photos are searched by is backed up
+anything changed since the last one. While a big upload goes on, one that is
+due waits up to 30 minutes more. What photos are searched by is backed up
 apart, within 30 minutes of a change, and not on shutdown (see
 [backend.md](backend.md#backup-and-restore)).
 

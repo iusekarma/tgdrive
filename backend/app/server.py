@@ -77,6 +77,12 @@ AUTOMATIC = "X-Tgdrive-Automatic"
 
 #: An unfinished upload nobody has sent to for this long is discarded.
 UPLOAD_IDLE_SECONDS = 3600
+#: Backups wait while at least this much is still to be uploaded, as they would
+#: slow it down: the database's for so many seconds past its time, and that of
+#: what photos are searched by, which can be made again, for longer.
+BIG_UPLOAD = 512 * 1024 * 1024
+BACKUP_HOLD = 30 * 60.0
+VECTOR_BACKUP_HOLD = 6 * 3600.0
 
 # Only these are ever rendered by the browser on our origin. Anything else
 # (HTML, SVG, ...) could run script against the session, so it is always
@@ -3902,13 +3908,18 @@ async def lifespan(app: FastAPI):
         log.info("%d cached thumbnail(s) are waiting to be sent to the channel", queued)
     if not store.vault_exists():
         log.warning("tgdrive is not set up yet: open the web UI or run `python -m app.cli init`")
-    backup = BackupScheduler(store.backup, debounce=cfg.backup_debounce, on_change=store.note_unsaved)
+    uploads = app.state.uploads = UploadQueue()
+
+    def uploading() -> bool:   # the line and the store know of the same files, mostly: not added up
+        return max(uploads.left(), store.upload_left()) >= BIG_UPLOAD
+    backup = BackupScheduler(store.backup, debounce=cfg.backup_debounce, on_change=store.note_unsaved,
+                             busy=uploading, hold_max=BACKUP_HOLD)
     backup.start()
     store.on_change = backup.mark_dirty
     if store.retired_count():
         backup.mark_dirty()   # replaced messages left over: they go after the next snapshot
     vector_backup = BackupScheduler(store.backup_vectors, debounce=cfg.vector_backup_debounce,
-                                    on_change=store.note_vectors)
+                                    on_change=store.note_vectors, busy=uploading, hold_max=VECTOR_BACKUP_HOLD)
     vector_backup.start()
     changed_at = store.vectors_changed_at()
     if changed_at is not None:   # before the restart: only what is left of the wait
@@ -3942,7 +3953,6 @@ async def lifespan(app: FastAPI):
     app.state.vector_backup = vector_backup
     app.state.sessions = Sessions(idle_seconds=cfg.session_idle)
     app.state.throttle = LoginThrottle()
-    app.state.uploads = UploadQueue()
     app.state.discards = set()
     app.state.reformat = Reformatter(store)
     app.state.library = Library(store)

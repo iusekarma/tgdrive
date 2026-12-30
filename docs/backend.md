@@ -1468,6 +1468,12 @@ A second `BackupScheduler` runs `Storage.backup_vectors` with
 (`stop(flush=False)`): `vector_backup.changed_at` keeps when the first
 unsaved change was made, and startup schedules what is left of the wait.
 
+Both hold a backup that is due while a big upload goes on (`busy`: at least
+`BIG_UPLOAD`, 512 MB, still to be stored, by the upload line or by
+`Storage.upload_left`, which knows the server's own downloads), as it would
+take turns from it: the snapshot for `BACKUP_HOLD` (30 min) past its time at
+most, the vectors for `VECTOR_BACKUP_HOLD` (6 h). `now()` and shutdown don't wait.
+
 ---
 
 ## thumbs.py
@@ -1526,8 +1532,9 @@ tell who made them.
   width, height and length go in its details if they aren't there.
 - **Keeping ffmpeg in check.** It parses whatever was uploaded, so it opens
   only the containers in `FORMATS` (no playlists, which could name other
-  files or URLs), only over `http`/`tcp`, one run at a time, under `nice`,
-  for at most 2 minutes a run.
+  files or URLs), only over `http`/`tcp`, under `nice`,
+  for at most 2 minutes a run. A video read from Telegram has `FRAMES_AT_ONCE` (3) runs going, since
+  they mostly wait for it, once its first frame came; one read from disk has one at a time.
 - **Downloads.** `after_import` (called by links that went via disk, and by
   torrents for a video that got no previews while it was stored) is handed the downloaded file, still on disk, before it is
   deleted. For a video it renames it to `preview-<id>.video` in the same

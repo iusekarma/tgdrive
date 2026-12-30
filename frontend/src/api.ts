@@ -335,7 +335,7 @@ export type DebugUpload = {
   id: string; size: number; stored: number; chunk: number; chunks: number; ahead: number; phase: string; idle: number;
   wait: { reason: string; retry_in: number; attempt: number; attempts: number } | null;
 };
-type DebugBackup = { due_in: number | null; error: { at: number; why: string } | null };
+type DebugBackup = { due_in: number | null; held: boolean; error: { at: number; why: string } | null };
 /** Everything going on in the server right now. TGDRIVE_DEBUG only. */
 export type DebugActivity = {
   now: number;

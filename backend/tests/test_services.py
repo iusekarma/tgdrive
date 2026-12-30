@@ -624,6 +624,49 @@ class BackupSchedulerTest(unittest.IsolatedAsyncioTestCase):
         await b.stop()
         self.assertEqual(len(calls), 1)
 
+    async def test_held_while_a_big_upload_goes_on(self):
+        calls, busy = [], [True]
+
+        async def backup():
+            calls.append(1)
+
+        with mock.patch("app.backup.HOLD_CHECK", 0.02):
+            b = BackupScheduler(backup, debounce=0.01, busy=lambda: busy[0], hold_max=60)
+            b.start()
+            b.mark_dirty()
+            await asyncio.sleep(0.1)
+            self.assertEqual((calls, b.held, b.dirty), ([], True, True))
+            busy[0] = False                 # it is over
+            await asyncio.sleep(0.1)
+            self.assertEqual((calls, b.held, b.dirty), ([1], False, False))
+            busy[0] = True
+            b.mark_dirty()
+            await asyncio.sleep(0.1)
+            self.assertTrue(b.held)
+            self.assertTrue(b.now())        # asked for: not held
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(calls), 2)
+            b.mark_dirty()                  # the next one is again
+            await asyncio.sleep(0.1)
+            self.assertEqual((len(calls), b.held), (2, True))
+            await b.stop()                  # but not when stopping
+            self.assertEqual(len(calls), 3)
+
+    async def test_held_only_so_long(self):
+        calls = []
+
+        async def backup():
+            calls.append(1)
+
+        b = BackupScheduler(backup, debounce=0.01, busy=lambda: True, hold_max=0.15)
+        b.start()
+        b.mark_dirty()
+        await asyncio.sleep(0.08)
+        self.assertEqual(calls, [])
+        await asyncio.sleep(0.2)
+        self.assertEqual(calls, [1])
+        await b.stop()
+
     async def test_stop_flushes_pending_change(self):
         calls = []
 
@@ -711,6 +754,17 @@ if __name__ == "__main__":
 class UploadQueueTest(unittest.TestCase):
     def item(self, id, status="queued", **more):
         return {"id": id, "status": status, "name": f"f{id}", "size": 1, **more}
+
+    def test_what_is_left_to_store(self):
+        q = UploadQueue()
+        item = lambda id, status, stored=0: {"id": id, "status": status, "name": "f", "size": 100, "stored": stored}
+        q.sync("tab-aaaa", [item(1, "uploading", 30), item(2, "queued"), item(3, "queued"), item(4, "done", 100),
+                            item(5, "offline"), item(6, "cancelled")], [], [], q.epoch, 0)
+        self.assertEqual(q.left(), 270)
+        q.pause("tab-aaaa:3", True)
+        self.assertEqual(q.left(), 170)
+        q.leave("tab-aaaa")
+        self.assertEqual(q.left(), 0)
 
     def test_order_delta_and_timeout(self):
         now = [0.0]

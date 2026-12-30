@@ -173,7 +173,7 @@ function Activity({ d, rates }: { d: DebugActivity; rates: { up: number; down: n
             : null],
           ["Took", snap ? `${snap.pack_seconds.toFixed(2)} s to pack (off the event loop), ${snap.send_seconds.toFixed(1)} s to send` : null],
           ["Changes not in it", s.unsaved],
-          ["Next one", d.backup.due_in === null ? "nothing to save" : `in ${formatElapsed(d.backup.due_in)}`],
+          ["Next one", d.backup.due_in === null ? "nothing to save" : d.backup.held ? "held while a big upload goes on" : `in ${formatElapsed(d.backup.due_in)}`],
           ["Last failure", d.backup.error ? <span key="e" className="text-danger">{ago(d.now - d.backup.error.at)}: {d.backup.error.why}</span> : null],
           ["Another server's snapshot", s.conflict],
         ]} />
@@ -183,7 +183,7 @@ function Activity({ d, rates }: { d: DebugActivity; rates: { up: number; down: n
         <Pairs rows={[
           ["Last stored", vectors ? `${ago(d.now - vectors.at)} (${formatDateTime(new Date(vectors.at * 1000))})` : "never"],
           ["Size", vectors ? `${formatSize(vectors.bytes)} in ${vectors.parts === 1 ? "one message" : `${vectors.parts} messages`}` : null],
-          ["Next one", d.vector_backup.due_in === null ? "nothing to save" : `in ${formatElapsed(d.vector_backup.due_in)}`],
+          ["Next one", d.vector_backup.due_in === null ? "nothing to save" : d.vector_backup.held ? "held while a big upload goes on" : `in ${formatElapsed(d.vector_backup.due_in)}`],
           ["Last failure", d.vector_backup.error ? <span key="e" className="text-danger">{ago(d.now - d.vector_backup.error.at)}: {d.vector_backup.error.why}</span> : null],
         ]} />
       </Section>

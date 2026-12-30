@@ -108,6 +108,12 @@ class UploadQueue:
         self._sweep()
         return [self._out(k) for k in self._order]
 
+    def left(self) -> int:
+        """Bytes still to be stored of the files in the line, those paused or cut off left out."""
+        self._sweep()
+        return sum(max(0, e.data.get("size", 0) - e.data.get("stored", 0)) for e in self._entries.values()
+                   if e.data["status"] in ACTIVE and e.data["status"] != "offline" and not e.paused)
+
     def debug_stats(self) -> dict:
         """How many files in the line are in each state, and how many tabs report; changes nothing."""
         states: dict[str, int] = {}
