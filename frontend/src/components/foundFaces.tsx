@@ -1,15 +1,20 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { Check, Plus, ScanFace, ScanSearch, UserRoundCheck, UserRoundPen, UserX } from "lucide-react";
+import { Check, CircleSlash, Plus, RotateCcw, ScanFace, ScanSearch, UserRoundCheck, UserRoundPen, UserX } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { api, ApiError, type FoundFace, type FoundFile, type Person, type WhichFaces } from "../api";
+import { api, ApiError, type FaceOrder, type FoundFace, type FoundFile, type Person, type WhichFaces } from "../api";
+import { useSavedChoice } from "../saved";
 import { BarButton, SelectionFrame } from "./browserBars";
 import { Empty } from "./galleryBars";
-import { assignAll, faceName, FacePicture, FACES_AT_ONCE as AT_ONCE, peopleKey, rejectAll, unsayAll, useRefreshPeople, WhoDialog, whyMaybe, withWhy } from "./people";
+import { assignAll, faceName, FacePicture, FACES_AT_ONCE as AT_ONCE, LookAgainDialog, peopleKey, putBack, rejectAll, removeAll, restoreAll, unsayAll, useRefreshPeople, WhoDialog, whyMaybe, withWhy } from "./people";
 import { ErrorNote } from "./ui";
 import { Viewer } from "./viewer";
 
 const PAGE = 200;
+
+export const FACE_ORDERS: Record<FaceOrder, string> = { files: "Newest file", files_alike: "Newest file, similar in each", alike: "Similar faces" };
+/** How faces are sorted, wherever they are listed. */
+export const useFaceOrder = () => useSavedChoice("tgdrive.faceOrder", FACE_ORDERS, "files");
 
 export const facesText = (n: number) => `${n.toLocaleString()} ${n === 1 ? "face" : "faces"}`;
 
@@ -53,16 +58,18 @@ function whose(face: FoundFace): string {
   return face.known ? "Not grouped" : "Too small to tell";
 }
 
-function FaceCard({ drive, face, selected, selecting, onToggle, onOpen }: {
+function FaceCard({ drive, face, removed, selected, selecting, onToggle, onOpen }: {
   drive: string;
   face: FoundFace;
+  /** Said not to be one. */
+  removed: boolean;
   selected: boolean;
   /** Some are selected, so a click selects too. */
   selecting: boolean;
   onToggle: (range: boolean) => void;
   onOpen: () => void;
 }) {
-  const label = whose(face);
+  const label = removed ? "Not a face" : whose(face);
   return (
     <li className="group relative min-w-0 select-none text-center">
       <button
@@ -72,7 +79,7 @@ function FaceCard({ drive, face, selected, selecting, onToggle, onOpen }: {
         onClick={(e) => (selecting || e.ctrlKey || e.metaKey || e.shiftKey ? onToggle(e.shiftKey) : onOpen())}
         className="block w-full rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent"
       >
-        <FacePicture drive={drive} id={face.id} maybe={face.maybe} title={whyMaybe(face)} className={`aspect-square w-full transition group-hover:brightness-95 ${face.nobody ? "opacity-50" : ""} ${selected ? "ring-4 ring-accent" : ""}`} />
+        <FacePicture drive={drive} id={face.id} maybe={face.maybe} title={whyMaybe(face)} className={`aspect-square w-full transition group-hover:brightness-95 ${face.nobody && !removed ? "opacity-50" : ""} ${selected ? "ring-4 ring-accent" : ""}`} />
       </button>
       <button
         type="button"
@@ -98,20 +105,28 @@ function FaceCard({ drive, face, selected, selecting, onToggle, onOpen }: {
  * after it. `selectAll` and `nameAll` take every face there is, loaded or not,
  * but those settled; `nameAll` works without the list too (`enabled` off).
  *
- * With `maybe`, only the faces that are maybe of that person, to say yes or no to.
+ * With `unnamed`, those of no one yet and of anyone without a name. With `person`, only theirs, to take out what is
+ * someone else's.
+ * With `maybe`, only the faces that are maybe of that person, to say yes or no to. With
+ * `removed`, only what was said not to be a face, to put back.
  */
-export function useFoundFaces({ drive, folder, loose = false, maybe, enabled, onNotice }: {
+export function useFoundFaces({ drive, folder, loose = false, unnamed = false, removed = false, order = "files", person, maybe, enabled, onNotice }: {
   drive: string;
   folder: string | null;
   loose?: boolean;
+  unnamed?: boolean;
+  removed?: boolean;
+  order?: FaceOrder;
+  person?: Person;
   maybe?: Person;
   enabled: boolean;
   /** Told what was done, or why not; null: nothing any more. `undo` takes it back, where it can be. */
   onNotice: (notice: string | null, undo?: () => Promise<void>) => void;
 }) {
   const refresh = useRefreshPeople(drive);
-  const which: WhichFaces = { folder, loose, person: maybe?.id ?? null, maybe: maybe !== undefined };
-  const whom = maybe?.name ?? "them";
+  const theirs = maybe ?? person;
+  const which: WhichFaces = { folder, loose, unnamed, person: theirs?.id ?? null, maybe: maybe !== undefined, removed, order };
+  const whom = theirs?.name ?? "them";
   const query = useInfiniteQuery({
     queryKey: [...peopleKey(drive), "found", which],
     queryFn: ({ pageParam }) => api.foundFaces(drive, which, pageParam, PAGE),
@@ -129,10 +144,12 @@ export function useFoundFaces({ drive, folder, loose = false, maybe, enabled, on
   const [naming, setNaming] = useState<{ faces: FoundFace[]; left: number } | null>(null);
   const [gathering, setGathering] = useState(false);
   /** What is looked at now: faces gathered for something else come too late. */
-  const place = [drive, folder, loose, maybe?.id, enabled].join("\n");
+  const place = [drive, folder, loose, unnamed, removed, maybe !== undefined, theirs?.id, enabled].join("\n");
   const now = useRef(place);
   now.current = place;
   const [viewing, setViewing] = useState<FoundFace | null>(null);
+  /** Files to look at again. */
+  const [again, setAgain] = useState<FoundFile[] | null>(null);
   const end = useRef<HTMLDivElement>(null);
 
   // Once each: one that moved between pages meanwhile may come twice.
@@ -198,10 +215,10 @@ export function useFoundFaces({ drive, folder, loose = false, maybe, enabled, on
     onNotice(null);
     setGathering(true);
     try {
-      const { faces: all, files: theirs } = await everyFace(drive, { ...which, loose: loose && enabled });
+      const { faces: all, files: found } = await everyFace(drive, { ...which, loose: loose && enabled, unnamed: unnamed && enabled, removed: removed && enabled });
       if (now.current !== place) return;
-      setOthers(theirs);
-      if (maybe) use(all, []);   // named, but not for sure: that is what is asked
+      setOthers(found);
+      if (theirs || removed) use(all, []);   // named, and that is what is asked; or not faces at all
       else use(all.filter((f) => !settled(f)), all.filter(settled));
     } catch (e) {
       if (now.current === place) onNotice(e instanceof ApiError ? e.message : "Couldn’t get the faces.");
@@ -234,20 +251,20 @@ export function useFoundFaces({ drive, folder, loose = false, maybe, enabled, on
     }
   }
 
-  /** Something said or asked of the maybes chosen; `done`: what to tell then. `said`: it can be taken back. */
-  async function answer(what: () => Promise<string>, said = true) {
+  /** Something said or asked of the faces chosen, which says what to tell then. `undo` takes it back. */
+  async function answer(what: () => Promise<string>, undo?: () => Promise<void>) {
     onNotice(null);
-    const ids = chosen.map((f) => f.id);
     try {
       const done = await what();
       clear();
-      onNotice(done, said && maybe ? () => unsayAll(drive, ids, maybe.id).finally(refresh) : undefined);
+      onNotice(done, undo && (() => undo().finally(refresh)));
     } catch (e) {
       onNotice(e instanceof ApiError ? e.message : "Couldn’t change that.");
     } finally {
       await refresh();
     }
   }
+  const remove = () => answer(async () => (await removeAll(drive, chosen.map((f) => f.id)), `${facesText(chosen.length)} removed`), () => putBack(drive, chosen));
   const areNow = () => `${facesText(chosen.length)} ${chosen.length === 1 ? "is" : "are"}`;
 
   async function check() {
@@ -258,17 +275,23 @@ export function useFoundFaces({ drive, folder, loose = false, maybe, enabled, on
       : `Reading ${queued === 1 ? "1 photo" : `${queued.toLocaleString()} photos`}. Faces seen better there are sorted again.`;
   }
 
+  const taken = (person: string) => () => unsayAll(drive, chosen.map((f) => f.id), person);
+  const theirFiles = () => {
+    const wanted = new Set(chosen.map((f) => f.file));
+    return [...new Map([...files, ...others].map((f) => [f.id, f])).values()].filter((f) => wanted.has(f.id));
+  };
+
   const list = enabled && (
     <>
       <ErrorNote>{query.error?.message}</ErrorNote>
       {query.isSuccess && faces.length === 0 && (
-        <Empty title={maybe ? "Nothing left to check" : loose ? "No ungrouped faces" : "No faces found"} Icon={ScanFace}>
-          {maybe ? `Blurry faces that may be ${maybe.name ?? "theirs"} show up here.` : loose ? "Faces that aren’t anyone’s yet show up here." : "Faces show up here as photos are looked at."}
+        <Empty title={maybe ? "Nothing left to check" : removed ? "Nothing removed" : loose ? "No ungrouped faces" : unnamed ? "Every face has a name" : "No faces found"} Icon={ScanFace}>
+          {maybe ? `Blurry faces that may be ${maybe.name ?? "theirs"} show up here.` : removed ? "What you say is not a face shows up here, to put back if it was one." : loose ? "Faces that aren’t anyone’s yet show up here." : unnamed ? "Faces without a name show up here, grouped or not." : "Faces show up here as photos are looked at."}
         </Empty>
       )}
       <ul className="mt-5 grid gap-x-4 gap-y-5" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(80px, 1fr))" }}>
         {faces.map((f) => (
-          <FaceCard key={f.id} drive={drive} face={f} selected={selected.has(f.id)} selecting={selecting} onToggle={(range) => toggle(f.id, range)} onOpen={() => setViewing(f)} />
+          <FaceCard key={f.id} drive={drive} face={f} removed={removed} selected={selected.has(f.id)} selecting={selecting} onToggle={(range) => toggle(f.id, range)} onOpen={() => setViewing(f)} />
         ))}
       </ul>
       <div ref={end} aria-hidden="true" />
@@ -294,29 +317,60 @@ export function useFoundFaces({ drive, folder, loose = false, maybe, enabled, on
           <BarButton
             Icon={UserRoundCheck}
             label={maybe.name ? `Yes, ${maybe.name}` : "Yes, it’s them"}
-            onClick={() => void answer(async () => (await assignAll(drive, chosen.map((f) => f.id), { person: maybe.id }), `${areNow()} ${maybe.name ? `${maybe.name}’s` : "theirs"} for sure now`))}
+            onClick={() => void answer(async () => (await assignAll(drive, chosen.map((f) => f.id), { person: maybe.id }), `${areNow()} ${maybe.name ? `${maybe.name}’s` : "theirs"} for sure now`), taken(maybe.id))}
           />
-          <BarButton Icon={UserX} label={`Not ${whom}`} onClick={() => void answer(async () => (await rejectAll(drive, chosen.map((f) => f.id)), `${areNow()} no longer with ${whom}`))} />
+          <BarButton Icon={UserX} label={`Not ${whom}`} onClick={() => void answer(async () => (await rejectAll(drive, chosen.map((f) => f.id)), `${areNow()} no longer with ${whom}`), taken(maybe.id))} />
           {originals.length > 0 && (
             <BarButton
               Icon={ScanSearch}
               label={originals.length === 1 ? "Check the original" : `Check ${originals.length.toLocaleString()} originals`}
               title={`Downloads ${originals.length === 1 ? "1 photo" : `${originals.length.toLocaleString()} photos`} from Telegram, to see these faces better than in a thumbnail`}
-              onClick={() => void answer(check, false)}
+              onClick={() => void answer(check)}
             />
           )}
         </>
       )}
-      {selecting && !maybe && (
+      {selecting && removed && (
+        <BarButton
+          Icon={RotateCcw}
+          label="Put back"
+          title="These are faces after all"
+          onClick={() => void answer(async () => (await restoreAll(drive, chosen.map((f) => f.id)), `${facesText(chosen.length)} put back`), () => removeAll(drive, chosen.map((f) => f.id)))}
+        />
+      )}
+      {selecting && person && (
+        <>
+          <BarButton
+            Icon={UserX}
+            label={`Not ${whom}`}
+            title="They are put with someone else, or no one"
+            onClick={() => void answer(async () => (await rejectAll(drive, chosen.map((f) => f.id)), `${areNow()} no longer with ${whom}`), () => putBack(drive, chosen))}
+          />
+          {chosen.some((f) => f.maybe) && (
+            <BarButton
+              Icon={UserRoundCheck}
+              label={person.name ? `Yes, ${person.name}` : "Yes, it’s them"}
+              onClick={() => void answer(async () => (await assignAll(drive, chosen.map((f) => f.id), { person: person.id }), `${areNow()} ${person.name ? `${person.name}’s` : "theirs"} for sure now`), () => putBack(drive, chosen))}
+            />
+          )}
+        </>
+      )}
+      {selecting && !maybe && !removed && (
         <>
           <BarButton Icon={UserRoundPen} label="Who is this…" onClick={() => (onNotice(null), setNaming({ faces: chosen, left: 0 }))} />
           <BarButton
             Icon={UserX}
             label="No one"
-            title="No one to know, or not a face"
+            title="People, but no one to know"
             onClick={() => void assign(chosen, null, "no one’s").catch((e) => onNotice(e instanceof ApiError ? e.message : "Couldn’t change whose they are."))}
           />
         </>
+      )}
+      {selecting && !removed && (
+        <BarButton Icon={CircleSlash} label="Not a face" title="Remove what isn’t a face at all. It won’t come back" onClick={() => void remove()} />
+      )}
+      {selecting && !maybe && !removed && (
+        <BarButton Icon={ScanFace} label="Look again…" title="Look for faces in their photos and videos again" onClick={() => (onNotice(null), setAgain(theirFiles()))} />
       )}
     </SelectionFrame>
   );
@@ -336,6 +390,14 @@ export function useFoundFaces({ drive, folder, loose = false, maybe, enabled, on
           onClose={() => setNaming(null)}
           onName={(name) => assign(naming.faces, { name }, `${name}’s`)}
           onPerson={(p) => assign(naming.faces, { person: p.id }, `${p.name ?? "theirs"}${p.name ? "’s" : ""}`)}
+        />
+      )}
+      {again && (
+        <LookAgainDialog
+          drive={drive}
+          files={again.map((f) => ({ id: f.id, video: f.media === "video", size: f.size }))}
+          onClose={() => setAgain(null)}
+          onDone={(text) => (setAgain(null), clear(), onNotice(text))}
         />
       )}
       {viewing && <FaceViewer drive={drive} files={files} face={viewing} onClose={() => setViewing(null)} />}

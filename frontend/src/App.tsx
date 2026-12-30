@@ -14,6 +14,7 @@ import DuplicatesPage from "./pages/DuplicatesPage";
 import FeedPage from "./pages/FeedPage";
 import GalleryPage from "./pages/GalleryPage";
 import PeoplePage from "./pages/PeoplePage";
+import PersonFacesPage from "./pages/PersonFacesPage";
 import MusicPage from "./pages/MusicPage";
 import SettingsPage from "./pages/SettingsPage";
 import TasksPage from "./pages/TasksPage";
@@ -44,12 +45,18 @@ export default function App() {
                 <Route path="/d/:drive/photos/feed" element={<FeedPage />} />
                 <Route path="/d/:drive/photos/folders" element={<GalleryPage view="folders" />} />
                 <Route path="/d/:drive/photos/folders/:folderId" element={<GalleryPage view="folder" />} />
+                <Route path="/d/:drive/photos/folders/:folderId/folders" element={<GalleryPage view="folders" />} />
+                <Route path="/d/:drive/photos/folders/:folderId/albums" element={<GalleryPage view="albums" />} />
+                <Route path="/d/:drive/photos/folders/:folderId/albums/:albumId" element={<GalleryPage view="album" />} />
                 <Route path="/d/:drive/photos/people" element={<PeoplePage />} />
                 <Route path="/d/:drive/photos/folders/:folderId/people" element={<PeoplePage />} />
                 <Route path="/d/:drive/photos/people/:personId" element={<GalleryPage view="person" />} />
+                <Route path="/d/:drive/photos/people/:personId/faces" element={<PersonFacesPage />} />
+                <Route path="/d/:drive/photos/folders/:folderId/people/:personId/faces" element={<PersonFacesPage />} />
                 <Route path="/d/:drive/photos/people/:personId/folders" element={<GalleryPage view="personFolders" />} />
                 <Route path="/d/:drive/photos/people/:personId/folders/:folderId" element={<GalleryPage view="personFolder" />} />
                 <Route path="/d/:drive/photos/folders/:folderId/people/:personId" element={<GalleryPage view="person" />} />
+                <Route path="/d/:drive/photos/folders/:folderId/people/:personId/folders" element={<GalleryPage view="personFolders" />} />
                 <Route path="/d/:drive/photos/albums" element={<GalleryPage view="albums" />} />
                 <Route path="/d/:drive/photos/albums/:albumId" element={<GalleryPage view="album" />} />
                 <Route path="/d/:drive/:folderId" element={<BrowserPage />} />

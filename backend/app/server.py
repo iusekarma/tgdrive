@@ -423,6 +423,12 @@ class FacesCheck(BaseModel):
     files: list[str] = Field(min_length=1, max_length=1000)
 
 
+class FacesAgain(BaseModel):
+    """`full`: at the photos themselves and larger frames of the videos, not thumbnails and previews."""
+    files: list[str] = Field(min_length=1, max_length=1000)
+    full: bool = False
+
+
 class FacesReject(BaseModel):
     faces: list[str] = Field(min_length=1, max_length=1000)
 
@@ -1406,17 +1412,22 @@ async def photos_for_faces(folder: Annotated[list[str] | None, Query(max_length=
 
 
 @router.get("/drives/{name}/faces/found")
-async def found_faces(folder: str | None = None, loose: bool = False, person: str | None = None, maybe: bool = False, offset: Annotated[int, Query(ge=0)] = 0,
+async def found_faces(folder: str | None = None, loose: bool = False, person: str | None = None, maybe: bool = False, removed: bool = False, unnamed: bool = False,
+                      order: Literal["files", "alike", "files_alike"] = "files", offset: Annotated[int, Query(ge=0)] = 0,
                       limit: Annotated[int, Query(ge=1, le=1000)] = 200, drive: Drive = Depends(unlocked_drive),
                       faces: FaceFinder = Depends(get_faces), gallery: Gallery = Depends(get_gallery)):
     """Every face found in the photos and videos people are shown of (see
     /people), or in a `folder`, at any depth: as in /files/{id}/faces, each
     with the `file` it is in, those of the newest file first. With `loose`,
-    only those of no one yet; with `person`, only theirs; with `maybe`, only
-    those that are maybe of who they are with. `total` counts them all; `files` are the entries
+    only those of no one yet; with `unnamed`, also those of someone without a name; with `person`, only theirs; with `maybe`, only
+    those that are maybe of who they are with; with `removed`, only those said
+    not to be faces, which are left out otherwise. `order` "alike" has those that
+    look alike next to each other instead, and "files_alike" only within each file.
+    `total` counts them all; `files` are the entries
     of the files these are in, as in /gallery."""
     items = gallery.select(drive, within=folder)
-    total, some = faces.people.listed(drive, [i.id for i in items], loose, offset, limit, person, maybe)
+    order = order if faces.reader.available else "files"
+    total, some = await faces.people.listed(drive, [i.id for i in items], loose, offset, limit, person, maybe, removed, order, unnamed)
     theirs = {f["file"] for f in some}
     shown = [i for i in items if i.id in theirs]
     return {"total": total, "faces": some, "files": [
@@ -1584,6 +1595,30 @@ async def check_faces(body: FacesCheck, drive: Drive = Depends(unlocked_drive), 
     return {"queued": faces.check(drive, body.files)}
 
 
+@router.post("/drives/{name}/faces/again", status_code=202)
+async def look_again_for_faces(body: FacesAgain, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """Looks for faces in these photos and videos afresh, however they were looked at before. What is found takes
+    the place of what was there; what was said by hand stays. `queued`: how many; `small`: how many of them only by
+    their thumbnail or preview, though `full` was asked for; `paused`: they wait, as that job is paused."""
+    return faces.look_again(drive, body.files, body.full)
+
+
+@router.post("/drives/{name}/faces/remove", status_code=204)
+async def remove_faces(body: FacesReject, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """These aren't faces at all: they show nowhere any more, even once their files are looked at again."""
+    faces.people.remove(drive, body.faces)
+    faces.corrected(drive)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/faces/restore", status_code=204)
+async def restore_faces(body: FacesReject, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
+    """Takes back /faces/remove: they are faces, of no one yet."""
+    faces.people.restore(drive, body.faces)
+    faces.corrected(drive)
+    return Response(status_code=204)
+
+
 @router.post("/drives/{name}/faces/reject", status_code=204)
 async def reject_faces(body: FacesReject, drive: Drive = Depends(unlocked_drive), faces: FaceFinder = Depends(get_faces)):
     """These faces aren't of the person they are with; they may be put with anyone else."""
@@ -1641,14 +1676,15 @@ async def make_missing_previews(request: Request, drive: Drive = Depends(unlocke
 
 
 @router.get("/drives/{name}/gallery/folders")
-async def gallery_folders(person: str | None = None, drive: Drive = Depends(unlocked_drive),
+async def gallery_folders(person: str | None = None, within: str | None = None, drive: Drive = Depends(unlocked_drive),
                           gallery: Gallery = Depends(get_gallery), faces: FaceFinder = Depends(get_faces)):
     """Every folder with photos or videos right in it, the newest first: its
     id ("root" for the top of the drive), name, the folders it is in, how
     many, its newest's id (`cover`) and whether it is hidden from the gallery.
     With `person`, only those with photos or videos they are in (as in /gallery), by
-    these alone; those hidden are left out."""
-    return {"folders": gallery.folders(drive, None if person is None else faces.people.files_of(drive, person))}
+    these alone; those hidden are left out. With `within`, only the folders in
+    that one, at any depth, hidden or not."""
+    return {"folders": gallery.folders(drive, None if person is None else faces.people.files_of(drive, person), within)}
 
 
 @router.get("/drives/{name}/gallery/hidden")
@@ -1694,10 +1730,11 @@ async def cancel_gallery_dates(request: Request, drive: Drive = Depends(unlocked
 
 
 @router.get("/drives/{name}/albums")
-async def list_albums(drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
+async def list_albums(within: str | None = None, drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
     """Every album, newest change first, with how many photos and videos it
-    shows (none in the trash) and its cover's id (null when empty)."""
-    return {"albums": gallery.albums(drive)}
+    shows (none in the trash) and its cover's id (null when empty). With `within`,
+    only those with something from that folder, at any depth, by that alone."""
+    return {"albums": gallery.albums(drive, within)}
 
 
 @router.post("/drives/{name}/albums", status_code=201)
@@ -4004,6 +4041,7 @@ async def lifespan(app: FastAPI):
             app.state.server_sheets = ServerSheets(store, ffmpeg, auto=cfg.ffmpeg_after_upload)
             app.state.server_sheets.sharp = app.state.sharp
             app.state.lengths.sheets = app.state.server_sheets
+            app.state.faces.sheets = app.state.server_sheets
             app.state.server_sheets.on_made = functools.partial(_look_at_new, app)
             await app.state.server_sheets.start()
             live = store.live_video = LiveSheets(store, app.state.server_sheets)

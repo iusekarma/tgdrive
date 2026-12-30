@@ -1,48 +1,27 @@
-import { useQuery } from "@tanstack/react-query";
-import { Check, Eye, EyeOff, FolderInput, ScanFace, UserRound, UserRoundPen, X } from "lucide-react";
+import { Check, CircleSlash, Eye, EyeOff, FolderInput, ScanFace, UserRound, UserRoundPen, X } from "lucide-react";
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import { api, type Person } from "../api";
+import { api, type FaceOrder, type Person } from "../api";
 import { countText } from "../components/albums";
-import { Bar, CardsSkeleton, Empty, Tabs } from "../components/galleryBars";
+import { Bar, CardsSkeleton, Empty, Tabs, useFolderWay } from "../components/galleryBars";
 import { Menu, MenuChoice, MenuItem } from "../components/menu";
 import { BarButton, SelectionFrame } from "../components/browserBars";
 import { OrderMenu } from "../components/SortMenu";
 import { ShowMenu } from "../components/pageBars";
 import { SearchDrive } from "../components/finds";
-import { useFoundFaces } from "../components/foundFaces";
+import { FACE_ORDERS, useFaceOrder, useFoundFaces } from "../components/foundFaces";
+import { useUndo } from "../components/maybeFaces";
 import { confirmShown, FacesDialog, PersonPicture, useFaces, usePeople, useRefreshPeople, WhoDialog } from "../components/people";
 import { Dock, Page, Toast } from "../components/shell";
 import { Button, ErrorNote, ICON_BUTTON, Segmented } from "../components/ui";
 import { useWork, WorkChip } from "../components/work";
-import { driveUrl, peopleUrl, personUrl, photoFolderUrl, photoFoldersUrl } from "../format";
+import { driveUrl, peopleUrl, personUrl } from "../format";
+import { useSavedChoice } from "../saved";
 import { compareNames } from "../sorting";
 
 const ORDERS = { files: "Most photos", name: "Name", alike: "Similar faces" };
 type Order = keyof typeof ORDERS;
-const ORDER_KEY = "tgdrive.peopleOrder";
-
-/** How people are sorted, remembered in this browser for every drive. */
-function useSavedOrder(): [Order, (order: Order) => void] {
-  const [order, setOrder] = useState<Order>(() => {
-    try {
-      const saved = localStorage.getItem(ORDER_KEY);
-      return saved !== null && Object.hasOwn(ORDERS, saved) ? (saved as Order) : "files";
-    } catch {
-      return "files";
-    }
-  });
-  function change(next: Order) {
-    setOrder(next);
-    try {
-      localStorage.setItem(ORDER_KEY, next);
-    } catch {
-      /* private mode: just not remembered */
-    }
-  }
-  return [order, change];
-}
 
 /** By name, those without one after the others, in the order they were. */
 const byName = (people: Person[]) =>
@@ -108,38 +87,44 @@ function Card({ drive, person, folder, selected, selecting, onToggle, onName }: 
   );
 }
 
-type Shown = "people" | "named" | "faces" | "loose";
+type Shown = "people" | "named" | "faces" | "unnamed" | "loose" | "removed";
 const SHOWN: { value: Shown; label: string }[] = [
   { value: "people", label: "People" },
   { value: "named", label: "Named" },
   { value: "faces", label: "All faces" },
+  { value: "unnamed", label: "No name" },
   { value: "loose", label: "Not grouped" },
 ];
 
 /** Everyone found in a drive's photos: those in the most first, by name, or by who looks like whom,
  * and after them, on their own, those less certain, made of blurry faces.
  * Under a folder (:folderId), only who is in it, at any depth. With ?show=named, only those with a name; with ?show=faces,
- * every face instead, or (loose) those of no one yet. */
+ * every face instead, or (unnamed) those without a name, or (loose) in no group either, or (removed) what was said not to be a face. */
 export default function PeoplePage() {
   const { drive = "", folderId: folder = null } = useParams();
   const navigate = useNavigate();
-  const listing = useQuery({ queryKey: ["nodes", drive, folder], queryFn: () => api.list(drive, folder), enabled: folder !== null });
-  const path = listing.data?.path ?? [];
-  const name = path[path.length - 1]?.name ?? "folder";
+  const way = useFolderWay(drive, folder);
+  const name = way.name;
   const { server, here, error: failed } = useFaces(drive);
-  const [order, setOrder] = useSavedOrder();
+  const [order, setOrder] = useSavedChoice("tgdrive.peopleOrder", ORDERS, "files");
+  const [faceOrder, setFaceOrder] = useFaceOrder();
   const people = usePeople(drive, here?.enabled === true, { alike: order === "alike", folder });
   // Whether this folder is among what is looked through.
-  const covered = !here?.folders || path.some((c) => here.folders?.includes(c.id)) || (folder !== null && !listing.data);
+  const covered = !here?.folders || way.path.some((c) => here.folders?.includes(c.id)) || (folder !== null && !way.known);
   const refresh = useRefreshPeople(drive);
   const [params, setParams] = useSearchParams();
   const show = params.get("show");
-  const byFace = here?.enabled === true && (show === "faces" || show === "loose");
+  const byFace = here?.enabled === true && (show === "faces" || show === "unnamed" || show === "loose" || show === "removed");
+  const removed = byFace && show === "removed";
   const named = here?.enabled === true && show === "named";
   const shownAs: Shown = byFace || named ? (show as Shown) : "people";
   const showAs = (next: Shown) => setParams(next === "people" ? {} : { show: next }, { replace: true });
   const [notice, setNotice] = useState<string | null>(null);
-  const faces = useFoundFaces({ drive, folder, loose: show === "loose", enabled: byFace, onNotice: setNotice });
+  const undo = useUndo();
+  const faces = useFoundFaces({
+    drive, folder, loose: show === "loose", unnamed: show === "unnamed", removed, order: faceOrder, enabled: byFace,
+    onNotice: (text, back) => (text && back ? (setNotice(null), undo.said(text, back)) : setNotice(text)),
+  });
   const [setup, setSetup] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
   const [naming, setNaming] = useState<Person | null>(null);
@@ -214,14 +199,14 @@ export default function PeoplePage() {
       <Page>
         <Bar
           drive={drive}
-          steps={folder ? [{ name: "Folders", to: photoFoldersUrl(drive) }, { name, to: photoFolderUrl(drive, folder) }, { name: "People" }] : [{ name: "People" }]}
+          steps={[...way.steps, { name: "People" }]}
         >
           <SearchDrive drive={drive} />
         </Bar>
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
           <div className="flex flex-wrap items-end gap-x-2 gap-y-3">
             <div className="min-w-0 flex-1 basis-72">
-              <h1 className="text-2xl font-semibold tracking-tight">{folder ? `${byFace ? "Faces" : "People"} in ${name}` : byFace ? "Faces" : "People"}</h1>
+              <h1 className="text-2xl font-semibold tracking-tight">{`${removed ? "Not faces" : byFace ? "Faces" : "People"}${folder ? ` in ${name}` : ""}`}</h1>
               <p className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
                 {!here?.enabled
                   ? server?.available && !here ? "Loading…" : "Who is in your photos and videos"
@@ -243,11 +228,11 @@ export default function PeoplePage() {
               </p>
             </div>
             {byFace && faces.total > 0 && (
-              <Button size="sm" disabled={faces.gathering} title="Every face but those already named or marked as no one (Ctrl+A)" onClick={() => void faces.selectAll()}>
+              <Button size="sm" disabled={faces.gathering} title={removed ? "All of these (Ctrl+A)" : "Every face but those already named or marked as no one (Ctrl+A)"} onClick={() => void faces.selectAll()}>
                 Select all
               </Button>
             )}
-            {folder && here?.enabled && here.with_faces > 0 && (
+            {folder && !removed && here?.enabled && here.with_faces > 0 && (
               <Button size="sm" disabled={faces.gathering} title="Give every face in this folder that has no name yet the same one" onClick={() => void faces.nameAll()}>
                 <UserRoundPen size={14} aria-hidden="true" />
                 Everyone here is…
@@ -260,6 +245,10 @@ export default function PeoplePage() {
                     <MenuItem onSelect={() => (close(), setSetup(true))}>
                       <ScanFace size={16} />
                       Find people…
+                    </MenuItem>
+                    <MenuItem onSelect={() => (close(), showAs(removed ? "people" : "removed"))}>
+                      <CircleSlash size={16} />
+                      {removed ? "Back to people" : "What you said isn’t a face"}
                     </MenuItem>
                     {folder && (
                       <MenuItem onSelect={() => (close(), navigate(driveUrl(drive, folder)))}>
@@ -278,7 +267,7 @@ export default function PeoplePage() {
               </Menu>
             )}
           </div>
-          <Tabs drive={drive} here="people">
+          <Tabs drive={drive} folder={folder} here="people">
             {here?.enabled && (
               <>
                 <span className="hidden @3xl:block">
@@ -296,8 +285,9 @@ export default function PeoplePage() {
               </>
             )}
             {all.length > 1 && <OrderMenu value={order} options={Object.entries(ORDERS) as [Order, string][]} onChange={setOrder} />}
+            {byFace && faces.total > 1 && <OrderMenu value={faceOrder} options={Object.entries(FACE_ORDERS) as [FaceOrder, string][]} onChange={setFaceOrder} />}
           </Tabs>
-          <ErrorNote>{(failed ?? listing.error ?? people.error)?.message}</ErrorNote>
+          <ErrorNote>{(failed ?? way.error ?? people.error)?.message}</ErrorNote>
           {folder && here?.enabled && !covered && (
             <p className="mt-4 flex flex-wrap items-center gap-3 text-sm text-muted">
               New photos in this folder aren’t looked at, only those in the folders chosen.
@@ -381,6 +371,7 @@ export default function PeoplePage() {
               </button>
             </Toast>
           )}
+          {undo.toast}
           {selecting && (
             <SelectionFrame count={chosen.length} onClear={() => setSelected(new Set())} wrap>
               <BarButton Icon={UserRoundPen} label={chosen.length === 1 ? "Name or merge…" : "Same person…"} onClick={() => (setNotice(null), setJoining(true))} />

@@ -490,9 +490,13 @@ export type FileFace = {
 /** One in a list of many: `file` is the id of the photo or video it is in. */
 export type FoundFace = FileFace & { file: string };
 export type FoundFile = Entry & { path: Crumb[]; media: "image" | "video" };
-/** Which faces to list: those in a folder, at any depth; `loose`, those of no one yet; someone's;
- * `maybe`, those only maybe of who they are with. */
-export type WhichFaces = { folder: string | null; loose?: boolean; person?: string | null; maybe?: boolean };
+/** Which faces to list: those in a folder, at any depth; `loose`, those of no one yet;
+ * `unnamed`, those and the ones of someone without a name; someone's;
+ * `maybe`, those only maybe of who they are with; `removed`, those said not to be faces, left out otherwise.
+ * `order`: by file, the newest first, unless given. */
+export type WhichFaces = { folder: string | null; loose?: boolean; unnamed?: boolean; person?: string | null; maybe?: boolean; removed?: boolean; order?: FaceOrder };
+/** "alike": those that look alike next to each other; "files_alike": only within each file. */
+export type FaceOrder = "files" | "files_alike" | "alike";
 export type MusicCounts = {
   songs: number;
   albums: number;
@@ -1149,7 +1153,7 @@ export const api = {
   foundFaces: (drive: string, which: WhichFaces, offset: number, limit: number) =>
     request<{ total: number; faces: FoundFace[]; files: FoundFile[] }>(
       "GET",
-      `${drivePath(drive)}/faces/found${query({ folder: which.folder, loose: which.loose || null, person: which.person, maybe: which.maybe || null, offset, limit })}`,
+      `${drivePath(drive)}/faces/found${query({ folder: which.folder, loose: which.loose || null, unnamed: which.unnamed || null, person: which.person, maybe: which.maybe || null, removed: which.removed || null, order: which.order, offset, limit })}`,
     ),
   /** Whose the faces are: a person, someone new by name, or no one to know. */
   assignFaces: (drive: string, faces: string[], whose: { person: string } | { name: string } | null) =>
@@ -1158,11 +1162,19 @@ export const api = {
   unsayFaces: (drive: string, faces: string[], person: string) => request<void>("POST", `${drivePath(drive)}/faces/maybe`, { faces, person }),
   /** Reads these photos in full, to see the faces in them better: `queued` of them, those not read yet. */
   checkFaces: (drive: string, files: string[]) => request<{ queued: number }>("POST", `${drivePath(drive)}/faces/check`, { files }),
+  /** Looks for faces in these photos and videos afresh: `full`, at the photos themselves and larger frames of the videos.
+   * `small`: how many of those `queued` only by thumbnail or preview though; `paused`: they wait, as that job is paused. */
+  lookAgain: (drive: string, files: string[], full: boolean) =>
+    request<{ queued: number; small: number; paused: boolean }>("POST", `${drivePath(drive)}/faces/again`, { files, full }),
+  /** These aren't faces at all: they show nowhere any more, whatever is looked at again. */
+  removeFaces: (drive: string, faces: string[]) => request<void>("POST", `${drivePath(drive)}/faces/remove`, { faces }),
+  /** Takes that back: they are faces of no one yet. */
+  restoreFaces: (drive: string, faces: string[]) => request<void>("POST", `${drivePath(drive)}/faces/restore`, { faces }),
   rejectFaces: (drive: string, faces: string[]) => request<void>("POST", `${drivePath(drive)}/faces/reject`, { faces }),
   facePictureUrl: (drive: string, face: string, sharp = false) => `/api${drivePath(drive)}/faces/${face}/picture${sharp ? "?sharp=true" : ""}`,
-  /** With `person`, only those they are in, with how many of their photos. */
-  galleryFolders: (drive: string, person: string | null = null) =>
-    request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders${query({ person })}`),
+  /** With `person`, only those they are in, with how many of their photos; with `within`, only those in that folder, at any depth. */
+  galleryFolders: (drive: string, person: string | null = null, within: string | null = null) =>
+    request<{ folders: GalleryFolder[] }>("GET", `${drivePath(drive)}/gallery/folders${query({ person, within })}`),
   galleryHidden: (drive: string) => request<{ folders: HiddenFolder[] }>("GET", `${drivePath(drive)}/gallery/hidden`),
   /** Replaces the folders hidden from the gallery. */
   setGalleryHidden: (drive: string, ids: string[]) =>
@@ -1179,7 +1191,8 @@ export const api = {
   /** Reads when every undated photo and video was taken, on the server. */
   readDates: (drive: string) => request<{ job: ScanJob; added: number }>("POST", `${drivePath(drive)}/gallery/dates`, {}),
   cancelDates: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/gallery/dates`),
-  photoAlbums: (drive: string) => request<{ albums: PhotoAlbum[] }>("GET", `${drivePath(drive)}/albums`),
+  /** With `within`, only those with something from that folder, at any depth, by that alone. */
+  photoAlbums: (drive: string, within: string | null = null) => request<{ albums: PhotoAlbum[] }>("GET", `${drivePath(drive)}/albums${query({ within })}`),
   photoAlbum: (drive: string, id: string) => request<PhotoAlbum>("GET", `${drivePath(drive)}/albums/${id}`),
   /** With the photos and videos among `ids` in it; `added` says how many. */
   createAlbum: (drive: string, name: string, ids: string[] = []) =>

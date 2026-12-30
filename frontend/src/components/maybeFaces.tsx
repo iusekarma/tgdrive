@@ -4,9 +4,9 @@ import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { api, ApiError, type FoundFace, type Person } from "../api";
-import { peopleUrl, personUrl, photoFoldersUrl } from "../format";
+import { peopleUrl, personUrl } from "../format";
 import { everyFace, facesText, FaceViewer, useFoundFaces } from "./foundFaces";
-import { Bar } from "./galleryBars";
+import { Bar, useFolderWay } from "./galleryBars";
 import { assignAll, FacePicture, peopleKey, useFaces, unsayAll, usePeople, useRefreshPeople, whyMaybe } from "./people";
 import { Dock, Page, Toast } from "./shell";
 import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, useSubmit } from "./ui";
@@ -174,6 +174,7 @@ export function MaybeStrip({ drive, person, folder, onSaid }: {
 export function MaybeReview() {
   const { drive = "", personId = "", folderId: folder = null } = useParams();
   const { here } = useFaces(drive);   // refreshes the faces once photos were read, and they were grouped
+  const way = useFolderWay(drive, folder);
   const people = usePeople(drive);
   const person = people.data?.people.find((p) => p.id === personId);
   const [notice, setNotice] = useState<string | null>(null);
@@ -190,7 +191,7 @@ export function MaybeReview() {
       <Page>
         <Bar
           drive={drive}
-          steps={[...(folder ? [{ name: "Folders", to: photoFoldersUrl(drive) }] : []), { name: "People", to: peopleUrl(drive, folder) }, { name, to: back }, { name: "Maybe" }]}
+          steps={[...way.steps, { name: "People", to: peopleUrl(drive, folder) }, { name, to: back }, { name: "Maybe" }]}
         />
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
           <div className="flex flex-wrap items-end gap-x-2 gap-y-3">

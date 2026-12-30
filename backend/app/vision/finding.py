@@ -40,17 +40,21 @@ from . import grouping
 from ..videosheets import PER_PART, FFmpegError, ServerSheets, frames_made, is_video, level_frames
 from .client import WorkerError
 from .faces import Face, FaceReader
-from .people import Found, KnownFace, People, model_version, same_face
+from .people import SAME_PERSON, Found, KnownFace, People, model_version, same_face
 from .search import NUDGE, cut_frames
 
 log = logging.getLogger("tgdrive.vision")
 
 #: How many bytes of photos passing by may wait.
 WAITING_MAX = 64 * 1024 * 1024
-#: Two faces of a video this alike are one person, kept once.
-SAME_PERSON = 0.5
 #: The most frames of a video that are looked at: whole levels of its preview.
 FRAMES_MAX = 64
+#: The levels of a preview whose frames are looked at larger where they can be (as
+#: many frames as FRAMES_MAX), and their longest side in pixels.
+FACE_LEVELS, FACE_SIDE = 3, 1280
+#: A face at least this many pixels wide in one of those, and this surely one, says who
+#: someone is. Others may be blurred by moving, and are only maybe of someone. Both are guesses.
+CLEAR_SIDE, CLEAR_SURE = 80, 0.9
 #: Seconds from the first new face to grouping them, or longer: at least this
 #: many times what it took the last time.
 GROUP_WAIT, GROUP_REST = 60.0, 20
@@ -78,12 +82,12 @@ class FaceScanner(TagScanner):
 
 class RoughScanner(FaceScanner):
     async def read(self, drive: Drive, node_id: str, again: bool = False) -> str:
-        return await self.finder.look_roughly(drive, node_id)
+        return await self.finder.look_roughly(drive, node_id, again)
 
     async def _run(self, job: ScanJob) -> None:
         await super()._run(job)
         if not job.todo and not job.paused and self.jobs.get(job.drive.id) is job:
-            self.finder.start_full(job.drive)
+            self.finder.looked_roughly(job.drive)
             self.finder.group_now(job.drive)
 
 
@@ -94,7 +98,7 @@ class FullScanner(FaceScanner):
             self.finder.group_now(job.drive)
 
     async def read(self, drive: Drive, node_id: str, again: bool = False) -> str:
-        return await self.finder.look_in_full(drive, node_id)
+        return await self.finder.look_in_full(drive, node_id, again)
 
 
 class FaceFinder:
@@ -103,6 +107,9 @@ class FaceFinder:
         self.rough = RoughScanner(self)
         self.full = FullScanner(self)
         self._nudged: dict[str, asyncio.TimerHandle] = {}
+        #: Makes larger frames of videos (ServerSheets), if the server can.
+        self.sheets: ServerSheets | None = None
+        self._looking: set[str] = set()               # drives looked through roughly for all there is, not only files asked for
         self._waiting: dict[str, Drive] = {}          # drives to go on with once the model is here
         self._reading: set[str] = set()               # photos being read for their faces
         self._passing: deque[tuple[Drive, str, bytes]] = deque()
@@ -231,6 +238,33 @@ class FaceFinder:
             self.full.add(drive, photos)
         return len(photos)
 
+    def look_again(self, drive: Drive, node_ids: list[str], full: bool) -> dict:
+        """Looks at these photos and videos afresh, however they were looked at
+        before, ahead of any others: at thumbnails and previews or, if `full`, at
+        the photos themselves and larger frames got from the videos. `queued`: how
+        many; `small`: how many of them only the first way, as there is no other;
+        `paused`: they wait, as that job is paused. Forgotten when the server stops."""
+        self._check(drive)
+        if not self.reader.ready:
+            raise Conflict("the model that finds faces isn't downloaded")
+        rough, whole = [], []
+        for node_id in dict.fromkeys(node_ids):
+            entry = self.store.stat(drive, node_id)
+            kind = media_kind(entry.name, entry.size) if entry.kind == "file" else None
+            if kind is None:
+                continue
+            can = self.sheets is not None if kind == "video" else thumbs.can_generate(entry.name, entry.size)
+            (whole if full and can else rough).append(node_id)
+        paused = False
+        for scanner, ids in ((self.rough, rough), (self.full, whole)):
+            if ids:
+                scanner.add(drive, ids, again=True)
+                job = scanner.jobs[drive.id]
+                asked = set(ids)
+                job.todo = deque([*ids, *(i for i in job.todo if i not in asked)])
+                paused = paused or job.paused
+        return {"queued": len(rough) + len(whole), "small": len(rough) if full else 0, "paused": paused}
+
     async def still(self, sheets: ServerSheets, drive: Drive, face: KnownFace) -> tuple[bytes, tuple[float, ...]] | None:
         """The whole frame of the video a face is in, and where in it the face is.
         None if it can't be had, or the face isn't seen there: a preview made
@@ -263,6 +297,7 @@ class FaceFinder:
         if timer is not None:
             timer.cancel()
         self._waiting.pop(drive.id, None)
+        self._looking.discard(drive.id)
         self.rough.cancel(drive)
         self.full.cancel(drive)
         self._drop(drive.id)
@@ -370,11 +405,19 @@ class FaceFinder:
             if self.reader.ready and self.people.enabled(drive):
                 rough = self._survey(drive, self.people.folders(drive))["rough"]
                 if rough:
-                    self.rough.add(drive, rough)   # and then start_full
+                    self._looking.add(drive.id)
+                    self.rough.add(drive, rough)   # and then looked_roughly
                 else:
                     self.start_full(drive)
         except (StorageError, crypto.BadKey):
             log.warning("could not see what is new in drive %s", drive.name, exc_info=True)
+
+    def looked_roughly(self, drive: Drive) -> None:
+        """The rough look is over. What is still to be read in full follows, unless
+        it was only at files someone asked for: the others may wait to be asked for too."""
+        if drive.id in self._looking:
+            self._looking.discard(drive.id)
+            self.start_full(drive)
 
     def start_full(self, drive: Drive) -> None:
         """Queues the photos still to be read whole, if that is on."""
@@ -395,8 +438,9 @@ class FaceFinder:
         return r is not None and r["model"] == model_version() and bool(
             r["full"] or (not full and r["frames"] >= frames))
 
-    async def look_roughly(self, drive: Drive, node_id: str) -> str:
-        """At what is at hand of the file: "done", "skipped" or "failed", as TagScanner.read."""
+    async def look_roughly(self, drive: Drive, node_id: str, again: bool = False) -> str:
+        """At what is at hand of the file: "done", "skipped" or "failed", as TagScanner.read.
+        `again`: even if it was looked at as well before, or better."""
         store = self.store
         frames = 0
         try:
@@ -404,11 +448,11 @@ class FaceFinder:
             kind = media_kind(entry.name, entry.size) if entry.kind == "file" else None
             plan = (store.info(drive, node_id).get("sheets") or {}) if kind == "video" else {}
             frames = _frames(frames_made(plan))
-            if kind is None or self._done(node_id, full=False, frames=frames):
+            if kind is None or (not again and self._done(node_id, full=False, frames=frames)):
                 return "skipped"
             pictures: list[tuple[float | None, bytes]] = []
             thumb = await store.thumbnail(drive, node_id)
-            if self._done(node_id, full=True):   # it had none, so the photo was read for it
+            if not again and self._done(node_id, full=True):   # it had none, so the photo was read for it
                 return "done"
             if thumb is not None:
                 pictures.append((None, thumb))
@@ -440,18 +484,20 @@ class FaceFinder:
             return "failed"
         found = [Found(face, at) for (at, _), faces in zip(pictures, seen) for face in faces or []]
         if kind == "image":   # its thumbnail shows them as well as they can be
-            return await self._keep(drive, node_id, found, False)
-        return await self._keep(drive, node_id, _once_each(found), False, frames, pictured=True)
+            return await self._keep(drive, node_id, found, False, again=again)
+        return await self._keep(drive, node_id, _once_each(found), False, frames, pictured=True, again=again)
 
-    async def look_in_full(self, drive: Drive, node_id: str) -> str:
-        """At the photo itself, read for it."""
+    async def look_in_full(self, drive: Drive, node_id: str, again: bool = False) -> str:
+        """At the photo itself, read for it; or, only ever `again`, at larger frames of a video."""
         store = self.store
-        if node_id in self._reading or self._done(node_id, full=True):   # queued again while it is read
+        if node_id in self._reading or (not again and self._done(node_id, full=True)):   # queued again while it is read
             return "skipped"
         try:
             entry = store.stat(drive, node_id)
             if entry.kind != "file":
                 return "skipped"
+            if again and self.sheets is not None and is_video(entry.name, entry.size):
+                return await self._look_at_frames(self.sheets, drive, node_id)
             if not thumbs.can_generate(entry.name, entry.size):
                 self.people.mark(drive, node_id, full=True, readable=True)   # its thumbnail is all there will be
                 return "skipped"
@@ -476,6 +522,31 @@ class FaceFinder:
             return "failed"
         return await self._look(drive, node_id, bytes(data))
 
+    async def _look_at_frames(self, sheets: ServerSheets, drive: Drive, node_id: str) -> str:
+        """At larger frames of the video, got for it. If none can be, what was found before stays."""
+        found: list[Found] = []
+        looked = 0
+        try:
+            async with contextlib.aclosing(sheets.frames(drive, node_id, FACE_LEVELS, FACE_SIDE)) as frames:
+                async for at, picture in frames:
+                    if self.full.stopped(drive):
+                        return "stopped"
+                    [faces] = await self.reader.read([picture])
+                    if faces is not None:
+                        looked += 1
+                        found = _once_each(found + [in_frame(face, at) for face in faces])
+        except FFmpegError as e:
+            log.info("no frames of video %s to look for faces in: %s", node_id, e)
+            return "failed"
+        except (NotFound, TransportUnavailable):
+            raise   # as for a photo
+        except (crypto.BadKey, StorageError):
+            log.error("video %s could not be read to look for faces", node_id, exc_info=True)
+            return "failed"
+        if not looked:
+            return "failed"
+        return await self._keep(drive, node_id, found, True, looked, pictured=True)
+
     async def _look(self, drive: Drive, node_id: str, photo: bytes) -> str:
         [faces] = await self.reader.read([photo])
         if faces is None:
@@ -494,9 +565,9 @@ class FaceFinder:
         await self._keep(drive, node_id, found, True, frames, pictured=True)
 
     async def _keep(self, drive: Drive, node_id: str, found: list[Found], full: bool, frames: int = 0,
-                    pictured: bool = False) -> str:
+                    pictured: bool = False, again: bool = False) -> str:
         async with self._keeping:
-            if not self.people.enabled(drive) or (not full and self._done(node_id, full=True)):
+            if not self.people.enabled(drive) or (not full and not again and self._done(node_id, full=True)):
                 return "skipped"
             try:
                 await self.people.set_pictures(drive, node_id, [f.face.cut for f in found] if pictured else [])
@@ -504,7 +575,7 @@ class FaceFinder:
                 return "skipped"
             except StorageError:   # thumbnails are turned off, and so these are
                 pictured = False
-            if not self.people.keep(drive, node_id, found, full, frames, pictured=pictured):
+            if not self.people.keep(drive, node_id, found, full, frames, pictured=pictured, again=again):
                 return "skipped"
             if found:
                 self.group_soon(drive)
@@ -627,6 +698,11 @@ def _frames(made: int) -> int:
     while made > FRAMES_MAX:
         made //= 2
     return made
+
+
+def in_frame(face: Face, at: float) -> Found:
+    """A face seen in a larger frame of a video, `at` seconds into it."""
+    return Found(face, at, full=face.side >= CLEAR_SIDE and face.sure >= CLEAR_SURE)
 
 
 def _once_each(found: list[Found]) -> list[Found]:

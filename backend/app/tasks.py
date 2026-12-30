@@ -133,7 +133,7 @@ class Tasks:
         if self.vision is not None:
             runners.append(("vision", self.vision.scanner, "files"))
         if self.faces is not None:
-            runners += [("faces", self.faces.rough, "files"), ("fullfaces", self.faces.full, "photos")]
+            runners += [("faces", self.faces.rough, "files"), ("fullfaces", self.faces.full, "files")]
         for kind, runner, unit in runners:
             for drive_id, job in list(runner.jobs.items()):
                 st = job.status()
@@ -151,7 +151,7 @@ class Tasks:
                                         "lengths": "Reading video lengths",
                                         "vision": "Looking at photos and videos",
                                         "faces": "Looking for faces",
-                                        "fullfaces": "Looking for faces in full photos"}[kind],
+                                        "fullfaces": "Looking for faces in high resolution"}[kind],
                                "state": state, "actions": actions, "error": st["error"],
                                "note": wait and wait["reason"],
                                "progress": {"done": st["done"] + st["skipped"] + st["failed"], "total": st["total"],

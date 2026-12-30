@@ -229,14 +229,14 @@ class PeopleTest(PeopleCase):
         self.assertEqual([(f["maybe"], f["seen"]) for i in (self.a, self.b, c) for f in p.in_file(d, i)],
                          [(False, "photo"), (True, "thumbnail"), (True, "video")])
         files = [self.a, self.b, c]
-        self.assertEqual([f["id"] for f in p.listed(d, files, False, 0, 9, ann, True)[1]], ids[1:])
-        self.assertEqual(p.listed(d, files, False, 0, 9, ann)[0], 3)
+        self.assertEqual([f["id"] for f in (await p.listed(d, files, False, 0, 9, ann, True))[1]], ids[1:])
+        self.assertEqual((await p.listed(d, files, False, 0, 9, ann))[0], 3)
         p.assign(d, [ids[1]], ann)
-        self.assertEqual((told(), p.listed(d, files, False, 0, 9, maybe=True)[0]), ([(2, 1, True)], 1))
+        self.assertEqual((told(), (await p.listed(d, files, False, 0, 9, maybe=True))[0]), ([(2, 1, True)], 1))
         p.set_cover(d, ann, ids[2])                                   # which says it is theirs
         self.assertEqual(told(), [(3, 0, True)])
         with self.assertRaises(NotFound):
-            p.listed(d, files, False, 0, 9, "nope")
+            await p.listed(d, files, False, 0, 9, "nope")
 
     async def test_taking_back_what_was_said(self):
         p, d = self.people, self.drive
@@ -315,6 +315,95 @@ class PeopleTest(PeopleCase):
             await p.likeness(d, "nope", among)
         with self.assertRaises(NotFound):
             await p.likeness(self.other, ids["Ann"], among)
+
+    async def test_not_a_face_stays_away(self):
+        p, d = self.people, self.drive
+        self.keep(self.a, face(LEFT, 1), face(RIGHT, 2))
+        gone, stays = [f.id for f in self.faces(self.a)]
+        ann = p.create(d, "Ann")
+        p.assign(d, [gone, stays], ann)
+        p.set_cover(d, ann, gone)
+        p.remove(d, [gone])
+        listed = lambda **more: p.listed(d, [self.a, self.b], False, 0, 9, **more)
+        shown = lambda: [f["id"] for f in p.in_file(d, self.a)]
+        self.assertEqual((shown(), [f["id"] for f in (await listed())[1]]), ([stays], [stays]))
+        self.assertEqual([f["id"] for f in (await listed(removed=True))[1]], [gone])
+        self.assertEqual([f.id for f in await p.every(d)], [stays])
+        self.assertIsNone(p.people(d, {self.a})[0].cover)
+        # A better look finds it in the same place, and one that misses it doesn't forget it.
+        self.keep(self.a, face(LEFT, 1), face(RIGHT, 2), full=True)
+        self.assertEqual(shown(), [stays])
+        self.keep(self.a, full=True)
+        self.keep(self.a, face(LEFT, 1), full=True)
+        self.assertEqual(shown(), [stays])
+        # In a video it may be seen at another moment, elsewhere in the picture.
+        self.keep(self.b, Found(face(LEFT, 5), 4.0), Found(face(LEFT, 6), 8.0))
+        statue = next(f for f in p.of_file(d, self.b) if f.moment == 4.0)
+        p.remove(d, [statue.id])
+        self.keep(self.b, Found(face(RIGHT, 5), 30.0), Found(face(LEFT, 7), 31.0), full=True)
+        self.assertEqual([f["moment"] for f in p.in_file(d, self.b)], [31.0])
+        with self.assertRaises(NotFound):
+            p.remove(d, ["nope"])
+
+        p.restore(d, [gone, stays])
+        back = next(f for f in p.of_file(d, self.a) if f.id == gone)
+        self.assertEqual((back.by_hand, back.not_face, back.person_id), (False, False, None))
+        self.assertEqual(self.faces(self.a)[1].person_id, ann)   # it wasn't removed, so nothing is taken back
+        p.remove(d, [gone])
+        p.assign(d, [gone], ann)                                 # which says it is one
+        self.assertEqual((await listed(removed=True))[0], 1)     # the statue alone
+        self.assertIn(gone, shown())
+        self.assertEqual(p.with_faces(d), {self.a, self.b})
+        p.remove(d, [gone, stays])
+        self.assertEqual(p.with_faces(d), {self.b})
+
+    async def test_who_someone_is_in_a_video_looked_at_again(self):
+        p, d = self.people, self.drive
+        self.keep(self.b, Found(face(LEFT, 5), 4.0), Found(face(RIGHT, 6), 4.0))
+        one = next(f for f in p.of_file(d, self.b) if f.box[0] < .5)
+        ann = p.create(d, "Ann")
+        p.assign(d, [one.id], ann)
+        self.keep(self.b, Found(face(RIGHT, 5), 90.0), full=True)
+        self.assertEqual([(f["id"], f["name"], f["moment"]) for f in p.in_file(d, self.b)], [(one.id, "Ann", 90.0)])
+
+    async def test_looked_at_again_less_well(self):
+        self.assertTrue(self.keep(self.a, face(LEFT, 1), full=True))
+        self.assertFalse(self.keep(self.a, face(RIGHT, 2)))
+        self.assertTrue(self.keep(self.a, face(RIGHT, 2), again=True))
+        [now] = self.faces(self.a)
+        self.assertEqual((round(now.box[0], 1), now.full), (.6, False))
+
+    async def test_faces_alike_next_to_each_other(self):
+        """Whatever file they are in, or only within each."""
+        p, d = self.people, self.drive
+
+        def at(angle):
+            v = np.zeros(128, np.float32)
+            v[:2] = np.cos(angle), np.sin(angle)
+            return v
+        places = [(x, .1, .1, .1) for x in (.0, .2, .4, .6)]
+        looks = {}
+        for node_id, angles in ((self.a, (0, 1.5, .1, None)), (self.b, (1.4, .2, 1.6, .05))):
+            self.keep(node_id, *(Face(b, 80.0, .9, None if a is None else at(a)) for b, a in zip(places, angles)))
+            looks |= {f.id: a for f, a in zip(self.faces(node_id), angles)}
+        listed = lambda order, offset=0, limit=9: p.listed(d, [self.a, self.b], False, offset, limit, order=order)
+
+        def jumps(line):
+            return sum(abs(a - b) > .5 for a, b in zip(line, line[1:]))
+        total, some = await listed("alike")
+        line = [looks[f["id"]] for f in some]
+        self.assertEqual((total, len(set(f["id"] for f in some)), line[-1], jumps(line[:-1])), (8, 8, None, 1))
+        self.assertEqual([f["id"] for o in (0, 3, 6) for f in (await listed("alike", o, 3))[1]], [f["id"] for f in some])
+        p.assign(d, [next(f["id"] for f in some if f["file"] == self.b)], p.create(d, "Ann"))   # nothing moves for being named
+        self.assertEqual([f["id"] for f in (await listed("alike"))[1]], [f["id"] for f in some])
+        _, some = await listed("files_alike")
+        self.assertEqual([f["file"] for f in some], [self.a] * 4 + [self.b] * 4)
+        first, second = ([looks[f["id"]] for f in some[i:i + 4]] for i in (0, 4))
+        self.assertEqual((first[-1], jumps(first[:-1]), jumps(second)), (None, 1, 1))
+        self.assertLess(abs(first[2] - second[0]), .5)      # going on from the file before
+        # Looked at again, it is put in line anew.
+        self.keep(self.a, Face(places[0], 80.0, .9, at(1.6)))
+        self.assertEqual((await listed("alike"))[0], 5)
 
     async def test_what_is_said_by_hand_stands(self):
         p, d = self.people, self.drive
@@ -528,14 +617,14 @@ class PeopleTest(PeopleCase):
         people = People(Storage(one, self.transport, chunk_size=4096))
         self.assertEqual(people.folders(self.drive), ["trip"])
         # One from before blurry faces were only maybes: its people are to be put together again.
-        one.executescript("ALTER TABLE face_drives DROP COLUMN grouped; ALTER TABLE faces DROP COLUMN merged; "
+        one.executescript("ALTER TABLE face_drives DROP COLUMN grouped; ALTER TABLE faces DROP COLUMN merged; ALTER TABLE faces DROP COLUMN not_face; "
                           "ALTER TABLE people DROP COLUMN other_names_enc;")
         one.close()
         last = db.connect(path)
         self.addCleanup(last.close)
         people = People(Storage(last, self.transport, chunk_size=4096))
         self.assertTrue(people.outdated(self.drive))
-        self.assertEqual(last.execute("SELECT COUNT(*) FROM faces WHERE merged").fetchone()[0], 0)
+        self.assertEqual(last.execute("SELECT COUNT(*) FROM faces WHERE merged OR not_face").fetchone()[0], 0)
         cat = people.create(self.drive, "Cat")
         people.call_also(self.drive, cat, ["Kitty"])
         self.assertEqual(people.named(self.drive, "kitty"), cat)

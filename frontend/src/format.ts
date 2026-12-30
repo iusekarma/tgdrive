@@ -78,9 +78,10 @@ export const duplicatesUrl = (drive: string, folderId?: string) =>
   `${driveUrl(drive)}/duplicates${folderId ? `?folder=${encodeURIComponent(folderId)}` : ""}`;
 export const starredUrl = (drive: string) => `${driveUrl(drive)}/starred`;
 export const photosUrl = (drive: string) => `${driveUrl(drive)}/photos`;
-export const albumsUrl = (drive: string) => `${photosUrl(drive)}/albums`;
-export const albumUrl = (drive: string, id: string) => `${albumsUrl(drive)}/${id}`;
-export const photoFoldersUrl = (drive: string) => `${photosUrl(drive)}/folders`;
+// Photos has a drive's photos, people, folders and albums, and the same of one folder (`within`): what is in it, at any depth.
+export const albumsUrl = (drive: string, within?: string | null) => `${within ? photoFolderUrl(drive, within) : photosUrl(drive)}/albums`;
+export const albumUrl = (drive: string, id: string, within?: string | null) => `${albumsUrl(drive, within)}/${id}`;
+export const photoFoldersUrl = (drive: string, within?: string | null): string => `${within ? photoFolderUrl(drive, within) : photosUrl(drive)}/folders`;
 /** With `folder`, only what is in it, at any depth ("root": all of the drive); with `person`, only what they are in;
  * with `starred`, only what is starred or in a starred folder. */
 export const feedUrl = (drive: string, folder?: string | null, person?: string | null, starred = false) => {
@@ -94,6 +95,10 @@ export const personUrl = (drive: string, id: string, folderId?: string | null) =
 /** The folders someone is in, or their photos right in one of them ("root": the top of the drive). */
 export const personFoldersUrl = (drive: string, id: string, folderId?: string) =>
   `${personUrl(drive, id)}/folders${folderId ? `/${folderId}` : ""}`;
+/** Every face of theirs. */
+export const personFacesUrl = (drive: string, id: string, folderId?: string | null) => `${personUrl(drive, id, folderId)}/faces`;
+/** The folders in a folder that someone is in. */
+export const personFoldersInUrl = (drive: string, id: string, within: string) => `${personUrl(drive, id, within)}/folders`;
 /** "root" is the top of the drive. */
 export const photoFolderUrl = (drive: string, id: string) => `${photoFoldersUrl(drive)}/${id}`;
 

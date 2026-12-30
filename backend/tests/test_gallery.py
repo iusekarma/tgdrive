@@ -167,6 +167,35 @@ class GalleryTest(unittest.TestCase):
         self.c.post(f"{DRIVE}/nodes/delete", json={"ids": [shots]})
         self.assertEqual(self.c.get(f"{DRIVE}/gallery/hidden").json(), {"folders": []})
 
+    def test_inside_a_folder(self):
+        """All there is to a drive in Photos, of one folder: photos, folders and albums, at any depth."""
+        trip = self.c.post(f"{DRIVE}/folders", json={"name": "Trip"}).json()["id"]
+        day = self.c.post(f"{DRIVE}/folders", json={"name": "Day one", "parent_id": trip}).json()["id"]
+        night = self.c.post(f"{DRIVE}/folders", json={"name": "Night", "parent_id": day}).json()["id"]
+        out = self.upload("out trip.jpg", info={"taken": "2024-05-01 10:00:00"})
+        in_ = self.upload("in.jpg", trip, {"taken": "2024-04-01 10:00:00"})
+        noon = self.upload("noon.jpg", day, {"taken": "2024-03-01 10:00:00"})
+        late = self.upload("late.jpg", night, {"taken": "2024-02-01 10:00:00"})
+        ids = lambda **q: [e["id"] for e in self.gallery(**q)["entries"]]
+        self.assertEqual((ids(within=trip), ids(within=day), ids(folder=trip)), ([in_, noon, late], [noon, late], [in_]))
+        # A folder's name finds what is in it, but not the name of the one everything is in.
+        self.assertEqual((ids(within=trip, q="day"), ids(within=trip, q="trip"), ids(q="trip")), ([noon, late], [], [out, in_, noon, late]))
+
+        folders = lambda **q: [(f["id"], f["count"]) for f in self.c.get(f"{DRIVE}/gallery/folders", params=q).json()["folders"]]
+        self.assertEqual((folders(within=trip), folders(within=night)), ([(day, 1), (night, 1)], []))
+        self.c.put(f"{DRIVE}/gallery/hidden", json={"ids": [day]})
+        self.assertEqual(folders(within=trip), [(day, 1), (night, 1)])
+
+        make = lambda name, *files: self.c.post(f"{DRIVE}/albums", json={"name": name, "ids": files}).json()["id"]
+        best, away = make("Best", out, noon, late), make("Away", out)
+        self.c.patch(f"{DRIVE}/albums/{best}", json={"cover_id": out})
+        albums = lambda **q: {a["id"]: (a["count"], a["cover"]) for a in self.c.get(f"{DRIVE}/albums", params=q).json()["albums"]}
+        self.assertEqual(albums(), {best: (3, out), away: (1, out)})
+        self.assertEqual((albums(within=trip), albums(within=night)), ({best: (2, noon)}, {best: (1, late)}))
+        self.assertEqual(ids(album=best, within=night), [late])
+        for path in ("gallery/folders", "albums"):
+            self.assertEqual(self.c.get(f"{DRIVE}/{path}", params={"within": "nope"}).status_code, 404)
+
     def test_feed(self):
         trip = self.c.post(f"{DRIVE}/folders", json={"name": "Trip"}).json()["id"]
         shots = self.c.post(f"{DRIVE}/folders", json={"name": "Shots", "parent_id": trip}).json()["id"]

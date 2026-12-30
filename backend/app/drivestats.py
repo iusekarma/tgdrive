@@ -65,7 +65,7 @@ async def drive_stats(store: Storage, drive: Drive) -> dict:
     scans = one(f"SELECT COUNT(*) AS files, TOTAL(full AND NOT frames) AS full, TOTAL(NOT readable) AS unreadable "
                 f"FROM face_scans WHERE node_id IN {of_drive}")
     faces = one(f"SELECT COUNT(*) AS faces, TOTAL(person_id IS NOT NULL) AS known, TOTAL(LENGTH(face_enc)) AS bytes "
-                f"FROM faces WHERE node_id IN {of_drive}")
+                f"FROM faces WHERE NOT not_face AND node_id IN {of_drive}")
     people = one("SELECT COUNT(*) AS people, TOTAL(name_enc IS NOT NULL) AS named FROM people WHERE drive_id = ?")
 
     def count(table: str, where: str = "drive_id = ?") -> int:

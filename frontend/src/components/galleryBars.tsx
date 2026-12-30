@@ -1,22 +1,45 @@
+import { useQuery } from "@tanstack/react-query";
 import { ImageOff, type LucideIcon } from "lucide-react";
 
-import { albumsUrl, driveUrl, peopleUrl, photoFoldersUrl, photosUrl } from "../format";
+import { api } from "../api";
+import { albumsUrl, driveUrl, peopleUrl, personFacesUrl, personFoldersInUrl, personFoldersUrl, personUrl, photoFoldersUrl, photoFolderUrl, photosUrl } from "../format";
 import { TabRow, Trail, type Step } from "./pageBars";
 import { usePeopleHere } from "./people";
 import { Topbar } from "./shell";
 
-/** Photos, People, Folders and Albums, with the page's own controls after them. */
-export function Tabs({ drive, here, children }: { drive: string; here: "photos" | "people" | "folders" | "albums"; children?: React.ReactNode }) {
+/** The way to a folder in Photos, from the top of the drive, for `Bar`; and its name. Null: nowhere. */
+export function useFolderWay(drive: string, folder: string | null) {
+  const listing = useQuery({ queryKey: ["nodes", drive, folder], queryFn: () => api.list(drive, folder), enabled: folder !== null });
+  const path = listing.data?.path ?? [];
+  const steps: Step[] = folder === null ? [] : [
+    { name: "Folders", to: photoFoldersUrl(drive) },
+    ...(path.length > 0 ? path.map((c) => ({ name: c.name, to: photoFolderUrl(drive, c.id) })) : [{ name: "Folder", to: photoFolderUrl(drive, folder) }]),
+  ];
+  return { path, steps, name: path.at(-1)?.name ?? "Folder", error: listing.error, known: listing.isSuccess };
+}
+
+/** Photos, People, Folders and Albums, with the page's own controls after them: those of the
+ * whole drive, or of what is in `folder`. With `person`, Photos, Faces and Folders are theirs, and People is back to everyone. */
+export function Tabs({ drive, here, folder = null, person = null, children }: {
+  drive: string;
+  here: "photos" | "faces" | "people" | "folders" | "albums";
+  folder?: string | null;
+  person?: string | null;
+  children?: React.ReactNode;
+}) {
   const people = usePeopleHere();
+  const photos = person ? personUrl(drive, person, folder) : folder ? photoFolderUrl(drive, folder) : photosUrl(drive);
+  const folders = !person ? photoFoldersUrl(drive, folder) : folder ? personFoldersInUrl(drive, person, folder) : personFoldersUrl(drive, person);
   return (
     <TabRow
       label="Gallery"
       here={here}
       tabs={[
-        { key: "photos", label: "Photos", to: photosUrl(drive) },
-        ...(people ? [{ key: "people", label: "People", to: peopleUrl(drive) }] : []),
-        { key: "folders", label: "Folders", to: photoFoldersUrl(drive) },
-        { key: "albums", label: "Albums", to: albumsUrl(drive) },
+        { key: "photos", label: "Photos", to: photos },
+        ...(person ? [{ key: "faces", label: "Faces", to: personFacesUrl(drive, person, folder) }] : []),
+        ...(people ? [{ key: "people", label: "People", to: peopleUrl(drive, folder) }] : []),
+        { key: "folders", label: "Folders", to: folders },
+        ...(person ? [] : [{ key: "albums", label: "Albums", to: albumsUrl(drive, folder) }]),
       ]}
     >
       {children}

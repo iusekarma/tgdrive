@@ -323,6 +323,8 @@ CREATE INDEX IF NOT EXISTS people_by_cover ON people(cover_face_id);
 -- seen in the photo itself, or large and sure in a larger frame of a video. A face that is neither is blurry, and only maybe
 -- of who it is with. merged: it is a blurry one that came to be theirs when
 -- someone made two people one, so grouping leaves it there, still a maybe.
+-- not_face: someone said it is no face at all. It shows nowhere, and is only
+-- kept for a later look at the file not to bring it back.
 CREATE TABLE IF NOT EXISTS faces (
     id        TEXT PRIMARY KEY,
     node_id   TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
@@ -330,7 +332,8 @@ CREATE TABLE IF NOT EXISTS faces (
     by_hand   INTEGER NOT NULL DEFAULT 0,
     full      INTEGER NOT NULL,
     face_enc  BLOB NOT NULL,
-    merged    INTEGER NOT NULL DEFAULT 0
+    merged    INTEGER NOT NULL DEFAULT 0,
+    not_face  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS faces_by_node ON faces(node_id);
 CREATE INDEX IF NOT EXISTS faces_by_person ON faces(person_id);
@@ -503,6 +506,8 @@ def connect(path: str) -> sqlite3.Connection:
         conn.execute("ALTER TABLE face_drives ADD COLUMN grouped INTEGER NOT NULL DEFAULT 0")
     if "merged" not in [r["name"] for r in conn.execute("PRAGMA table_info(faces)")]:
         conn.execute("ALTER TABLE faces ADD COLUMN merged INTEGER NOT NULL DEFAULT 0")
+    if "not_face" not in [r["name"] for r in conn.execute("PRAGMA table_info(faces)")]:
+        conn.execute("ALTER TABLE faces ADD COLUMN not_face INTEGER NOT NULL DEFAULT 0")
     if "other_names_enc" not in [r["name"] for r in conn.execute("PRAGMA table_info(people)")]:
         conn.execute("ALTER TABLE people ADD COLUMN other_names_enc BLOB")   # from when people had one name
     conn.commit()

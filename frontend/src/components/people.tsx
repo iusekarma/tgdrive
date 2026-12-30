@@ -1,9 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, FolderPlus, UserRound, X } from "lucide-react";
+import { Check, FolderPlus, ScanFace, UserRound, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 
-import { api, type DriveFaces, type Faces, type FileFace, type Person } from "../api";
+import { api, ApiError, type DriveFaces, type Faces, type FileFace, type Person } from "../api";
 import { formatSize, personUrl } from "../format";
 import { compareNames } from "../sorting";
 import { countText, foldersKey } from "./albums";
@@ -56,6 +56,32 @@ export async function rejectAll(drive: string, ids: string[]) {
 /** Takes back what was said of all these faces: they are only maybe this person's again. */
 export async function unsayAll(drive: string, ids: string[], person: string) {
   for (let i = 0; i < ids.length; i += FACES_AT_ONCE) await api.unsayFaces(drive, ids.slice(i, i + FACES_AT_ONCE), person);
+}
+
+/** Says that none of these is a face at all: they are gone from everywhere. */
+export async function removeAll(drive: string, ids: string[]) {
+  for (let i = 0; i < ids.length; i += FACES_AT_ONCE) await api.removeFaces(drive, ids.slice(i, i + FACES_AT_ONCE));
+}
+
+export async function restoreAll(drive: string, ids: string[]) {
+  for (let i = 0; i < ids.length; i += FACES_AT_ONCE) await api.restoreFaces(drive, ids.slice(i, i + FACES_AT_ONCE));
+}
+
+/** Takes back removing these faces, as they were then: with whoever they were with, for sure or maybe. */
+export async function putBack(drive: string, faces: FileFace[]) {
+  await restoreAll(drive, faces.map((f) => f.id));
+  const nobody = faces.filter((f) => f.nobody).map((f) => f.id);
+  if (nobody.length > 0) await assignAll(drive, nobody, null);
+  for (const person of new Set(faces.flatMap((f) => f.person ?? []))) {
+    const theirs = (maybe: boolean) => faces.filter((f) => f.person === person && f.maybe === maybe).map((f) => f.id);
+    try {
+      await assignAll(drive, theirs(false), { person });
+      await unsayAll(drive, theirs(true), person);
+    } catch (e) {
+      // Someone without a name is gone with their last face: these are grouped afresh.
+      if (!(e instanceof ApiError && e.status === 404)) throw e;
+    }
+  }
 }
 
 /** Whether the server can get a frame of a video, to ask whether it should. */
@@ -111,6 +137,70 @@ export function FrameDialog({ drive, person, name, face, onClose, onDone }: {
   );
 }
 
+/** Has photos and videos looked at for faces again: quickly, or as well as can be? */
+export function LookAgainDialog({ drive, files, onClose, onDone }: {
+  drive: string;
+  files: { id: string; video: boolean; size: number }[];
+  onClose: () => void;
+  /** They are queued. Told what there is to say. */
+  onDone: (notice: string) => void;
+}) {
+  const refresh = useRefreshPeople(drive);
+  const frames = useFrames();
+  const { busy, error, run } = useSubmit();
+  const [full, setFull] = useState(true);
+  const photos = files.filter((f) => !f.video);
+  const videos = files.length - photos.length;
+  const cost = [
+    photos.length > 0 && `Downloads ${photos.length === 1 ? "the photo" : `${photos.length.toLocaleString()} photos`} from Telegram, ${formatSize(photos.reduce((n, f) => n + f.size, 0))}.`,
+    videos > 0 && (frames
+      ? `Gets up to 64 larger frames of ${videos === 1 ? "the video" : `each of ${videos.toLocaleString()} videos`} again, reading parts of it from Telegram, which takes a while.`
+      : `${videos === 1 ? "The video is" : "Videos are"} still looked at by the preview, as this server has no ffmpeg to get larger frames with.`),
+  ].filter(Boolean).join(" ");
+  const look = () =>
+    run(async () => {
+      let [queued, paused] = [0, false];
+      try {
+        for (let i = 0; i < files.length; i += FACES_AT_ONCE) {
+          const got = await api.lookAgain(drive, files.slice(i, i + FACES_AT_ONCE).map((f) => f.id), full);
+          queued += got.queued;
+          paused ||= got.paused;
+        }
+      } finally {
+        await refresh();
+      }
+      const what = countText(queued);
+      onDone(queued === 0 ? "There is nothing to look at there" : paused ? `${what} will be looked at once looking for faces is resumed in Tasks` : `Looking for faces in ${what} again`);
+    });
+  return (
+    <Dialog title={files.length === 1 ? `Look for faces in this ${videos ? "video" : "photo"} again` : `Look for faces in ${countText(files.length)} again`} onClose={onClose}>
+      <fieldset className="space-y-2">
+        <legend className="sr-only">What to look at</legend>
+        <Choice name="faces-again" chosen={full} onChoose={() => setFull(true)} title="High resolution" about={`Finds the most faces, and shows best who they are. ${cost}`} />
+        <Choice
+          name="faces-again"
+          chosen={!full}
+          onChoose={() => setFull(false)}
+          title={photos.length === 0 ? "Preview" : videos === 0 ? "Thumbnail" : "Thumbnails and previews"}
+          about="Quick, with almost nothing to download. Misses small faces, and those found are only maybe someone."
+        />
+      </fieldset>
+      <p className="mt-4 text-pretty text-[13px] text-muted">
+        What is found takes the place of the faces there now. What you said stays: names, and what isn’t a face.
+      </p>
+      <div className="mt-4">
+        <ErrorNote>{error}</ErrorNote>
+      </div>
+      <DialogActions>
+        <Button onClick={onClose}>Cancel</Button>
+        <Button variant="primary" disabled={busy} onClick={() => void look()}>
+          Look again
+        </Button>
+      </DialogActions>
+    </Dialog>
+  );
+}
+
 /** Whether there is anything to say about people: not where finding faces was
  * turned off for the whole server. */
 export function usePeopleHere(): boolean {
@@ -138,8 +228,8 @@ export function useFaces(drive: string) {
     enabled: server.data?.available === true,
     refetchInterval: (q) => (working(q.state.data) ? 2000 : q.state.data?.enabled && q.state.data.auto && q.state.data.missing > 0 ? 5000 : false),
   });
-  // Who is who changes when faces were grouped, and nothing else tells.
-  const state = here.data && `${here.data.people}:${here.data.grouping}:${server.data?.ready}`;
+  // Who is who changes when faces were grouped, and which there are when files were looked at; nothing else tells.
+  const state = here.data && `${here.data.people}:${here.data.grouping}:${server.data?.ready}:${running(here.data.job)}:${running(here.data.full_job)}`;
   const last = useRef(state);
   useEffect(() => {
     if (last.current !== undefined && state !== undefined && last.current !== state) void refresh();
@@ -765,19 +855,17 @@ export function WhoDialog({
 // --- the people in one file --------------------------------------------------------
 
 /** The faces found in a file, each to say who it is, or several at once (a video
- * can have many of one person). Null where there are none. */
-export function FilePeople({ drive, id, video, onLeave }: { drive: string; id: string; video: boolean; onLeave?: () => void }) {
+ * can have many of one person), and to look for them again. Null where faces aren't looked for. */
+export function FilePeople({ drive, id, video, size, onLeave }: { drive: string; id: string; video: boolean; size: number; onLeave?: () => void }) {
   const frames = useFrames();
   /** One in a video to show its person by. */
   const [framing, setFraming] = useState<FileFace | null>(null);
   const refresh = useRefreshPeople(drive);
-  const server = useQuery({ queryKey: facesKey, queryFn: api.faces, staleTime: 60_000 }).data;
-  const here = useQuery({
-    queryKey: driveFacesKey(drive),
-    queryFn: () => api.driveFaces(drive),
-    enabled: server?.available === true,
-    staleTime: 60_000,
-  }).data;
+  const { here } = useFaces(drive);   // refreshes them once the file was looked at again
+  /** Asking how to look again; what came of it; and the faces just removed, to take that back. */
+  const [again, setAgain] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [removed, setRemoved] = useState<FileFace[]>([]);
   const faces = useQuery({ queryKey: [...peopleKey(drive), "file", id], queryFn: () => api.fileFaces(drive, id), enabled: here?.enabled === true });
   const [naming, setNaming] = useState<FileFace[] | null>(null);
   /** The ids selected; null while not selecting. */
@@ -788,10 +876,12 @@ export function FilePeople({ drive, id, video, onLeave }: { drive: string; id: s
   const open = list.filter((f) => !f.name && !f.nobody);
   // Whom they are like is told by one of them, if any is large enough.
   const first = naming && (naming.find((f) => f.known) ?? naming[0]);
-  if (list.length === 0) return null;
+  if (!here?.enabled || !faces.data) return null;
 
   const say = (what: () => Promise<unknown>) => {
     setError(null);
+    setNotice(null);
+    setRemoved([]);
     void what()
       .then(refresh)
       .catch((e: Error) => setError(e.message));
@@ -806,6 +896,7 @@ export function FilePeople({ drive, id, video, onLeave }: { drive: string; id: s
       await refresh();   // after a failure too: some may have been done
     }
   };
+  const remove = (gone: FileFace[]) => say(() => removeAll(drive, gone.map((f) => f.id)).then(() => (setSelected(null), setRemoved(gone))));
   const toggle = (face: string) =>
     setSelected((was) => {
       const next = new Set(was);
@@ -817,8 +908,7 @@ export function FilePeople({ drive, id, video, onLeave }: { drive: string; id: s
     <section aria-label="People" className="mt-4">
       <div className="mb-2 flex min-h-7 items-center justify-between gap-2">
         <h4 className="text-[13px] text-muted">{selected ? `${chosen.length.toLocaleString()} selected` : "People"}</h4>
-        {list.length > 1 &&
-          (selected ? (
+        {selected ? (
             <span className="flex gap-1">
               <Button size="sm" onClick={() => setSelected(new Set(chosen.length === list.length ? [] : list.map((f) => f.id)))}>
                 {chosen.length === list.length ? "Select none" : "Select all"}
@@ -828,12 +918,21 @@ export function FilePeople({ drive, id, video, onLeave }: { drive: string; id: s
               </Button>
             </span>
           ) : (
-            // Those without a name to begin with: they are what is left to say.
-            <Button size="sm" title="Give several faces one name" onClick={() => (setError(null), setSelected(new Set(open.map((f) => f.id))))}>
-              Name several
-            </Button>
-          ))}
+            <span className="flex gap-1">
+              {list.length > 1 && (
+                // Those without a name to begin with: they are what is left to say.
+                <Button size="sm" title="Give several faces one name" onClick={() => (setError(null), setSelected(new Set(open.map((f) => f.id))))}>
+                  Name several
+                </Button>
+              )}
+              <Button size="sm" title="Look for faces here again" onClick={() => (setNotice(null), setAgain(true))}>
+                <ScanFace size={14} aria-hidden="true" />
+                Look again…
+              </Button>
+            </span>
+          )}
       </div>
+      {list.length === 0 && <p className="text-sm text-muted">No faces found.</p>}
       <ul className="flex flex-wrap gap-2">
         {list.map((f) => {
           const label = faceName(f) ?? (f.nobody ? "No one" : "Someone without a name");
@@ -889,6 +988,7 @@ export function FilePeople({ drive, id, video, onLeave }: { drive: string; id: s
                       {(f.person || !f.nobody) && <MenuDivider />}
                       {f.person && <MenuItem onSelect={() => (close(), say(() => api.rejectFaces(drive, [f.id])))}>Not {f.name ?? "this person"}</MenuItem>}
                       {!f.nobody && <MenuItem onSelect={() => (close(), say(() => api.assignFaces(drive, [f.id], null)))}>No one to know</MenuItem>}
+                      <MenuItem onSelect={() => (close(), remove([f]))}>Not a face, remove it</MenuItem>
                     </>
                   )}
                 </Menu>
@@ -902,10 +1002,13 @@ export function FilePeople({ drive, id, video, onLeave }: { drive: string; id: s
           <Button size="sm" variant="primary" disabled={chosen.length === 0} onClick={() => setNaming(chosen)}>
             Who is this?…
           </Button>
+          <Button size="sm" disabled={chosen.length === 0} title="These aren’t faces at all. They won’t come back" onClick={() => remove(chosen)}>
+            Not {chosen.length === 1 ? "a face" : "faces"}
+          </Button>
           <Button
             size="sm"
             disabled={chosen.length === 0}
-            title="No one to know, or not a face"
+            title="People, but no one to know"
             onClick={() => say(() => assignAll(drive, chosen.map((f) => f.id), null).then(() => setSelected(null)))}
           >
             No one to know
@@ -913,6 +1016,20 @@ export function FilePeople({ drive, id, video, onLeave }: { drive: string; id: s
         </div>
       )}
       <ErrorNote>{error}</ErrorNote>
+      <p role="status" className="text-[13px] text-muted">
+        {notice}
+        {removed.length > 0 && (
+          <>
+            {removed.length === 1 ? "1 face removed." : `${removed.length.toLocaleString()} faces removed.`}{" "}
+            <button type="button" onClick={() => say(() => putBack(drive, removed))} className="text-accent underline underline-offset-2">
+              Undo
+            </button>
+          </>
+        )}
+      </p>
+      {again && (
+        <LookAgainDialog drive={drive} files={[{ id, video, size }]} onClose={() => setAgain(false)} onDone={(text) => (setAgain(false), setNotice(text))} />
+      )}
       {framing?.person && (
         <FrameDialog
           drive={drive}

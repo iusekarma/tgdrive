@@ -738,7 +738,7 @@ Albums (`albums`, `album_items`) hold photos and videos only: `add()`
 leaves out anything else and says how many were new. The name is sealed
 with `DriveKeys.seal_album`. `albums()` counts only what the index has, so
 items in the trash aren't counted; the cover is the one chosen, else the
-newest.
+newest. With `within`, `albums()` and `folders()` go by what is in that folder alone, at any depth.
 
 ## vision/
 
@@ -785,7 +785,10 @@ server (`vision`), as vectors of different models can't be compared.
   go on and leave the photo to the jobs. In a video, each person is kept once.
   With `folders`, only what is in them, at any depth, is looked through, and
   passing photos too (`People.looks_in`); what was found elsewhere stays.
-  `check()` queues a few photos for the full look where it is off. Turning it off
+  `check()` queues a few photos for the full look where it is off. `look_again()` puts chosen photos and
+  videos at the front of either look, whatever they were looked at before. In the full one it takes a video's frames
+  afresh from ffmpeg (`ServerSheets.frames()`, up to 64 of up to 1280 pixels, its preview left alone); without
+  ffmpeg it looks at the preview. Turning the full look off
   drops them with the rest, and so does a restart.
 - **`sharp.py`**: `SharpFrames`, which looks at larger frames of a video, sent
   by a browser making its preview (`POST`, `PUT` and `POST /drives/{name}/files/{id}/frames…`), or through
@@ -794,7 +797,8 @@ server (`vision`), as vectors of different models can't be compared.
   files wait to be asked for. They wait in memory, up to 64 MiB, are looked at one by one and dropped; what
   was seen is stored once all were. Until then `FaceFinder` and `VisionSearch` leave the video alone. If no
   frame comes for three minutes, there is no room, or anything fails, they look at its preview as usual. A face at
-  least 80 pixels wide and 0.9 sure is clear, as one seen in a photo itself; others are blurry.
+  least 80 pixels wide and 0.9 sure is clear, as one seen in a photo itself; others are blurry. (Those limits are in
+  `finding.py`, as `look_again()` goes by them too.)
 - **`grouping.py`**: `group`, which puts faces together into people, with no
   database. Clear faces (`KnownFace.clear`: seen in the photo itself or large in a larger video frame, or said by
   hand) decide who someone is, and blurry ones, from thumbnails and videos, only
@@ -813,6 +817,7 @@ server (`vision`), as vectors of different models can't be compared.
   These limits are guesses, not measured yet. After a change to the rules, raise `VERSION`:
   each drive is then grouped once by `afresh`, which starts over but for the people
   someone said something of, and keeps the ids of those who come out much the same.
+  `faces_in_line` orders faces for `GET /faces/found?order=alike`, each next to those most like it.
   `FaceFinder` runs it when a job ends, a minute after new faces, and
   after unlocking and 3 s after a correction, and begins again if someone corrects
   something meanwhile. `in_line` orders people for `GET /people?order=alike`:
@@ -829,7 +834,9 @@ server (`vision`), as vectors of different models can't be compared.
   name itself is shown for them.
   One someone knew stays even if it isn't found again. `assign()` and `reject()`
   are what someone says of a face, `unsay()` takes it back to a maybe, `group()` what grouping makes of it, which
-  never changes the former. `sharpen_cover()` reads the photo a chosen cover is in, only then, and
+  never changes the former. `remove()` says a face isn't one (`not_face`): nothing lists, counts or groups it, but its
+  place is kept, so looking again finds the same one and leaves it out. `restore()` takes that back. In a video, a face
+  someone said something of is also known again at another moment, by its vector. `sharpen_cover()` reads the photo a chosen cover is in, only then, and
   keeps the face at up to 512 pixels in `people_covers`. For a face in a video, if asked to, `FaceFinder.still()`
   has ffmpeg get the whole frame (`ServerSheets.still()`), and looks for the face in it again. Faces are cut out into grids kept as preview sheets
   are, at level 99, so they don't add to the database.

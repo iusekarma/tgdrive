@@ -225,14 +225,15 @@ class Gallery:
         elif not starred and within is None:
             items = [i for i in items if not i.hidden]
         if query.strip():
-            items = self._matching(drive, items, query, folder_id is None, fuzzy, also or {})
+            items = self._matching(drive, items, query, folder_id is None, fuzzy, also or {}, within)
         return items
 
     def _matching(self, drive: Drive, items: list[Item], query: str, folders: bool, fuzzy: bool,
-                  also: Mapping[str, Collection[str]]) -> list[Item]:
+                  also: Mapping[str, Collection[str]], within: str | None = None) -> list[Item]:
         """Those of `items`, in their order, with every word of `query`, in any case,
         in the file's name, in one `also` has for it or, with `folders`, in the
-        name of a folder it is in, at any depth. Names are decrypted for this and not kept."""
+        name of a folder it is in, at any depth, up to but not `within`, which all of
+        them are in. Names are decrypted for this and not kept."""
         close = Fuzzy(query) if fuzzy else None
         terms = close.terms if close else query.casefold().split()
         plain = fold if close else str.casefold
@@ -255,7 +256,7 @@ class Gallery:
             if folder not in left:
                 above = []
                 at = folder
-                while folders and at in names:
+                while folders and at in names and at != within:
                     above.append(names[at])
                     at = parents[at]
                 left[folder] = [t for t in terms if not any(has(t, name) for name in above)]
@@ -292,14 +293,18 @@ class Gallery:
             raise StorageError("not a folder")
         return folder_id
 
-    def folders(self, drive: Drive, only: Collection[str] | None = None) -> list[dict]:
+    def folders(self, drive: Drive, only: Collection[str] | None = None, within: str | None = None) -> list[dict]:
         """Every folder with photos or videos right in it, its newest first,
         with how many and its newest's id (the cover). Hidden ones are
         included, marked, for the page to show apart. With `only`, as if there
-        were none but these, and hidden folders left out, as on the timeline."""
+        were none but these, and hidden folders left out, as on the timeline.
+        `within`: only the folders in this one, at any depth, those hidden too."""
         found: dict[str | None, dict] = {}
-        items = self.items(drive) if only is None else self.select(drive, only=only)
+        top = None if within is None else self._folder(drive, within)
+        items = self.within(drive, top) if only is None else self.select(drive, only=only, within=within)
         for item in items:   # newest first, so a folder's first is its cover
+            if top is not None and item.parent_id == top:
+                continue
             folder = found.get(item.parent_id)
             if folder is None:
                 folder = found[item.parent_id] = {"id": item.parent_id or ROOT, "count": 0, "cover": item.id,
@@ -517,10 +522,11 @@ class Gallery:
         self._row(drive, album_id)
         return {r[0] for r in self.conn.execute("SELECT node_id FROM album_items WHERE album_id = ?", (album_id,))}
 
-    def albums(self, drive: Drive) -> list[dict]:
+    def albums(self, drive: Drive, within: str | None = None) -> list[dict]:
         """Every album, newest change first: its name, how many of its files
-        show (none in the trash), and its cover: the one chosen, or else the newest."""
-        items = self.items(drive)
+        show (none in the trash), and its cover: the one chosen, or else the newest.
+        `within`: only what is in this folder, at any depth, counts, and albums with none of it are left out."""
+        items = self.items(drive) if within is None else self.within(drive, self._folder(drive, within))
         rank = {i.id: n for n, i in enumerate(items)}
         members: dict[str, list[str]] = {}
         for r in self.conn.execute(
@@ -532,6 +538,8 @@ class Gallery:
         for row in self.conn.execute("SELECT * FROM albums WHERE drive_id = ? ORDER BY updated_at DESC, id",
                                      (drive.id,)).fetchall():
             shown = sorted(members.get(row["id"], ()), key=rank.__getitem__)
+            if within is not None and not shown:
+                continue
             cover = row["cover_id"] if row["cover_id"] in rank else (shown[0] if shown else None)
             out.append({"id": row["id"], "name": self._name(drive, row), "count": len(shown), "cover": cover,
                         "created_at": row["created_at"], "updated_at": row["updated_at"]})

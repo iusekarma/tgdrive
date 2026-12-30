@@ -157,6 +157,7 @@ erDiagram
         INTEGER full "seen in the photo itself, not a thumbnail or video"
         BLOB face_enc "place and vector, sealed with the file's key"
         INTEGER merged "blurry, and theirs by merging people: stays, as a maybe"
+        INTEGER not_face "someone said it isn't a face: kept, so it isn't found again, and shown nowhere"
     }
     people_covers {
         TEXT person_id PK,FK
@@ -433,7 +434,8 @@ off in the drive. Rows of another model than **`vision`** names are made again.
 **`people`** whose they are. **`people_covers`** has a sharper picture, about 25 KB, of whoever
 someone chose one for. **`face_scans`** says which files were looked
 through, with a face in them or not, and **`faces_apart`** whom a face was
-said not to be. A face with neither `full` nor `by_hand` is blurry, and only maybe of
+said not to be. One with `not_face` is of no one, and only kept so that looking again doesn't
+bring it back. A face with neither `full` nor `by_hand` is blurry, and only maybe of
 its person. Where a face is, its vector and people's names are sealed. Which faces
 are of one person isn't, so the database (not its snapshot, which is sealed
 whole) shows which files have someone in common, but not whom. All of it is

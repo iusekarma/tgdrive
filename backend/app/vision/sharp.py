@@ -24,7 +24,7 @@ from ..gallery import media_kind
 from ..storage import Conflict, Drive
 from ..videosheets import level_frames
 from .client import WorkerError
-from .finding import FaceFinder, _once_each
+from .finding import FACE_LEVELS, FACE_SIDE, FaceFinder, _once_each, in_frame
 from .people import Found
 from .search import VisionSearch
 
@@ -34,16 +34,12 @@ if TYPE_CHECKING:
 log = logging.getLogger("tgdrive.vision")
 
 #: The levels of a preview whose frames are wanted, and their longest side in
-#: pixels: for faces (as many frames as finding.FRAMES_MAX), and for searching alone.
-FACE_LEVELS, FACE_SIDE = 3, 1280
+#: pixels, for searching alone (for faces: finding.FACE_LEVELS and FACE_SIDE).
 SEARCH_LEVELS, SEARCH_SIDE = 1, 640
 #: How many bytes of frames may wait, of all videos.
 WAITING_MAX = 64 * 1024 * 1024
 #: Seconds without a frame after which no more are expected.
 PATIENCE = 180.0
-#: A face at least this many pixels wide, and this surely one, says who someone
-#: is. Others may be blurred by moving, and are only maybe of someone. Both are guesses.
-CLEAR_SIDE, CLEAR_SURE = 80, 0.9
 
 
 @dataclass(eq=False)
@@ -216,8 +212,7 @@ class SharpFrames:
             [faces] = await self.finder.reader.read([picture])
             if faces is not None:
                 video.looked += 1
-                video.found = _once_each(video.found + [
-                    Found(f, at, full=f.side >= CLEAR_SIDE and f.sure >= CLEAR_SURE) for f in faces])
+                video.found = _once_each(video.found + [in_frame(f, at) for f in faces])
         if video.model is not None and level < SEARCH_LEVELS:
             vector = await self.search.vector(video.model, picture)
             if vector is not None:

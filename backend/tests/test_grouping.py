@@ -42,6 +42,20 @@ class InLineTest(unittest.TestCase):
         self.assertEqual(grouping.in_line(people), ["a1", "a2", "a3", "a4", "far"])
         self.assertEqual((grouping.in_line({}), grouping.in_line({"a": at(0)})), ([], ["a"]))
 
+    def test_very_many_faces_in_line(self):
+        """Each once, those of one person together mostly, and soon enough to wait for."""
+        import time
+        rng = np.random.default_rng(1)
+        who = rng.integers(0, 40, 12_000)
+        vectors = (rng.normal(size=(40, 128))[who] + rng.normal(size=(12_000, 128)) * .4).astype(np.float32)
+        vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+        began = time.monotonic()
+        line = grouping.faces_in_line(vectors)
+        self.assertLess(time.monotonic() - began, 20)
+        self.assertEqual(sorted(line), list(range(12_000)))
+        self.assertLess(np.count_nonzero(np.diff(who[line])), 200)
+        self.assertEqual(who[grouping.faces_in_line(vectors, vectors[7])[0]], who[7])
+
 
 class GroupTest(unittest.TestCase):
     def setUp(self):

@@ -560,7 +560,15 @@ The drive's photos and videos (`/d/:drive/photos`), the folders they are
 in (`/photos/folders`) and one folder (`/photos/folders/:folderId`, `root`
 for the top of the drive), its albums (`/photos/albums`) and one album
 (`/photos/albums/:albumId`), from `GET /gallery`, `/gallery/folders` and
-`/albums`. The timeline leaves out folders hidden from Photos. The Folders page
+`/albums`. The timeline leaves out folders hidden from Photos.
+
+A folder is a place of its own: on its page the tabs lead to the folder's photos, people
+(`/photos/folders/:folderId/people`), folders (`/folders`) and albums (`/albums`, and `/albums/:albumId`), not the
+drive's (`Tabs` and `useFolderWay` in `components/galleryBars.tsx`). It shows what is in it at any depth, or, with **This
+folder only** (remembered), just what is right in it. On a person's page the tabs are Photos, Faces, People and Folders, and
+stay with them. `root`, the top of the drive, has the drive's tabs.
+
+The Folders page
 lists folders by their newest file or by name (natural order, then by where they
 are; remembered as `tgdrive.photoFoldersByName`), either way round
 (`tgdrive.photoFoldersReversed`), and lists hidden ones apart, to show again, and a folder's menu in the file
@@ -726,7 +734,7 @@ One person's photos (`/photos/people/:personId`) are this page too, with the
 person's actions, and **Not _name_** for the selection. **Other names…**
 (`OtherNamesDialog` in `components/people.tsx`) is for what else they go by, shown under their
 name. Where a search finds someone by one of those, it says which (`foundBy`).
-**Folders** there (`/photos/people/:personId/folders`, `GET /gallery/folders?person=ID`) has the
+The **Folders** tab there (`/photos/people/:personId/folders`, `GET /gallery/folders?person=ID`) has the
 folders they are in instead, until something is searched for, and `/folders/:folderId` after it their photos
 right in one of them. Unlike `/photos/folders/:folderId/people/:personId`, that leaves out the folders inside it,
 so it has as many as its card says.
@@ -757,20 +765,30 @@ an unlocked drive's menu on the Drives page. `?starred=true` is what is starred:
 the Feed button on Starred, and in Photos with only starred showing.
 Close goes back to wherever it was opened from.
 
+## pages/PersonFacesPage.tsx
+
+The Faces tab of a person (`/photos/people/:personId/faces`, and in a folder
+`/photos/folders/:folderId/people/:personId/faces`): every face of theirs, sure or maybe, from `useFoundFaces` with
+`person`. **Not _name_** takes those selected out, with Undo; the rest of the bar is as on the People page.
+
 ## pages/PeoplePage.tsx
 
 Everyone found in a drive's photos, sorted by most photos, name, or similar
 faces (`GET /people?order=alike`: groups that may be one person end up side by
 side); the choice is remembered in the browser. **People here** in a folder's
-menu, in the drive or in Photos, opens it for that folder and those in it
+menu in Files, or the People tab of a folder in Photos, opens it for that folder and those in it
 (`/photos/folders/:folderId/people`, and `/:personId` for their photos there). Anyone without a name can be
 given one there. Several can be selected, as photos are, and given one name or
 merged into someone there is (**Same person…**). `?show=named` leaves out those without a name. With
-`?show=faces` it lists every face found instead, and with `?show=loose` those of
+`?show=faces` it lists every face found instead, and with `?show=unnamed` those without a name, in a group or not, and with `?show=loose` those of
 no one yet (`useFoundFaces` in `components/foundFaces.tsx`), to open the photo or
 say whose they are. **Select all** there, and **Everyone here is…** on a
 folder's page, fetch every face rather than only those loaded, and leave out
-those already named or marked as no one; the selection bar can add them. What it shares is in `components/people.tsx`:
+those already named or marked as no one; the selection bar can add them. Faces are listed by file, similar faces side
+by side, or similar ones within each file (`order`, remembered). **Not a face** in the selection bar removes them, with
+Undo, and **What you said isn’t a face** in the page's menu (`?show=removed`) lists those, to put back. **Look
+again…** (`LookAgainDialog`, also in the details of a file and, as **Look for faces again…**, in the menu of
+selected photos) looks for faces afresh, in high resolution or by thumbnails. What it shares is in `components/people.tsx`:
 `useFaces` (how far finding them is), `FacesDialog` (setting it up, for the
 whole drive or some folders, and later the progress), `WhoDialog` (a name, or someone there is, the closest match first by
 `GET /people/likeness`; choosing

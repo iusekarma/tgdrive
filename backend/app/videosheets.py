@@ -431,9 +431,13 @@ def larger(width: int, height: int, side: int) -> tuple[int, int]:
 
 def split(im: Image.Image, w: int, h: int) -> tuple[Image.Image, bytes]:
     """A larger frame as it goes in a sheet, `w` by `h`, and as a JPEG to be looked at (see vision/sharp.py)."""
+    return im.resize((w, h), Image.Resampling.BICUBIC), _jpeg(im)
+
+
+def _jpeg(im: Image.Image) -> bytes:
     buf = BytesIO()
     im.save(buf, "JPEG", quality=90)
-    return im.resize((w, h), Image.Resampling.BICUBIC), buf.getvalue()
+    return buf.getvalue()
 
 
 def _png(im: Image.Image) -> bytes:
@@ -510,6 +514,7 @@ class ServerSheets:
         self._task: asyncio.Task | None = None
         self._current: tuple[_Job, asyncio.Task] | None = None
         self._stills = asyncio.Lock()   # one at a time, beside the job
+        self._looks = asyncio.Lock()    # and one video at a time in `frames`
         #: Background work is held (see Tasks): none starts; the one working goes on.
         self.held = False
         #: Called with the drive when a video in it got its first sheet.
@@ -754,6 +759,65 @@ class ServerSheets:
         buf = BytesIO()
         await asyncio.to_thread(im.save, buf, "BMP")
         return buf.getvalue()
+
+    async def frames(self, drive: Drive, node_id: str, levels: int, side: int) -> AsyncIterator[tuple[float, bytes]]:
+        """The frames of the first `levels` levels the video's sheets have, or would
+        have, `side` pixels on their longest side at most: when each is, in seconds, and
+        itself as a JPEG. The sheets are left alone. Frames that can't be had are left out.
+        Raises FFmpegError if none can be, and whatever kept the file from being read."""
+        entry = self.store.stat(drive, node_id)
+        plan = self.store.info(drive, node_id).get("sheets") or {}
+        unread: Exception | None = None
+
+        async def opener(a: int, b: int) -> AsyncIterator[bytes]:
+            nonlocal unread
+            try:
+                async with contextlib.aclosing(self.store.download(drive, node_id, a, b)) as pieces:
+                    async for piece in pieces:
+                        yield piece
+            except Exception as e:
+                unread = e
+                raise
+
+        async with self._looks:
+            with self.source.serve(entry.size, opener) as url:
+                coming_in: deque[tuple[float, asyncio.Task]] = deque()
+                try:
+                    duration, width, height = await self.ffmpeg.probe(url)
+                    if not plan.get("levels"):
+                        plan = new_plan(duration, width, height)
+                    size, good, missed = larger(width, height, side), False, 0
+                    todo = deque((frame_time(plan, level, m), frame_place(plan["base"], level, m) == 0)
+                                 for level in range(min(levels, sheet_levels(plan["base"], plan["span"])))
+                                 for m in range(level_frames(plan["base"], level)))
+                    while todo or coming_in:
+                        # As when sheets are made: one alone until one came, then several, used in order.
+                        while todo and len(coming_in) < (FRAMES_AT_ONCE if good else 1):
+                            at, exact = todo.popleft()
+                            coming_in.append((at, asyncio.create_task(self.ffmpeg.frame(url, at, *size, exact))))
+                        at, task = coming_in[0]
+                        try:
+                            im = await task
+                        except FFmpegError:
+                            missed += 1
+                            if unread is not None or not good:
+                                raise
+                            if missed >= MISSES:   # the rest is missing, or broken
+                                return
+                            continue
+                        finally:
+                            if task.done():
+                                coming_in.popleft()
+                        good, missed = True, 0
+                        yield at, await asyncio.to_thread(_jpeg, im)
+                except FFmpegError:
+                    if unread is not None:
+                        raise unread
+                    raise
+                finally:
+                    for _, task in coming_in:
+                        task.cancel()
+                    await asyncio.gather(*(task for _, task in coming_in), return_exceptions=True)
 
     # --- working ----------------------------------------------------------
 

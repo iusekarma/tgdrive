@@ -51,6 +51,9 @@ REST = 0.6
 ENOUGH = 3
 #: How many of the faces most like it are considered for each.
 NEAREST = 32
+#: Up to this many faces are put in line by comparing each with all others; more
+#: are first parted into heaps of about HEAP.
+AT_ONCE, HEAP = 2000, 500
 #: How many numbers to work out at a time.
 _BLOCK = 8_000_000
 
@@ -94,14 +97,49 @@ def in_line(people: dict[str, "np.ndarray"]) -> list[str]:
     ids = list(people)
     vectors = np.stack([people[i] for i in ids]).astype(np.float32)
     vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
-    left = np.ones(len(ids), bool)
-    at, line = 0, []
-    while True:
-        line.append(ids[at])
-        left[at] = False
-        if len(line) == len(ids):
-            return line
-        at = int(np.argmax(np.where(left, vectors @ vectors[at], -np.inf)))
+    return [ids[i] for i in _chain(vectors)]
+
+
+def _chain(vectors: "np.ndarray", after: "np.ndarray | None" = None) -> list[int]:
+    """Their numbers, each followed by whichever left is most like it. The first
+    is the one most like `after`, or else stays first."""
+    import numpy as np
+    vectors = np.array(vectors, np.float32)
+    left = np.arange(len(vectors))
+    at, line = 0 if after is None else int(np.argmax(vectors @ after)), []
+    for last in range(len(vectors) - 1, -1, -1):
+        now = vectors[at].copy()
+        line.append(int(left[at]))
+        vectors[at], left[at] = vectors[last], left[last]   # those left stay together, at the front
+        if last:
+            at = int(np.argmax(vectors[:last] @ now))
+    return line
+
+
+def faces_in_line(vectors: "np.ndarray", after: "np.ndarray | None" = None) -> list[int]:
+    """As `_chain`, for however many faces: many are first parted into heaps of
+    alike ones, as comparing each with all others would take minutes."""
+    import numpy as np
+    n = len(vectors)
+    if n <= AT_ONCE:
+        return _chain(vectors, after)
+    heaps = n // HEAP
+    centres = np.array(vectors[np.linspace(0, n - 1, heaps).astype(int)], np.float32)
+    step = max(1, _BLOCK // heaps)
+    for _ in range(4):
+        nearest = np.concatenate([np.argmax(vectors[i:i + step] @ centres.T, axis=1) for i in range(0, n, step)])
+        for heap in range(heaps):
+            total = vectors[nearest == heap].sum(axis=0)
+            size = float(np.linalg.norm(total))
+            if size:
+                centres[heap] = total / size
+    line: list[int] = []
+    for heap in _chain(centres, after):
+        there = np.flatnonzero(nearest == heap)
+        if len(there):
+            line += there[_chain(vectors[there], after)].tolist()
+            after = vectors[line[-1]]
+    return line
 
 
 def _join(faces: list["KnownFace"], owner: dict[str, str | None], apart: Collection[tuple[str, str]],

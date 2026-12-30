@@ -503,6 +503,10 @@ class FindingTest(unittest.TestCase):
         self.wait(lambda: self.rows(green)[1] == 1)
         found = lambda **q: self.c.get(f"{DRIVE}/faces/found", params=q).json()
         got = found(folder=trip)
+        self.assertEqual({f["file"] for f in found(unnamed=True)["faces"]}, {green})   # the others are Ann's
+        self.c.patch(f"{DRIVE}/people/{who['id']}", json={"name": None})
+        self.assertEqual((found(unnamed=True)["total"], found(loose=True)["total"]), (5, 1))   # grouped, but no name
+        self.c.patch(f"{DRIVE}/people/{who['id']}", json={"name": "Ann"})
         self.assertEqual((got["total"], {f["file"] for f in got["faces"]}), (5, {in_, deep, new_in, new, green}))
         self.assertEqual(({f["id"] for f in got["files"]}, got["files"][0]["path"][0]["name"]), ({in_, deep, new_in, new, green}, "trip"))
         self.assertEqual({(f["name"], f["person"]) for f in got["faces"] if f["file"] != green}, {("Ann", who["id"])})
@@ -512,7 +516,7 @@ class FindingTest(unittest.TestCase):
         [face] = found(folder=trip, loose=True)["faces"]
         self.assertEqual((face["file"], face["person"], face["nobody"]), (green, None, False))
         self.c.post(f"{DRIVE}/faces/assign", json={"faces": [face["id"]]})   # no one
-        self.assertEqual((found(loose=True)["total"], found(folder=trip)["total"]), (0, 5))
+        self.assertEqual((found(loose=True)["total"], found(unnamed=True)["total"], found(folder=trip)["total"]), (0, 0, 5))
         self.assertEqual(self.c.get(f"{DRIVE}/faces/found?folder=nope").status_code, 404)
         self.c.post(f"{DRIVE}/nodes/delete", json={"ids": [green]})
         self.assertEqual(found(folder=trip)["total"], 4)
@@ -544,6 +548,96 @@ class FindingTest(unittest.TestCase):
         put()
         self.settled()
         self.assertEqual((looked(out), self.status()["folders"]), ([True], None))
+
+    def again(self, *ids, full=False):
+        r = self.c.post(f"{DRIVE}/faces/again", json={"files": ids, "full": full})
+        self.assertEqual(r.status_code, 202, r.text)
+        return r.json()
+
+    def test_looking_again(self):
+        red, green, text = self.upload("red.png", picture("red")), self.upload("green.png", picture("green")), self.upload("a.txt")
+        video = self.upload("clip.mp4", b"not really a video")
+        self.preview(video)
+        self.assertEqual(self.c.post(f"{DRIVE}/faces/again", json={"files": [red]}).status_code, 409)   # off in the drive
+        self.turn_on()
+        self.wait(lambda: self.rows(video) == ((0, 8, 1), 1))
+        self.looks.clear()
+        self.assertEqual(self.again(red, red, text), {"queued": 1, "small": 0, "paused": False})
+        self.wait(lambda: self.looks == [("red", True)])
+        self.wait(lambda: self.status()["job"]["state"] == "done")
+        self.assertEqual(self.rows(red), ((0, 0, 1), 1))
+        self.looks.clear()
+        # In full; a video only by its preview, as there is no ffmpeg here to get frames with.
+        self.assertEqual(self.again(red, video, full=True), {"queued": 2, "small": 1, "paused": False})
+        self.wait(lambda: self.rows(red) == ((1, 0, 1), 1) and len(self.looks) == 9)
+        self.wait(lambda: self.status()["full_job"]["state"] == self.status()["job"]["state"] == "done")
+        self.assertEqual(self.looks.count(("red", False)), 1)
+        # Only what was asked for: the other photo isn't read because of it.
+        self.assertEqual(self.rows(green), ((0, 0, 1), 1))
+        # Again though it was read in full, and then as a thumbnail, which counts less.
+        self.looks.clear()
+        self.again(red, full=True)
+        self.wait(lambda: self.looks == [("red", False)])
+        self.wait(lambda: self.status()["full_job"]["state"] == "done")
+        self.again(red)
+        self.wait(lambda: self.rows(red) == ((0, 0, 1), 1))
+        self.assertEqual(self.c.post(f"{DRIVE}/faces/again", json={"files": ["nope"]}).status_code, 404)
+
+        # What was said to be no face doesn't come back with it, until that is taken back.
+        [face] = self.c.get(f"{DRIVE}/files/{red}/faces").json()["faces"]
+        found = lambda **q: [f["id"] for f in self.c.get(f"{DRIVE}/faces/found", params=q).json()["faces"]]
+        self.assertEqual(self.c.post(f"{DRIVE}/faces/remove", json={"faces": [face["id"]]}).status_code, 204)
+        self.assertEqual((face["id"] in found(), found(removed=True)), (False, [face["id"]]))
+        self.looks.clear()
+        self.again(red, full=True)
+        self.wait(lambda: self.looks == [("red", False)] and self.status()["full_job"]["state"] == "done")
+        self.assertEqual(self.c.get(f"{DRIVE}/files/{red}/faces").json()["faces"], [])
+        self.assertEqual(self.c.post(f"{DRIVE}/faces/restore", json={"faces": [face["id"]]}).status_code, 204)
+        self.assertEqual([f["id"] for f in self.c.get(f"{DRIVE}/files/{red}/faces").json()["faces"]], [face["id"]])
+        for order in ("alike", "files_alike"):
+            self.assertEqual(set(found(order=order)), set(found()))
+        self.assertEqual(self.c.get(f"{DRIVE}/faces/found?order=nope").status_code, 422)
+
+    def test_looking_again_leaves_the_rest_waiting(self):
+        """Where new files wait to be asked for, asking for one asks for no other."""
+        self.turn_on(full=True)
+        self.c.patch(f"{DRIVE}/faces", json={"auto": False})
+        one, other = self.upload("a.png", picture("red")), self.upload("b.png", picture("green"))
+        self.again(one)
+        self.wait(lambda: self.rows(one) == ((0, 0, 1), 1))
+        time.sleep(0.4)
+        self.assertEqual((self.rows(one), self.rows(other)), (((0, 0, 1), 1), (None, 0)))
+        self.c.post(f"{DRIVE}/faces/look")
+        self.wait(lambda: self.rows(one) == self.rows(other) == ((1, 0, 1), 1))
+
+    def test_looking_again_at_frames_of_a_video(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is not installed")
+        self.stop()
+        self.start(ffmpeg="on")
+        self.c.post("/api/vault/unlock", json={"password": "master-pw"})
+        path = os.path.join(self.tmp.name, "clip.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:size=1920x1080:rate=1:duration=20",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-g", "2", path], check=True)
+        with open(path, "rb") as f:
+            video = self.upload("clip.mp4", f.read())
+        broken = self.upload("broken.mp4", b"not really a video")
+        self.preview(video, ["green"] * 8)
+        self.preview(broken, ["blue"] * 8)
+        self.turn_on()
+        self.wait(lambda: self.rows(video) == self.rows(broken) == ((0, 8, 1), 1))
+        info = lambda: self.c.get(f"{DRIVE}/files/{video}/info").json()["sheets"]
+        before = info()
+        self.looks.clear()
+        self.assertEqual(self.again(video, broken, full=True), {"queued": 2, "small": 0, "paused": False})
+        self.wait(lambda: self.rows(video) == ((1, 8, 1), 1), 40)
+        self.assertEqual(self.looks, [("red", False)] * 8)
+        [face] = self.c.get(f"{DRIVE}/files/{video}/faces").json()["faces"]
+        self.assertEqual((face["seen"], face["maybe"]), ("video", False))
+        self.assertEqual(info(), before)                                   # the preview is left alone
+        self.wait(lambda: self.status()["full_job"]["state"] == "done", 20)
+        self.assertEqual(self.status()["full_job"]["failed"], 1)
+        self.assertEqual(self.rows(broken), ((0, 8, 1), 1))                # what was found before stays
 
     def test_checking_some_photos(self):
         """Thumbnails only, but for the few someone asked about."""
