@@ -216,31 +216,13 @@ export function Topbar({ children }: { children: ReactNode }) {
 
 /**
  * Floats over the foot of the page: what's selected, what's running, what just
- * happened. It takes no room, so nothing moves when it comes and goes. Its height
- * is shared as --dock, for the uploads panel to sit above it.
+ * happened. It takes no room, so nothing moves when it comes and goes. It sits
+ * above the uploads panel, whose height is shared as --uploads.
  */
 export function Dock({ children }: { children: ReactNode }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const root = document.documentElement;
-    const observer = new ResizeObserver(() => {
-      const height = el.offsetHeight;
-      root.style.setProperty("--dock", height ? `${height + 8}px` : "0px");
-    });
-    observer.observe(el);
-    return () => {
-      observer.disconnect();
-      root.style.removeProperty("--dock");
-    };
-  }, []);
   return (
     <div className="pointer-events-none sticky bottom-0 z-20 mt-auto h-0 shrink-0">
-      <div
-        ref={ref}
-        className="absolute inset-x-3 bottom-[calc(0.75rem+var(--player-over))] flex flex-col items-center gap-2 *:pointer-events-auto *:animate-rise @3xl:bottom-[calc(1.25rem+var(--player-over))]"
-      >
+      <div className="absolute inset-x-3 bottom-[calc(0.75rem+var(--player-over)+var(--uploads,0px))] flex flex-col items-center gap-2 transition-[bottom] duration-200 *:pointer-events-auto *:animate-rise @3xl:bottom-[calc(1.25rem+var(--player-over)+var(--uploads,0px))]">
         {children}
       </div>
     </div>

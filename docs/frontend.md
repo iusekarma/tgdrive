@@ -129,7 +129,7 @@ Rules that keep the layout from breaking:
 From the `lg` breakpoint up the panel scrolls inside the window; below it the
 window scrolls and the sidebar is a drawer (a modal `<dialog>`). `Page` is the
 scrolling part, `Topbar` sticks to its top, and `Dock` floats over its foot,
-sharing its height as `--dock` so the uploads panel sits above it. `Toast` is one
+above the uploads panel, which shares its height as `--uploads`. `Toast` is one
 message in the dock. The master password dialog lives here too. Above it all,
 `SnapshotBanner` polls `GET /api/snapshot` every minute and, while another
 server has stored a newer snapshot, shows "Not backed up" with what to run.
@@ -338,9 +338,11 @@ again when more files are added), showing "4 min so far" and, once done,
 file's details from the local copy in the background while the next file
 starts.
 
-The chevron in the panel's header folds the list away, leaving the header
-with the overall progress (even for one file) and a count of failed or
-unfinished rows; the choice is remembered in `localStorage`. Failed rows sit
+The chevron in the panel's header folds the whole panel away into `UploadsBadge`,
+a small round button whose ring fills with the overall progress (red when
+something failed); tapping it opens the list again. The choice is remembered in
+`localStorage`. Expanded, the panel is a full-width sheet at the foot of a phone
+screen and a card in the corner on wider ones. Failed rows sit
 below the list in a section of their own (`Failures`), folded down to a count
 until opened, so the upload in progress stays in view.
 

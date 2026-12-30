@@ -3,7 +3,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  ChevronUp,
   CircleAlert,
   CirclePause,
   Link2,
@@ -1049,6 +1048,19 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
 
   const [minimized, setMinimized] = useSavedFlag(MINIMIZED_KEY);
 
+  // The page's dock (its Add button, toasts) sits above this panel: its height is shared as --uploads.
+  const [panel, setPanel] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    if (!panel) return;
+    const root = document.documentElement;
+    const observer = new ResizeObserver(() => root.style.setProperty("--uploads", `${panel.offsetHeight + 8}px`));
+    observer.observe(panel);
+    return () => {
+      observer.disconnect();
+      root.style.removeProperty("--uploads");
+    };
+  }, [panel]);
+
   const rowFor = ({ key, item, other }: (typeof rows)[number]) => {
     const link = item.link?.id;
     return (
@@ -1076,30 +1088,40 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       {children}
       {rows.length > 0 && (
         <section
+          ref={setPanel}
           aria-label="Uploads"
-          className="fixed inset-x-3 bottom-[calc(var(--dock,0px)+var(--player,0px)+0.75rem)] z-40 overflow-hidden rounded-2xl border border-line bg-surface shadow-xl shadow-black/25 transition-[bottom] duration-200 sm:left-auto sm:right-6 sm:w-96 sm:bottom-[calc(var(--dock,0px)+var(--player,0px)+1.5rem)]"
+          className={
+            minimized
+              ? "fixed right-3 bottom-[calc(var(--player,0px)+0.75rem)] z-40 transition-[bottom] duration-200 sm:right-6 sm:bottom-[calc(var(--player,0px)+1.5rem)]"
+              : // Phones: the full width of the foot of the window. Wider screens: a card in the corner.
+                "fixed inset-x-0 bottom-[var(--player,0px)] z-40 overflow-hidden rounded-t-2xl border-t border-line bg-surface shadow-xl shadow-black/25 transition-[bottom] duration-200 sm:inset-x-auto sm:right-6 sm:w-96 sm:rounded-2xl sm:border sm:bottom-[calc(var(--player,0px)+1.5rem)]"
+          }
         >
-          <Summary
-            items={shown}
-            clock={clock}
-            minimized={minimized}
-            onToggle={() => setMinimized(!minimized)}
-            onCancelAll={cancelAll}
-            onDismiss={dismissAll}
-          />
-          {/* Folded away, the rows aren't drawn at all: every bit of progress would redraw them. */}
-          <div id="upload-list" hidden={minimized}>
-            {!minimized && listed.length > 0 && (
-              <ul className="max-h-[min(16rem,40dvh)] overflow-y-auto">
-                <Rows items={listed} row={rowFor} />
-              </ul>
-            )}
-            {!minimized && failures.length > 0 && (
-              <Failures count={failures.length} divided={listed.length > 0}>
-                <Rows items={failures} row={rowFor} />
-              </Failures>
-            )}
-          </div>
+          {minimized ? (
+            <UploadsBadge items={shown} busy={busy} onOpen={() => setMinimized(false)} />
+          ) : (
+            <>
+              <Summary
+                items={shown}
+                clock={clock}
+                onToggle={() => setMinimized(true)}
+                onCancelAll={cancelAll}
+                onDismiss={dismissAll}
+              />
+              <div id="upload-list">
+                {listed.length > 0 && (
+                  <ul className="max-h-[min(16rem,40dvh)] overflow-y-auto">
+                    <Rows items={listed} row={rowFor} />
+                  </ul>
+                )}
+                {failures.length > 0 && (
+                  <Failures count={failures.length} divided={listed.length > 0}>
+                    <Rows items={failures} row={rowFor} />
+                  </Failures>
+                )}
+              </div>
+            </>
+          )}
         </section>
       )}
       {(() => {
@@ -1280,15 +1302,12 @@ function tally(items: Item[]) {
 function Summary({
   items,
   clock,
-  minimized,
   onToggle,
   onCancelAll,
   onDismiss,
 }: {
   items: Item[];
   clock: { spent: number; since: number | null };
-  /** Only this header shows, with the overall progress even for one file. */
-  minimized: boolean;
   onToggle: () => void;
   onCancelAll: () => void;
   onDismiss: () => void;
@@ -1308,11 +1327,6 @@ function Summary({
   // Only while something was going: time with nothing to upload, before more files were added, isn't counted.
   const took = ms >= 1000 ? (busy ? `${formatDuration(ms / 1000)} so far` : `took ${formatDuration(ms / 1000)}`) : null;
   const waiting = items.filter((item) => item.status === "interrupted").length;
-  // With the list folded away, these are the rows that would otherwise go unnoticed.
-  const failed = items.filter((item) => item.status === "error").length;
-  const attention = minimized
-    ? [failed > 0 && `${failed} failed`, waiting > 0 && count > 0 && `${waiting} unfinished`]
-    : [];
 
   let title: string;
   if (busy) title = count > 1 ? `Uploaded ${done} of ${count} files` : "Uploading 1 file";
@@ -1320,7 +1334,7 @@ function Summary({
   else title = "Uploads finished";
 
   return (
-    <div className={`px-4 py-2.5 ${minimized ? "" : "border-b border-line"}`}>
+    <div className="border-b border-line px-4 py-2.5">
       <div className="flex items-center justify-between gap-2">
         <h2 className="truncate text-sm font-medium" aria-live="polite">
           {title}
@@ -1365,17 +1379,17 @@ function Summary({
           <button
             type="button"
             onClick={onToggle}
-            aria-expanded={!minimized}
+            aria-expanded="true"
             aria-controls="upload-list"
-            aria-label={minimized ? "Show uploads" : "Minimize uploads"}
-            title={minimized ? "Show uploads" : "Minimize"}
+            aria-label="Minimize uploads"
+            title="Minimize"
             className={ICON_BUTTON}
           >
-            {minimized ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            <ChevronDown size={16} />
           </button>
         </div>
       </div>
-      {(count > 1 || (minimized && count > 0)) && (
+      {count > 1 && (
         <>
           <p className="text-xs text-muted">
             {[
@@ -1383,7 +1397,6 @@ function Summary({
               speed && `${formatSize(speed)}/s${busy ? "" : " on average"}`,
               took,
               left,
-              ...attention,
             ]
               .filter(Boolean)
               .join(" · ")}
@@ -1399,6 +1412,49 @@ function Summary({
         </>
       )}
     </div>
+  );
+}
+
+/** Folded away: a small round button whose ring fills as the uploads are stored. Tapped, it opens the list again. */
+function UploadsBadge({ items, busy, onOpen }: { items: Item[]; busy: boolean; onOpen: () => void }) {
+  const { total, stored } = tally(items);
+  const failed = items.some((item) => item.status === "error");
+  const unfinished = items.some((item) => item.status === "interrupted");
+  const pct = busy ? percentOf(stored, total) : 100;
+  const color = failed && !busy ? "var(--danger)" : unfinished && !busy ? "var(--muted)" : "var(--accent)";
+  const text = busy
+    ? `${Math.floor(pct)}% stored`
+    : failed
+      ? "Some uploads failed"
+      : unfinished
+        ? "Unfinished uploads"
+        : "Uploads finished";
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`Show uploads: ${text}`}
+      title="Show uploads"
+      className="relative grid h-11 w-11 place-items-center rounded-full bg-surface shadow-lg shadow-black/20 transition-transform hover:scale-105 active:scale-95"
+    >
+      <span
+        className="absolute inset-0 rounded-full"
+        style={{ background: `conic-gradient(${color} ${pct}%, var(--line) 0)` }}
+        aria-hidden="true"
+      />
+      <span className="absolute inset-[3px] rounded-full bg-surface" aria-hidden="true" />
+      <span className="relative text-[11px] font-medium tabular-nums" aria-hidden="true">
+        {busy ? (
+          `${Math.floor(pct)}%`
+        ) : failed ? (
+          <CircleAlert size={18} className="text-danger" />
+        ) : unfinished ? (
+          <CirclePause size={18} className="text-muted" />
+        ) : (
+          <Check size={18} className="text-accent" />
+        )}
+      </span>
+    </button>
   );
 }
 
