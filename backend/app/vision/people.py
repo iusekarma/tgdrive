@@ -45,6 +45,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("tgdrive.vision")
 
+
+class CoverError(StorageError):
+    """Why there is no sharper picture of someone."""
+
+
 #: The most faces kept of a file, the largest first.
 KEPT = 100
 #: Two boxes that share this much of what they cover together are of the same face.
@@ -206,6 +211,10 @@ def _grid(cuts: list[bytes]) -> bytes:
     buf = BytesIO()
     im.save(buf, "PNG")   # made into WebP when stored
     return buf.getvalue()
+
+
+#: Gets the whole frame of the video a face is in, and where in it the face is; None if it can't be had.
+Still = Callable[[KnownFace], Awaitable[tuple[bytes, tuple[float, ...]] | None]]
 
 
 class People:
@@ -504,6 +513,9 @@ class People:
         if got != len(set(face_ids)):
             raise NotFound("no such face")
 
+    def name_of(self, drive: Drive, person_id: str) -> str | None:
+        return self._name(drive, self._person(drive, person_id))
+
     def _name(self, drive: Drive, row: sqlite3.Row) -> str | None:
         if row["name_enc"] is None:
             return None
@@ -794,43 +806,61 @@ class People:
             self.conn.execute("UPDATE faces SET by_hand = 1, merged = 0 WHERE id = ?", (face_id,))
         self._said(drive)
 
-    async def sharpen_cover(self, drive: Drive, person_id: str,
-                            still: "Callable[[KnownFace], Awaitable[tuple[bytes, tuple[float, ...]] | None]] | None" = None) -> bool:
-        """Reads the photo their chosen cover is in, for a sharper picture of it
-        than the small one every face has. For one in a video, `still` gets the frame and where the
-        face is in it. False, with the small one left to show, without that (any frame had before
-        is dropped), or if it can't be read."""
+    def shown_by(self, person_id: str, face_id: str) -> bool:
+        """Whether that is the face someone chose for them, still."""
+        return self.conn.execute("SELECT 1 FROM people WHERE id = ? AND cover_face_id = ?", (person_id, face_id)).fetchone() is not None
+
+    def _chosen(self, drive: Drive, person_id: str) -> KnownFace | None:
         face_id = self._person(drive, person_id)["cover_face_id"]
-        if face_id is None:
-            return False
-        had = self.conn.execute("SELECT 1 FROM people_covers WHERE person_id = ? AND face_id = ?", (person_id, face_id)).fetchone()
-        opened = self._open(drive, self.conn.execute(f"{self._FACES} AND f.id = ?", (drive.id, face_id)).fetchall())
-        if not opened:
-            return False
-        face = opened[0]
-        box = face.box
+        rows = self.conn.execute(f"{self._FACES} AND f.id = ?", (drive.id, face_id)).fetchall() if face_id is not None else []
+        return next(iter(self._open(drive, rows)), None)
+
+    def cover_now(self, drive: Drive, person_id: str, frame: bool) -> str:
+        """Whether there is a larger picture of their chosen cover ("sharp"), one could be got
+        ("wanted"), or there is only the small one ("small"): of a face in a video, unless its `frame` was asked
+        for. Without that, any frame had before is dropped."""
+        face = self._chosen(drive, person_id)
+        if face is None:
+            return "small"
+        had = self.conn.execute("SELECT 1 FROM people_covers WHERE person_id = ? AND face_id = ?", (person_id, face.id)).fetchone()
         try:
             entry = self.store.stat(drive, face.node_id)
-            photographed = thumbs.can_generate(entry.name, entry.size)
-            if had and not photographed and still is None:
-                with self.conn:
-                    self.conn.execute("DELETE FROM people_covers WHERE person_id = ?", (person_id,))
-                self.store.on_change()
-                return False
-            if had:
-                return True
-            if photographed:
+        except StorageError:
+            return "small"
+        if frame or thumbs.can_generate(entry.name, entry.size):
+            return "sharp" if had else "wanted"
+        if had:
+            with self.conn:
+                self.conn.execute("DELETE FROM people_covers WHERE person_id = ?", (person_id,))
+            self.store.on_change()
+        return "small"
+
+    async def sharpen_cover(self, drive: Drive, person_id: str, still: Still | None = None) -> bool:
+        """Reads the photo their chosen cover is in, for a sharper picture of it
+        than the small one every face has. For one in a video, `still` gets the frame and where the
+        face is in it. Whether there is one now: not without that, nor if another was chosen
+        meanwhile. Raises CoverError if it can't be had, with the small one left to show."""
+        now = self.cover_now(drive, person_id, still is not None)
+        face = self._chosen(drive, person_id)
+        if now != "wanted" or face is None:
+            return now == "sharp"
+        face_id, box = face.id, face.box
+        try:
+            entry = self.store.stat(drive, face.node_id)
+            if thumbs.can_generate(entry.name, entry.size):
                 # As any read of a photo, this one also teaches whatever else isn't known of it.
                 photo = b"".join([piece async for piece in self.store.download(drive, face.node_id)])
             else:
                 got = await still(face) if still is not None else None
                 if got is None:
-                    return False
+                    raise CoverError("The frame couldn't be read from the video, or the face isn't clear in it")
                 photo, box = got
             picture = await self.store.cut_photo(photo, lambda width, height: around(box, width, height), COVER)
-        except (StorageError, crypto.BadKey, thumbs.BadImage):
+        except CoverError:
+            raise
+        except (StorageError, crypto.BadKey, thumbs.BadImage) as e:
             log.warning("no sharper picture could be made of a face in %s", face.node_id, exc_info=True)
-            return False
+            raise CoverError("The photo or video it is in couldn't be read") from e
         with self.conn:
             # Unless another was chosen, or they or the face are gone, meanwhile.
             done = self.conn.execute(

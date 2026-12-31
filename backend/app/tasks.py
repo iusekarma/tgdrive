@@ -1,7 +1,8 @@
 """Every task going on, in one list: the files browsers are uploading, the
 server's downloads from links and torrents, rewriting old chunks, reading
 music tags, hashing files, making video previews, looking at photos to search
-them by content and downloading the model for it, and what waits to go to Telegram on its
+them by content and downloading the model for it, getting a sharper picture of
+someone, and what waits to go to Telegram on its
 own (small files for their pack, thumbnails, the database snapshot).
 
 Each queue keeps its own rules; this reads them all into one shape and
@@ -11,8 +12,8 @@ actions it takes, so the UI needn't know the rules:
     cancel   stop it (a browser upload: ask its tab to)
     pause    stop after what it is doing now, or not start; resume goes on
     resume
-    retry    start a failed or cancelled download again
-    dismiss  forget a stopped download
+    retry    start a failed or cancelled download again, or getting a picture
+    dismiss  forget one that stopped
     first    move a waiting task to the front of its line
     now      do what waits for its time (a snapshot) at once
 
@@ -164,6 +165,12 @@ class Tasks:
                                "state": "running" if d["running"] else "error", "error": d["error"],
                                "progress": _bytes(d["done"], d["total"]),
                                "actions": ["cancel"] if d["running"] else ["retry", "dismiss"]})
+        for job in self.faces.covers.jobs() if self.faces is not None else ():
+            name = self.faces.people.name_of(job.drive, job.person)
+            add(job.drive.id, {"id": f"cover:{job.person}", "kind": "cover",
+                               "name": f"Getting a sharper picture of {name or 'someone without a name'}",
+                               "state": job.state, "error": job.error,
+                               "actions": ["retry", "dismiss"] if job.state == "error" else ["cancel"]})
         if self.sheets is not None:
             for job in self.sheets.jobs():
                 if job.state not in ("queued", "working"):
@@ -264,6 +271,18 @@ class Tasks:
                 await models.cancel(ref)
             else:
                 raise TaskError(f"a model's download can't {action}")
+            return
+        if kind == "cover" and self.faces is not None:
+            job = self.faces.covers.job(ref)
+            if job is None or not visible(job.drive.id):
+                raise NotFound("no such task")
+            if action == "retry":
+                if not self.faces.covers.retry(ref):
+                    raise TaskError("that is being got already")
+            elif action in ("cancel", "dismiss"):
+                self.faces.covers.drop(ref)
+            else:
+                raise TaskError(f"a picture can't {action}")
             return
         runner = {"reformat": self.reformat, "tags": self.scanner, "dates": self.dates,
                   "hashes": self.hashes, "lengths": self.lengths, "vision": self.vision and self.vision.scanner,

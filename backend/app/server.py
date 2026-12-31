@@ -1448,9 +1448,9 @@ async def make_previews_for_faces(request: Request, drive: Drive = Depends(unloc
     return {"queued": len(ids)}
 
 
-def _person_json(p: Person, cover: str | None) -> dict:
+def _person_json(p: Person, cover: str | None, getting: bool = False) -> dict:
     return {"id": p.id, "name": p.name, "other_names": p.other_names, "hidden": p.hidden, "files": p.files, "maybe": p.maybe, "sure": p.sure,
-            "cover": cover, "chosen": p.cover is not None, "sharp": p.sharp and cover == p.cover}
+            "cover": cover, "chosen": p.cover is not None, "sharp": p.sharp and cover == p.cover, "getting": getting}
 
 
 def _shown(gallery: Gallery, drive: Drive, folder: str | None = None) -> set[str]:
@@ -1467,7 +1467,8 @@ async def list_people(order: Literal["files", "alike"] = "files", folder: str | 
     gallery left out), those in the most first: `name` (null: none given), `other_names` they are found by too,
     `hidden`, how many `files` they are in, how many more they are `maybe` in (only blurry
     faces there, from thumbnails and videos), and `cover`, the id of a face to show them by.
-    `chosen`: someone chose a face to show them by, and `sharp`: it has a larger picture too (?sharp=true).
+    `chosen`: someone chose a face to show them by, `sharp`: it has a larger picture too
+    (?sharp=true), and `getting`: that is being got now.
     `sure` is false for someone less certain: made of blurry faces mostly, and nothing was said of them.
     With `order=alike`, each is followed by whoever left looks most like them.
     With `folder`, only who is in it, at any depth, and in how many files there."""
@@ -1476,7 +1477,7 @@ async def list_people(order: Literal["files", "alike"] = "files", folder: str | 
     people = [p for p in faces.people.people(drive, among) if p.files or p.maybe or folder is None]
     if order == "alike" and faces.reader.available:
         people = await faces.people.alike(drive, people, among)
-    return {"people": [_person_json(p, covers.get(p.id))
+    return {"people": [_person_json(p, covers.get(p.id), faces.covers.getting(p.id))
                        for p in people]}
 
 
@@ -1502,19 +1503,20 @@ async def update_person(person_id: str, body: PersonUpdate, drive: Drive = Depen
         faces.people.hide(drive, person_id, body.hidden)
     if "cover" in body.model_fields_set:
         faces.people.set_cover(drive, person_id, body.cover)
+        faces.covers.drop(person_id)
     return Response(status_code=204)
 
 
 @router.put("/drives/{name}/people/{person_id}/cover")
 async def choose_cover(person_id: str, body: PersonCover, request: Request, drive: Drive = Depends(unlocked_drive),
                        faces: FaceFinder = Depends(get_faces)):
-    """Shows them by this face of theirs, and reads the photo it is in for a sharper picture of it.
+    """Shows them by this face of theirs, at once, and has the photo it is in read for a sharper picture of it.
     For one in a video, that takes `frame`, and TGDRIVE_FFMPEG (409 without it): part of the video is read.
-    `sharp`: whether there is one now. If not, the small one shows."""
+    `sharp`: whether there is one already; `getting`: whether it is being got, as a task. The small one shows until then."""
     still = functools.partial(faces.still, _server_sheets(request), drive) if body.frame else None
-    faces.people.set_cover(drive, person_id, body.face)
+    found = faces.covers.choose(drive, person_id, body.face, still)
     faces.corrected(drive)
-    return {"sharp": await faces.people.sharpen_cover(drive, person_id, still)}
+    return {"sharp": found == "sharp", "getting": found == "wanted"}
 
 
 @router.delete("/drives/{name}/people/{person_id}", status_code=204)

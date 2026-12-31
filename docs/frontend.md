@@ -839,7 +839,8 @@ The People page lists whoever is less certain (`sure: false`) in a section of th
 photos are those they are in for sure, below a row of the faces that are maybe theirs, each with ✓ and ✗
 (`MaybeStrip` in `components/maybeFaces.tsx`). A toast can undo each answer, the last first
 (`useUndo`, `POST /faces/maybe`). **Choose their picture…** (`ChoosePictureDialog`) lists their faces to show them by one. For one in a video,
-`FrameDialog` asks whether to get the frame, where the server has ffmpeg. Naming someone
+`FrameDialog` asks whether to get the frame, where the server has ffmpeg. Either closes at once: the sharper picture is a task
+(`cover`), and `usePeople` asks again every 2 seconds while someone's is on its way (`getting`). Naming someone
 by a blurry face makes that face theirs for sure (`confirmShown`).
 **Review all** (`?show=maybe`, `MaybeReview`) lists them all
 with `useFoundFaces`, to say yes or no to several, or to have the photos read in full

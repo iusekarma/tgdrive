@@ -54,6 +54,7 @@ const KINDS: Record<Task["kind"], { icon: LucideIcon; label: string; short: stri
   vision: { icon: ScanSearch, label: "Photo search", short: "Looking at photos" },
   faces: { icon: ScanFace, label: "Faces", short: "Looking for faces" },
   fullfaces: { icon: ScanFace, label: "Faces", short: "Looking for faces" },
+  cover: { icon: ScanFace, label: "Face picture", short: "Getting a sharper picture" },
   model: { icon: Download, label: "Model", short: "Downloading the model" },
   preview: { icon: Film, label: "Video preview", short: "Making a preview" },
   pack: { icon: Package, label: "Waiting to send", short: "Waiting to send" },

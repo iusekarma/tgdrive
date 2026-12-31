@@ -475,8 +475,8 @@ export type DriveFaces = DriveVision & {
 /** Someone in a drive's photos: in `files` for sure, and `maybe` in some more, with only blurry
  * faces there. `sure` false: made of blurry faces mostly, and no one said who they are. `cover` is a
  * face's id, a blurry one only if they have no other; `chosen`: someone chose it, and `sharp`: there is
- * a larger picture of it. `other_names`: what else someone with a name goes by, to find them by. */
-export type Person = { chosen: boolean; sharp: boolean; id: string; name: string | null; other_names: string[]; hidden: boolean; files: number; maybe: number; sure: boolean; cover: string | null };
+ * a larger picture of it, or one is on its way (`getting`). `other_names`: what else someone with a name goes by, to find them by. */
+export type Person = { chosen: boolean; sharp: boolean; getting: boolean; id: string; name: string | null; other_names: string[]; hidden: boolean; files: number; maybe: number; sure: boolean; cover: string | null };
 /** A face in a file. `known`: large enough to be told from others; `nobody`: someone said it is no one to know.
  * `maybe`: blurry, and so only maybe of its person; `seen`: where it was found, the photo itself or less. */
 export type FileFace = {
@@ -834,7 +834,7 @@ export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss"
 /** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line, "now" does what waits for its time. */
 export type Task = {
   id: string;
-  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "lengths" | "vision" | "faces" | "fullfaces" | "model" | "preview" | "pack" | "thumbs" | "backup"
+  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "lengths" | "vision" | "faces" | "fullfaces" | "model" | "cover" | "preview" | "pack" | "thumbs" | "backup"
     /** What this tab itself is making (runs.ts); the server doesn't know of these. */
     | "makethumbs" | "makepreviews" | "readsongs";
   /** The drive it is in; null for uploads from browsers and the server's own work. */
@@ -1138,9 +1138,9 @@ export const api = {
     request<{ likeness: Record<string, number> }>("GET", `${drivePath(drive)}/people/likeness${query({ of })}`),
   updatePerson: (drive: string, id: string, change: { name?: string | null; other_names?: string[]; hidden?: boolean; cover?: string | null }) =>
     request<void>("PATCH", `${drivePath(drive)}/people/${id}`, change),
-  /** Shows them by this face, which is theirs then. The photo it is in is read for a `sharp` picture, if it can be;
-   * a video only with `frame`, for the frame it is in. */
-  chooseCover: (drive: string, id: string, face: string, frame = false) => request<{ sharp: boolean }>("PUT", `${drivePath(drive)}/people/${id}/cover`, { face, frame }),
+  /** Shows them by this face, which is theirs then. If there is no `sharp` picture yet, the server is `getting` it
+   * from the photo it is in; from a video only with `frame`, from the frame it is in. */
+  chooseCover: (drive: string, id: string, face: string, frame = false) => request<{ sharp: boolean; getting: boolean }>("PUT", `${drivePath(drive)}/people/${id}/cover`, { face, frame }),
   /** Forgets who they are and what was said of their faces, which are grouped afresh. */
   forgetPerson: (drive: string, id: string) => request<void>("DELETE", `${drivePath(drive)}/people/${id}`),
   /** `ids` are the same person as `id`, whose name stays. */

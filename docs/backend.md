@@ -837,7 +837,7 @@ server (`vision`), as vectors of different models can't be compared.
   are what someone says of a face, `unsay()` takes it back to a maybe, `group()` what grouping makes of it, which
   never changes the former. `remove()` says a face isn't one (`not_face`): nothing lists, counts or groups it, but its
   place is kept, so looking again finds the same one and leaves it out. `restore()` takes that back. In a video, a face
-  someone said something of is also known again at another moment, by its vector. `sharpen_cover()` reads the photo a chosen cover is in, only then, and
+  someone said something of is also known again at another moment, by its vector. `sharpen_cover()` reads the photo a chosen cover is in, only then, in the background (`Covers` in `covers.py`: one job for each person, listed as a task), and
   keeps the face at up to 512 pixels in `people_covers`. For a face in a video, if asked to, `FaceFinder.still()`
   has ffmpeg get the whole frame (`ServerSheets.still()`), and looks for the face in it again. Faces are cut out into grids kept as preview sheets
   are, at level 99, so they don't add to the database.

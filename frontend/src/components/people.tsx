@@ -96,30 +96,24 @@ export function FrameDialog({ drive, person, name, face, onClose, onDone }: {
   face: FileFace;
   /** Neither, after all. */
   onClose: () => void;
-  /** It is chosen. Told what there is to say, if the frame couldn't be had. */
-  onDone: (notice: string | null) => void;
+  /** It is chosen. The frame, if asked for, comes later: a task says how that goes. */
+  onDone: () => void;
 }) {
   const refresh = useRefreshPeople(drive);
   const { busy, error, run } = useSubmit();
-  const [getting, setGetting] = useState(false);
-  const choose = (frame: boolean) => {
-    setGetting(frame);
+  const choose = (frame: boolean) =>
     void run(async () => {
-      try {
-        const { sharp } = await api.chooseCover(drive, person, face.id, frame);
-        onDone(frame && !sharp ? "The frame couldn’t be read from the video, or the face isn’t clear in it, so the small picture is used" : null);
-      } finally {
-        await refresh();
-      }
+      await api.chooseCover(drive, person, face.id, frame);
+      void refresh();
+      onDone();
     });
-  };
   return (
     <Dialog title="Get the frame from the video?" onClose={onClose}>
       <div className="flex items-center gap-4">
         <FacePicture drive={drive} id={face.id} className="h-20 w-20" />
         <p className="min-w-0 flex-1 text-pretty text-sm text-muted">
           This face is from a video’s small preview. The frame itself gives a sharper picture of {name ?? "them"}. For that, part of the video is read
-          from Telegram, which can take a minute.
+          from Telegram, in the background; the small picture shows until then.
         </p>
       </div>
       <div className="mt-4">
@@ -130,7 +124,7 @@ export function FrameDialog({ drive, person, name, face, onClose, onDone }: {
           Use the small picture
         </Button>
         <Button variant="primary" disabled={busy} onClick={() => choose(true)}>
-          {busy && getting ? "Getting the frame…" : "Get the frame"}
+          Get the frame
         </Button>
       </DialogActions>
     </Dialog>
@@ -243,6 +237,8 @@ export const usePeople = (drive: string, enabled = true, { alike = false, folder
     queryKey: alike || folder ? [...peopleKey(drive), "list", folder, alike] : peopleKey(drive),
     queryFn: () => api.people(drive, alike, folder),
     enabled,
+    // A sharper picture shows once it is there.
+    refetchInterval: (query) => (query.state.data?.people.some((p) => p.getting) ? 2000 : false),
     // The same people in the order before, while another is fetched.
     placeholderData: (before, query) => (query?.queryKey[1] === drive && (query.queryKey[3] ?? null) === folder ? before : undefined),
   });
@@ -259,12 +255,13 @@ export function FacePicture({ drive, id, maybe = false, sharp = false, title, cl
   className?: string;
 }) {
   const [failed, setFailed] = useState<string | null>(null);
+  const url = id && api.facePictureUrl(drive, id, sharp);
   // The dashes take their room from the picture, so what is put around it (selected) stays apart from them.
   return (
     <span title={title} className={`relative flex shrink-0 rounded-full ${maybe ? "border-2 border-dashed border-muted p-0.5" : ""} ${className}`}>
       <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-full bg-ink/6">
-        {id && failed !== id ? (
-          <img src={api.facePictureUrl(drive, id, sharp)} alt="" loading="lazy" draggable={false} onError={() => setFailed(id)} className="h-full w-full object-cover" />
+        {url && failed !== url ? (
+          <img src={url} alt="" loading="lazy" draggable={false} onError={() => setFailed(url)} className="h-full w-full object-cover" />
         ) : (
           <UserRound className="h-1/2 w-1/2 text-muted" aria-hidden="true" />
         )}
@@ -1037,7 +1034,7 @@ export function FilePeople({ drive, id, video, size, onLeave }: { drive: string;
           name={framing.name}
           face={framing}
           onClose={() => setFraming(null)}
-          onDone={(notice) => (setFraming(null), setError(notice))}
+          onDone={() => setFraming(null)}
         />
       )}
       {naming && first && (

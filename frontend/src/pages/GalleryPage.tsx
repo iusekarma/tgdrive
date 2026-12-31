@@ -193,6 +193,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
   const people = usePeople(drive, personId !== null);
   const person = people.data?.people.find((p) => p.id === personId);
   const refreshPeople = useRefreshPeople(drive);
+  const pictures = useWork(drive, ["cover"], String(person?.getting)).filter((t) => t.id === `cover:${personId}`);
   const maybes = useUndo();
   const folderMenu = useFolderMenu(drive, maybes.said, setNotice);
   const frames = useFrames();
@@ -676,6 +677,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                 {vision.here.missing.toLocaleString()} not searchable yet
               </button>
             )}
+            {person && !ranked && <WorkChip tasks={pictures} />}
             {(timeline || ranked) && <WorkChip tasks={work} onDetails={work[0]?.kind === "dates" ? undefined : () => setDialog("content")} />}
             {!reading && !doing("dates") && (
               undated > 0 && (
@@ -938,7 +940,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
           name={person.name}
           face={framing}
           onClose={() => setFraming(null)}
-          onDone={(notice) => (setFraming(null), setNotice(notice))}
+          onDone={() => setFraming(null)}
         />
       )}
       {person && dialog === "picture" && <ChoosePictureDialog drive={drive} person={person} onClose={() => setDialog(null)} onDone={setNotice} />}

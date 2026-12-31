@@ -154,6 +154,7 @@ export default function PeoplePage() {
   const into = [...chosen].sort((a, b) => Number(b.name !== null) - Number(a.name !== null) || Number(b.sure) - Number(a.sure) || b.files - a.files || b.maybe - a.maybe)[0];
   const rest = chosen.filter((p) => p !== into);
   const looking = here?.enabled && here.missing > 0;
+  const pictures = useWork(drive, ["cover"], String(people.data?.people.some((p) => p.getting)));
   const work = useWork(drive, ["faces", "fullfaces"], `${here?.job?.state} ${here?.full_job?.state}`);
 
   useEffect(() => {
@@ -264,6 +265,7 @@ export default function PeoplePage() {
               </Link>
             )}
             <WorkChip tasks={work} onDetails={() => setSetup(true)} />
+            <WorkChip tasks={pictures} />
             {here?.enabled && work.length === 0 && (server?.ready === false || looking) && (
               <button type="button" onClick={() => setSetup(true)} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
                 {server?.ready === false ? "The model isn’t here yet" : `${here.missing.toLocaleString()} still to look at`}

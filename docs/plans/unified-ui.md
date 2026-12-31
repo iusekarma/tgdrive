@@ -8,7 +8,7 @@ Tick steps off as they are done. Delete this file once all are, and the docs des
 - [x] 1. Shared pieces: the search box and its loader, one toast, one empty state, one page header
 - [x] 2. Uploads in the sidebar, with a page of their own
 - [x] 3. Gallery, with the minimum match for content search
-- [ ] 4. Face pictures in the background
+- [x] 4. Face pictures in the background
 - [ ] 5. The remaining pages
 
 Each step is a commit of its own.

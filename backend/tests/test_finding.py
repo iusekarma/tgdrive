@@ -20,6 +20,7 @@ except ImportError:
 
 from app.config import Config
 from app.server import create_app
+from app.storage import StorageError
 from app.transport.local import LocalTransport
 from app.vision import faces as faces_module
 from app.vision import finding, sharp
@@ -303,7 +304,8 @@ class FindingTest(unittest.TestCase):
         self.assertEqual(self.rows(there), ((1, 16, 1), 2))
         ann = self.c.post(f"{DRIVE}/faces/assign", json={"faces": [face["id"]], "name": "Ann"}).json()["person"]
         r = self.c.put(f"{DRIVE}/people/{ann}/cover", json={"face": face["id"], "frame": True})
-        self.assertEqual(r.json(), {"sharp": True})                # found again at its own moment
+        self.assertEqual(r.json(), {"sharp": False, "getting": True})
+        self.wait(lambda: self.c.get(f"{DRIVE}/people").json()["people"][0]["sharp"], 30)   # found again at its own moment
 
     def test_larger_frames_of_a_preview_made_here(self):
         """All that are looked at are made, however few levels are asked for."""
@@ -739,7 +741,8 @@ class FindingTest(unittest.TestCase):
         self.assertEqual([(f["file"], f["maybe"], f["seen"]) for f in found(maybe=True)["faces"]], [(red[2], True, "thumbnail")])
         sure = next(f for f in found()["faces"] if not f["maybe"])
         r = self.c.put(f"{DRIVE}/people/{who['id']}/cover", json={"face": sure["id"]})
-        self.assertEqual((r.status_code, r.json()), (200, {"sharp": True}))
+        self.assertEqual((r.status_code, r.json()), (200, {"sharp": False, "getting": True}))
+        self.wait(lambda: not self.c.get(f"{DRIVE}/people").json()["people"][0]["getting"])
         [now] = self.c.get(f"{DRIVE}/people").json()["people"]
         self.assertEqual((now["cover"], now["chosen"], now["sharp"]), (sure["id"], True, True))
         self.assertEqual(self.c.get(f"{DRIVE}/faces/{sure['id']}/picture?sharp=true").headers["content-type"], "image/webp")
@@ -767,15 +770,73 @@ class FindingTest(unittest.TestCase):
         ann = self.c.post(f"{DRIVE}/faces/assign", json={"faces": [late], "name": "Ann"}).json()["person"]
         choose = lambda **more: self.c.put(f"{DRIVE}/people/{ann}/cover", json={"face": late, **more})
         shown = lambda: Image.open(io.BytesIO(self.c.get(f"{DRIVE}/faces/{late}/picture?sharp=true").content)).convert("RGB")
-        self.assertEqual((choose().json(), shown().width), ({"sharp": False}, CUT))     # not asked for
+        tasks = lambda: [t for t in self.c.get("/api/tasks").json()["tasks"] if t["kind"] == "cover"]
+        act = lambda action: self.c.post("/api/tasks/action", json={"id": f"cover:{ann}", "action": action}).status_code
+        none, getting = {"sharp": False, "getting": False}, {"sharp": False, "getting": True}
+        self.assertEqual((choose().json(), shown().width, tasks()), (none, CUT, []))      # not asked for
         with mock.patch.object(self, "see", lambda data, small: []):                    # the face isn't in that frame
-            self.assertEqual(choose(frame=True).json(), {"sharp": False})
-        self.assertEqual(choose(frame=True).json(), {"sharp": True})
+            self.assertEqual(choose(frame=True).json(), getting)
+            self.wait(lambda: tasks() and tasks()[0]["state"] == "error", 30)
+        [failed] = tasks()
+        self.assertEqual((failed["name"], failed["drive"], failed["actions"]), ("Getting a sharper picture of Ann", "main", ["retry", "dismiss"]))
+        self.assertIn("isn't clear", failed["error"])
+        self.assertEqual((shown().width, self.c.get(f"{DRIVE}/people").json()["people"][0]["getting"]), (CUT, False))
+        self.assertGreaterEqual(act("pause"), 400)
+        self.assertEqual(act("retry"), 204)
+        self.wait(lambda: not tasks(), 30)
+        self.assertEqual(choose(frame=True).json(), {"sharp": True, "getting": False})
         self.assertGreater(shown().width, CUT)
         self.assertGreater(shown().getpixel((50, 50))[2], 200)                          # from its own moment
-        self.assertEqual((choose().json(), shown().width), ({"sharp": False}, CUT))     # back to the small one
+        self.assertEqual((choose().json(), shown().width), (none, CUT))                 # back to the small one
         with mock.patch.object(self.c.app.state, "server_sheets", None):
             self.assertEqual(choose(frame=True).status_code, 409)
+
+    def test_getting_a_sharper_picture_of_someone(self):
+        """In the background, one for each person: whichever face was chosen last."""
+        one, two = self.upload("1.png", picture("red", noise=True)), self.upload("2.png", picture("green", noise=True))
+        self.turn_on()
+        red, green = (self.c.get(f"{DRIVE}/files/{i}/faces").json()["faces"][0]["id"] for i in (one, two))
+        ann = self.c.post(f"{DRIVE}/faces/assign", json={"faces": [red, green], "name": "Ann"}).json()["person"]
+        choose = lambda f: self.c.put(f"{DRIVE}/people/{ann}/cover", json={"face": f})
+        who = lambda: next((p["cover"], p["sharp"], p["getting"]) for p in self.c.get(f"{DRIVE}/people").json()["people"] if p["id"] == ann)
+        tasks = lambda: [(t["id"], t["state"], t["actions"]) for t in self.c.get("/api/tasks").json()["tasks"] if t["kind"] == "cover"]
+        act = lambda action: self.c.post("/api/tasks/action", json={"id": f"cover:{ann}", "action": action}).status_code
+        store = self.c.app.state.store
+        download, slow, bad = store.download, set(), set()
+
+        async def reading(drive, node_id, *more):
+            import asyncio
+            if node_id in slow:
+                await asyncio.sleep(60)
+            if node_id in bad:
+                raise StorageError("no")
+            async for piece in download(drive, node_id, *more):
+                yield piece
+        with mock.patch.object(store, "download", reading):
+            slow.add(one)
+            self.assertEqual(choose(red).json(), {"sharp": False, "getting": True})
+            self.assertEqual(who(), (red, False, True))                           # chosen already
+            self.wait(lambda: tasks() == [(f"cover:{ann}", "running", ["cancel"])])
+            choose(green)                                                         # the other isn't waited for
+            self.wait(lambda: who() == (green, True, False))
+            self.assertEqual(tasks(), [])
+            choose(red)
+            self.assertEqual((act("cancel"), tasks(), who(), act("cancel")), (204, [], (red, False, False), 404))
+            slow.clear()
+            bad.add(one)
+            choose(red)
+            self.wait(lambda: tasks() == [(f"cover:{ann}", "error", ["retry", "dismiss"])])
+            self.assertEqual(who(), (red, False, False))
+            self.assertEqual((act("dismiss"), tasks()), (204, []))
+            choose(red)
+            self.wait(lambda: tasks() and tasks()[0][1] == "error")
+            self.c.patch(f"{DRIVE}/people/{ann}", json={"cover": None})             # not shown by it any more
+            self.assertEqual(tasks(), [])
+            bad.clear()
+            slow.add(one)
+            choose(red)
+            self.assertEqual(self.c.delete(f"{DRIVE}/people/{ann}").status_code, 204)
+            self.assertEqual(tasks(), [])
 
     def test_the_full_look(self):
         """Photos with a face go first, each is fetched once, and that teaches the rest too."""

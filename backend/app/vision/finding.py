@@ -40,6 +40,7 @@ from ..storage import Conflict, Drive, NotFound, Storage, StorageError, Transpor
 from . import grouping
 from ..videosheets import PER_PART, FFmpegError, ServerSheets, frames_made, is_video, level_frames
 from .client import WorkerError
+from .covers import Covers
 from .faces import Face, FaceReader
 from .people import SAME_PERSON, Found, KnownFace, People, model_version, same_face
 from .search import NUDGE, cut_frames
@@ -105,6 +106,7 @@ class FullScanner(FaceScanner):
 class FaceFinder:
     def __init__(self, store: Storage, gallery: Gallery, reader: FaceReader, people: People):
         self.store, self.gallery, self.reader, self.people = store, gallery, reader, people
+        self.covers = Covers(people)
         self.rough = RoughScanner(self)
         self.full = FullScanner(self)
         self._nudged: dict[str, asyncio.TimerHandle] = {}
@@ -138,6 +140,7 @@ class FaceFinder:
         for timer in self._nudged.values():
             timer.cancel()
         self._nudged.clear()
+        await self.covers.stop()
         await self.rough.stop()
         await self.full.stop()
         for timer in self._group_due.values():
@@ -299,6 +302,7 @@ class FaceFinder:
             timer.cancel()
         self._waiting.pop(drive.id, None)
         self._looking.discard(drive.id)
+        self.covers.cancel(drive)
         self.rough.cancel(drive)
         self.full.cancel(drive)
         self._drop(drive.id)

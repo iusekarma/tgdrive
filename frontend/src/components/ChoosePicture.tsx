@@ -46,21 +46,21 @@ export function ChoosePictureDialog({ drive, person, onClose, onDone }: {
   const choose = (face: FoundFace) => {
     if (videos.has(face.file) && frames) return setFraming(face);
     save(async () => {
-      const { sharp } = await api.chooseCover(drive, person.id, face.id);
-      return sharp ? null : `That picture of ${whom} is as sharp as it gets: ${videos.has(face.file) ? "it is from a video preview" : "its photo couldn’t be read"}`;
+      const { sharp, getting } = await api.chooseCover(drive, person.id, face.id);
+      return sharp || getting ? null : `That picture of ${whom} is as sharp as it gets${videos.has(face.file) ? ": it is from a video preview" : ""}`;
     });
   };
 
   if (framing) {
     return (
-      <FrameDialog drive={drive} person={person.id} name={person.name} face={framing} onClose={() => setFraming(null)} onDone={(notice) => (onDone(notice), onClose())} />
+      <FrameDialog drive={drive} person={person.id} name={person.name} face={framing} onClose={() => setFraming(null)} onDone={onClose} />
     );
   }
 
   return (
     <Dialog title={`Choose a picture of ${whom}`} onClose={onClose} wide>
       <p className="text-pretty text-sm text-muted">
-        The photo you choose is read in full once, for a sharper picture{frames ? "; for a face in a video you are asked first" : ""}. A face with a “?” is {person.name ? `${person.name}’s` : "theirs"} for sure once you choose it.
+        The photo you choose is read in full once, in the background, for a sharper picture{frames ? "; for a face in a video you are asked first" : ""}. A face with a “?” is {person.name ? `${person.name}’s` : "theirs"} for sure once you choose it.
       </p>
       <ul className="-mx-2 mt-3 grid max-h-[50vh] gap-3 overflow-y-auto p-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(80px, 1fr))" }}>
         {faces.map((f) => {
@@ -100,7 +100,7 @@ export function ChoosePictureDialog({ drive, person, onClose, onDone }: {
         )}
         <Button onClick={onClose}>Cancel</Button>
         <Button variant="primary" disabled={busy || !picked} onClick={() => picked && choose(picked)}>
-          {busy ? "Getting the photo…" : "Use this picture"}
+          Use this picture
         </Button>
       </DialogActions>
     </Dialog>

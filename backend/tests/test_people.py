@@ -519,9 +519,11 @@ class PeopleTest(PeopleCase):
             self.assertGreater(got.convert("RGB").getpixel((256, 256))[2], 200)
         self.assertEqual(colour_of(await p.picture(d, one.id)), "blue")   # small everywhere else, as before
         self.assertNotIn(b"WEBP", self.store.conn.execute("SELECT picture_enc FROM people_covers").fetchone()[0])
-        # Another, in a video: there is only the small one of it.
+        # Another, in one that can't be read: there is only the small one of it.
         p.set_cover(d, ann, other.id)
-        self.assertEqual((await p.sharpen_cover(d, ann), told()), (False, [(other.id, False)]))
+        with self.assertLogs("tgdrive.vision", "WARNING"), self.assertRaises(people_module.CoverError):
+            await p.sharpen_cover(d, ann)
+        self.assertEqual(told(), [(other.id, False)])
         p.set_cover(d, ann, one.id)
         self.assertEqual(told(), [(one.id, True)])
         p.reject(d, [one.id])                                       # not theirs after all
@@ -530,8 +532,8 @@ class PeopleTest(PeopleCase):
         [bad] = self.faces(self.a)
         p.assign(d, [bad.id], ann)
         p.set_cover(d, ann, bad.id)
-        with self.assertLogs("tgdrive.vision", "WARNING"):
-            self.assertFalse(await p.sharpen_cover(d, ann))
+        with self.assertLogs("tgdrive.vision", "WARNING"), self.assertRaises(people_module.CoverError):
+            await p.sharpen_cover(d, ann)
         p.delete(d, ann)
         self.assertEqual(self.rows("people_covers"), 0)
 
