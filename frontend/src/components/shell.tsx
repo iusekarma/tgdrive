@@ -217,12 +217,14 @@ export function Topbar({ children }: { children: ReactNode }) {
 /**
  * Floats over the foot of the page: what's selected, what's running, what just
  * happened. It takes no room, so nothing moves when it comes and goes. It sits
- * above the uploads panel, whose height is shared as --uploads.
+ * above the uploads panel, or beside it where the page is wide enough for both:
+ * the panel's size is shared as --uploads and --uploads-side. Beside it, what is
+ * in the dock is laid out by the width left there.
  */
 export function Dock({ children }: { children: ReactNode }) {
   return (
     <div className="pointer-events-none sticky bottom-0 z-20 mt-auto h-0 shrink-0">
-      <div className="absolute inset-x-3 bottom-[calc(0.75rem+var(--player-over)+var(--uploads,0px))] flex flex-col items-center gap-2 transition-[bottom] duration-200 *:pointer-events-auto *:animate-rise @3xl:bottom-[calc(1.25rem+var(--player-over)+var(--uploads,0px))]">
+      <div className="absolute inset-x-3 bottom-[calc(0.75rem+var(--player-over)+var(--uploads,0px))] flex flex-col items-center gap-2 transition-[bottom] duration-200 *:pointer-events-auto *:animate-rise @3xl:bottom-[calc(1.25rem+var(--player-over)+var(--uploads,0px))] @6xl:right-[var(--uploads-side,0.75rem)] @6xl:bottom-[calc(1.25rem+var(--player-over))] @6xl:[container-type:inline-size]">
         {children}
       </div>
     </div>

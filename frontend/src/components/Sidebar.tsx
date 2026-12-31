@@ -59,7 +59,7 @@ const state = (here: boolean) => (here ? "bg-ink/9 text-ink" : "text-ink/75 hove
 type Section = "files" | "photos" | "music" | "starred" | "trash" | "settings";
 const SECTIONS: { section: Section; label: string; Icon: LucideIcon; to: (drive: string) => string }[] = [
   { section: "files", label: "Files", Icon: Files, to: driveUrl },
-  { section: "photos", label: "Photos", Icon: ImageIcon, to: photosUrl },
+  { section: "photos", label: "Gallery", Icon: ImageIcon, to: photosUrl },
   { section: "music", label: "Music", Icon: Music, to: (drive) => musicUrl(drive) },
   { section: "starred", label: "Starred", Icon: Star, to: starredUrl },
   { section: "trash", label: "Trash", Icon: Trash2, to: trashUrl },

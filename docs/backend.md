@@ -173,7 +173,7 @@ the first word, then the rest; folders before files. It returns up to
 words: people who have a name (not those hidden), by it or any other name they go by, photo albums, and the music
 library's artists, albums and songs, matched as the music search is
 (`music.search`). It is apart from `search`, so files don't wait for it, and
-doesn't count what the search would find in Photos, as that opens every name in
+doesn't count what the search would find in Gallery, as that opens every name in
 the drive again.
 
 **`fuzzy.py`**: with `fuzzy`, `search`, `Gallery.select` and the music library's
@@ -710,7 +710,7 @@ are decrypted for each search, not kept in the index.
 `Item.undated` marks a file whose date isn't when it was taken and that
 hasn't been read for one (`dated` in its details).
 
-The feed (`GET /gallery/feed?seed=`) is the gallery shuffled, for Photos'
+The feed (`GET /gallery/feed?seed=`) is the gallery shuffled, for Gallery's
 full-screen feed. Its settings (`GET`/`PUT /gallery/feed/settings`) are kept in
 `gallery_settings` beside the hidden folders, under `feed` (`_save` changes one
 key and keeps the other): `enabled`, `photos`, `videos`, `vertical_only`,
@@ -787,15 +787,16 @@ server (`vision`), as vectors of different models can't be compared.
   passing photos too (`People.looks_in`); what was found elsewhere stays.
   `check()` queues a few photos for the full look where it is off. `look_again()` puts chosen photos and
   videos at the front of either look, whatever they were looked at before. In the full one it takes a video's frames
-  afresh from ffmpeg (`ServerSheets.frames()`, up to 64 of up to 1280 pixels, its preview left alone); without
+  afresh from ffmpeg (`ServerSheets.frames()`, up to 64 of up to 1280 pixels and the one its thumbnail is of, its preview left alone); without
   ffmpeg it looks at the preview. Turning the full look off
   drops them with the rest, and so does a restart.
 - **`sharp.py`**: `SharpFrames`, which looks at larger frames of a video, sent
   by a browser making its preview (`POST`, `PUT` and `POST /drives/{name}/files/{id}/frames…`), or through
   a `Feed` where it is made here (`videosheets.py`, `livesheets.py`): 64 of up to
-  1280 pixels where faces are looked for, or 16 of 640 for searching alone, and none where new
+  1280 pixels and the frame the thumbnail is of (level `THUMBNAIL`) where faces are looked for, or 16 of 640 for searching alone, and none where new
   files wait to be asked for. They wait in memory, up to 64 MiB, are looked at one by one and dropped; what
-  was seen is stored once all were. Until then `FaceFinder` and `VisionSearch` leave the video alone. If no
+  was seen is stored once all were, with whoever only the stored thumbnail shows (blurry, and not those in the same
+  place in the larger frame of it). Until then `FaceFinder` and `VisionSearch` leave the video alone. If no
   frame comes for three minutes, there is no room, or anything fails, they look at its preview as usual. A face at
   least 80 pixels wide and 0.9 sure is clear, as one seen in a photo itself; others are blurry. (Those limits are in
   `finding.py`, as `look_again()` goes by them too.)

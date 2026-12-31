@@ -441,7 +441,7 @@ All settings go in `backend/.env` (see [backend/.env.example](backend/.env.examp
 | `TGDRIVE_REFORMAT_ON_READ` | `true` | Files uploaded before chunks were sealed in segments are rewritten in the new format, chunk by chunk, as they are read. Costs one upload per chunk read; `false` leaves them until you choose **Storage format** in a drive's settings |
 | `TGDRIVE_FFMPEG` | `auto` | Video previews (the frames shown when scrubbing a video's tile or seek bar) made on the server with ffmpeg, for any video, including those browsers can't play (HEVC, AVI, MPEG-TS...). `auto` turns it on when `ffmpeg` and `ffprobe` are installed. In Docker, set `TGDRIVE_FFMPEG=true` in the `.env` next to `compose.yaml` and rebuild, which puts ffmpeg in the image (a few hundred MB larger) |
 | `TGDRIVE_FFMPEG_AFTER_UPLOAD` | `true` | With server previews on, a new video that has no preview two minutes after its upload (no browser could make one, or it came over WebDAV; a browser still working on one is waited for) gets one from the server. One from a torrent, or a link downloaded to disk, gets its previews at once from the downloaded file, which is deleted afterwards. One streamed from a link straight to Telegram, or whose old chunks are being rewritten, gets them as it passes, without being downloaded again (MP4, MOV, MKV, WebM, AVI) |
-| `TGDRIVE_VISION` | `auto` | Searching photos and videos by what is in them, like "dog on a beach", and finding the people in them, with models that run on this server. `auto` allows it when `backend/requirements-search.txt` is installed (about 150 MB). In Docker, set `TGDRIVE_VISION=true` in the `.env` next to `compose.yaml` and rebuild. It then does nothing until it is turned on for a drive in **Photos**, where the model is chosen and downloaded (325 or 581 MB; for people 39 MB). The models' runtime reports its use to Microsoft unless told not to; tgdrive tells it not to |
+| `TGDRIVE_VISION` | `auto` | Searching photos and videos by what is in them, like "dog on a beach", and finding the people in them, with models that run on this server. `auto` allows it when `backend/requirements-search.txt` is installed (about 150 MB). In Docker, set `TGDRIVE_VISION=true` in the `.env` next to `compose.yaml` and rebuild. It then does nothing until it is turned on for a drive in **Gallery**, where the model is chosen and downloaded (325 or 581 MB; for people 39 MB). The models' runtime reports its use to Microsoft unless told not to; tgdrive tells it not to |
 | `TGDRIVE_MODEL_DIR` | `$TGDRIVE_CACHE_DIR/models` | Where its models are kept. They can be downloaded again from the web UI |
 | `TGDRIVE_VISION_THREADS` | `0` | CPU threads the model may use; `0` is half of them |
 | `TGDRIVE_DOWNLOAD_DIR` | `$TGDRIVE_CACHE_DIR/downloads` | Big files fetched from links download here at full speed while they are stored in Telegram, so a link that expires soon is needed for less time. Needs the file's size free; deleted once stored (a video, once its previews are made) |
@@ -539,10 +539,10 @@ in the folder you are in and everything below it; **Search whole drive**,
 next to the number of matches, widens it. A search of the whole drive, as from its top, also finds
 people by name (or another name you gave them, like a pet name or a handle: **Other names…** in
 their menu), photo albums, and artists, albums and songs in the music library, and leads to
-the same search in Photos. Every word you type must appear in
+the same search in Gallery. Every word you type must appear in
 the name. Names are decrypted in memory for each search, about half a second
 per 100,000 items. The **≈** button in the box turns on fuzzy search, there and in
-the Photos and Music search boxes: names with a typo's difference ("vaction") or letters left
+the Gallery and Music search boxes: names with a typo's difference ("vaction") or letters left
 out ("itbch" for "Italy Beach") match too, though numbers have to be right. The choice is
 remembered in the browser. Where a folder is picked (to move things to, for the
 music library, or to find people in) a search box finds folders anywhere in the drive.
@@ -597,8 +597,9 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · PUT · DELETE | `/api/drives/{name}/files/{id}/thumbnail` | Get, upload, or forget (to make a new one) a 320px WebP thumbnail |
 | POST | `/api/drives/{name}/files/{id}/thumbnail/failed` | A browser found that none can be made of the file: runs over many files leave it out |
 | GET | `/api/drives/{name}/files/{id}/preview` | A HEIC/HEIF image (up to 50 MB) converted to JPEG for viewing |
-| POST | `/api/drives/{name}/files/{id}/frames` | Before a browser makes a video's preview: which of its frames to send larger too, for faces and searching by content (`levels`, 0 for none; `side`, in pixels) |
+| POST | `/api/drives/{name}/files/{id}/frames` | Before a browser makes a video's preview: which of its frames to send larger too, for faces and searching by content (`levels`, 0 for none; `side`, in pixels; `thumbnail`, whether also the one its thumbnail is of) |
 | PUT | `/api/drives/{name}/files/{id}/frames/{level}/{m}?at=SECONDS` | One of them, as any image; it is looked at and never stored. After a 503 (no room) or 409 (not expected), send no more |
+| PUT | `/api/drives/{name}/files/{id}/frames/thumbnail?at=SECONDS` | The same for the frame its thumbnail is of |
 | POST | `/api/drives/{name}/files/{id}/frames/done` | All were sent: what was seen in them is kept |
 | POST | `/api/drives/{name}/sheets/claim` | A browser is still to make these new videos' preview sheets (`ids`): the server leaves them to it for three more minutes |
 | POST | `/api/drives/{name}/sheets/make` | The same as below for many videos (`ids`, `levels`, `exact`), as one group of tasks; those that failed before are left out unless `again` |

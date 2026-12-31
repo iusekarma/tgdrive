@@ -218,7 +218,7 @@ class FindingTest(unittest.TestCase):
     def test_larger_frames_of_a_video(self):
         self.turn_on()
         video = self.upload("clip.mp4", b"not really a video")
-        self.assertEqual(self.begin(video), {"levels": 3, "side": 1280})
+        self.assertEqual(self.begin(video), {"levels": 3, "side": 1280, "thumbnail": True})
         self.preview(video)   # which is left alone meanwhile
         big = (1280, 720)
         self.frame(video, 0, 0, 0.5, picture("black", big))
@@ -238,9 +238,72 @@ class FindingTest(unittest.TestCase):
         self.assertEqual(sorted(r[0] for r in conn.execute("SELECT full FROM faces")), [0, 1])
         faces = self.c.get(f"{DRIVE}/files/{video}/faces").json()["faces"]
         self.assertEqual({(f["moment"], f["seen"]) for f in faces}, {(4.0, "video"), (1.0, "video")})
-        self.assertEqual(self.begin(video), {"levels": 0, "side": 0})   # it was done
+        self.assertEqual(self.begin(video), {"levels": 0, "side": 0, "thumbnail": False})   # it was done
         self.frame(video, 0, 0, 0.5, picture("red"), 409)
         self.nothing_waits()
+
+    def test_the_thumbnail_with_larger_frames(self):
+        """Whoever only the thumbnail shows is found too, and better in the larger frame it is of."""
+        self.turn_on()
+        big = (1280, 720)
+        faces = lambda video: {(f["moment"] and round(f["moment"], 2), f["seen"]) for f in self.c.get(f"{DRIVE}/files/{video}/faces").json()["faces"]}
+
+        def look(name, pictured=None, thumbnail="green"):
+            video = self.upload(name, b"not really a video")
+            self.begin(video)
+            self.c.put(f"{DRIVE}/files/{video}/thumbnail", content=picture(thumbnail))
+            self.frame(video, 0, 0, 0.5, picture("red", big))
+            if pictured:
+                r = self.c.put(f"{DRIVE}/files/{video}/frames/thumbnail", params={"at": 3.2}, content=picture(pictured, big))
+                self.assertEqual(r.status_code, 204, r.text)
+            self.frames_done(video)
+            self.wait(lambda: self.rows(video)[0] == (1, 1, 1))
+            return video
+        full = lambda video: sorted(r[0] for r in self.c.app.state.store.conn.execute("SELECT full FROM faces WHERE node_id = ?", (video,)))
+        alone = look("alone.mp4")
+        self.assertEqual({f for f in faces(alone)}, {(0.5, "video"), (None, "thumbnail")})
+        self.assertEqual(full(alone), [0, 1])                        # the thumbnail's is blurry
+        both = look("both.mp4", "green")
+        self.assertEqual({f for f in faces(both)}, {(0.5, "video"), (3.2, "video")})
+        self.assertEqual(full(both), [1, 1])
+        self.assertEqual({f for f in faces(look("blurry.mp4", "blue"))}, {(0.5, "video"), (3.2, "video")})   # the same face, unlike itself
+        self.assertEqual({f for f in faces(look("missed.mp4", "black"))}, {(0.5, "video"), (None, "thumbnail")})
+        self.assertEqual({f for f in faces(look("same.mp4", thumbnail="red"))}, {(0.5, "video")})   # once each
+        from app.storage import TransportUnavailable
+        with mock.patch.object(self.c.app.state.store, "thumbnail", side_effect=TransportUnavailable("no")):
+            self.assertEqual({f for f in faces(look("away.mp4"))}, {(0.5, "video")})   # what the frames showed is kept
+        self.settled()
+        self.nothing_waits()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg is not installed")
+    def test_someone_only_in_the_frame_of_the_thumbnail(self):
+        """Green for two seconds, at a tenth of the way in, between two frames of the preview."""
+        self.stop()
+        self.start(ffmpeg="on")
+        self.c.post("/api/vault/unlock", json={"password": "master-pw"})
+        path = os.path.join(self.tmp.name, "clip.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:size=1280x720:rate=2:duration=39", "-f", "lavfi",
+                        "-i", "color=lime:size=1280x720:rate=2:duration=2", "-f", "lavfi", "-i", "color=red:size=1280x720:rate=2:duration=359",
+                        "-filter_complex", "concat=n=3:v=1", "-c:v", "libx264", "-preset", "ultrafast", "-g", "2", path], check=True)
+        with open(path, "rb") as f:
+            data = f.read()
+        there = self.upload("there.mp4", data)
+        self.turn_on()
+        green = lambda video: [f for f in self.c.get(f"{DRIVE}/files/{video}/faces").json()["faces"] if f["moment"] and 39 <= f["moment"] < 41]
+        with mock.patch.object(finding, "FACE_LEVELS", 1), mock.patch.object(sharp, "FACE_LEVELS", 1):
+            self.c.post(f"{DRIVE}/files/{there}/sheets/make", json={"levels": 1})
+            self.wait(lambda: (self.rows(there)[0] or (0,))[0] == 1, 40)
+            self.assertEqual((len(green(there)), self.rows(there)), (1, ((1, 16, 1), 2)))
+            self.looks.clear()
+            self.again(there, full=True)
+            self.wait(lambda: self.status()["full_job"] and self.status()["full_job"]["state"] == "done", 40)
+        self.assertEqual(self.looks.count(("green", False)), 1)
+        self.assertEqual(self.looks.count(("green", True)), 1)     # the thumbnail itself
+        [face] = green(there)
+        self.assertEqual(self.rows(there), ((1, 16, 1), 2))
+        ann = self.c.post(f"{DRIVE}/faces/assign", json={"faces": [face["id"]], "name": "Ann"}).json()["person"]
+        r = self.c.put(f"{DRIVE}/people/{ann}/cover", json={"face": face["id"], "frame": True})
+        self.assertEqual(r.json(), {"sharp": True})                # found again at its own moment
 
     def test_larger_frames_of_a_preview_made_here(self):
         """All that are looked at are made, however few levels are asked for."""
@@ -262,7 +325,7 @@ class FindingTest(unittest.TestCase):
         self.wait(lambda: self.rows(there) == ((1, 64, 1), 1), 40)
         self.assertEqual((info(there)["levels"], info(there)["w"], info(there)["h"]), (3, 240, 135))
         self.settled()
-        self.assertEqual(set(self.looks), {("red", False)})
+        self.assertEqual((self.looks.count(("red", False)), set(self.looks)), (65, {("red", False), ("red", True)}))   # the thumbnail's frame, and itself
         self.assertEqual(self.c.get(f"{DRIVE}/files/{there}/faces").json()["faces"][0]["seen"], "video")
         with Image.open(io.BytesIO(self.c.get(f"{DRIVE}/files/{there}/sheets/0/0").content)) as im:
             self.assertEqual(im.size, (4 * 240, 4 * 135))
@@ -291,7 +354,7 @@ class FindingTest(unittest.TestCase):
         self.assertEqual(set(taken), {240})
 
     def test_when_larger_frames_are_wanted(self):
-        video, none = self.upload("clip.mp4", b"not really a video"), {"levels": 0, "side": 0}
+        video, none = self.upload("clip.mp4", b"not really a video"), {"levels": 0, "side": 0, "thumbnail": False}
         self.assertEqual(self.begin(video), none)
         self.turn_on()
         self.assertEqual(self.begin(self.upload("a.png", picture("red"))), none)
@@ -461,7 +524,7 @@ class FindingTest(unittest.TestCase):
         # Moved into it.
         self.assertEqual(self.c.post(f"{DRIVE}/nodes/move", json={"ids": [new], "parent_id": day}).status_code, 204)
         self.wait(lambda: looked(new) == [True])
-        # Who is in a folder, and their photos there; one hidden from Photos shows them too.
+        # Who is in a folder, and their photos there; one hidden from Gallery shows them too.
         self.finder.group_now(next(iter(self.finder.rough.jobs.values())).drive)
         self.wait(lambda: self.status()["people"] == 1 and not self.status()["grouping"])
         people = lambda **q: [(p["files"] + p["maybe"], p["cover"] is not None) for p in self.c.get(f"{DRIVE}/people", params=q).json()["people"]]
@@ -470,7 +533,7 @@ class FindingTest(unittest.TestCase):
         empty = folder("empty")
         self.assertEqual((people(), people(folder=trip), people(folder=day), people(folder=empty)), ([(4, True)], [(4, True)], [(3, True)], []))
         self.assertEqual((theirs(within=trip), theirs(within=day), theirs(within=empty)), ({in_, deep, new_in, new}, {deep, new_in, new}, set()))
-        # The folders they are in, by their photos right in each; not those hidden from Photos.
+        # The folders they are in, by their photos right in each; not those hidden from Gallery.
         in_folders = lambda **q: {f["id"]: f["count"] for f in self.c.get(f"{DRIVE}/gallery/folders", params=q).json()["folders"]}
         theirs_in = in_folders(person=who["id"])
         self.assertEqual((set(theirs_in), sum(theirs_in.values())), ({trip, day}, 4))
@@ -631,7 +694,7 @@ class FindingTest(unittest.TestCase):
         self.looks.clear()
         self.assertEqual(self.again(video, broken, full=True), {"queued": 2, "small": 0, "paused": False})
         self.wait(lambda: self.rows(video) == ((1, 8, 1), 1), 40)
-        self.assertEqual(self.looks, [("red", False)] * 8)
+        self.assertEqual(self.looks, [("red", False)] * 9)                 # and the one a thumbnail is of
         [face] = self.c.get(f"{DRIVE}/files/{video}/faces").json()["faces"]
         self.assertEqual((face["seen"], face["maybe"]), ("video", False))
         self.assertEqual(info(), before)                                   # the preview is left alone

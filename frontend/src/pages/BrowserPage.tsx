@@ -585,11 +585,11 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     return ok;
   }
 
-  /** Hides a folder from Photos, with the folders in it, or shows it again. */
+  /** Hides a folder from Gallery, with the folders in it, or shows it again. */
   function toggleHidden(id: string, name: string) {
     const hidden = galleryHidden.data?.folders.some((f) => f.id === id) ?? false;
     void hideFolder(id, !hidden).then(
-      () => setNotice(hidden ? `${name} shows in Photos again` : `${name} is hidden from Photos, with the folders in it`),
+      () => setNotice(hidden ? `${name} shows in Gallery again` : `${name} is hidden from Gallery, with the folders in it`),
       (err) => setNotice(err instanceof Error ? err.message : "Couldn't change that."),
     );
   }
@@ -900,7 +900,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                   }}
                 >
                   {galleryHidden.data.folders.some((f) => f.id === entry.id) ? <Eye size={16} /> : <EyeOff size={16} />}
-                  {galleryHidden.data.folders.some((f) => f.id === entry.id) ? "Show in Photos" : "Hide from Photos"}
+                  {galleryHidden.data.folders.some((f) => f.id === entry.id) ? "Show in Gallery" : "Hide from Gallery"}
                 </MenuItem>
               )}
               {locations.has(entry.id) && (
@@ -998,7 +998,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   const allSelected = entries.length > 0 && chosen.length === entries.length;
   const selectAll = () => setSelected(new Set(entries.map((e) => e.id)));
   const here = crumbs.length ? crumbs[crumbs.length - 1].name : drive;
-  // The folder being looked at: starred? hidden from Photos, itself or with a folder it is in?
+  // The folder being looked at: starred? hidden from Gallery, itself or with a folder it is in?
   const hereStarred = listing.data?.starred ?? false;
   const hiddenIds = new Set(galleryHidden.data?.folders.map((f) => f.id));
   const hereHidden = parent !== null && hiddenIds.has(parent);
@@ -1208,13 +1208,13 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
                                 <p className={`${MENU_ROW} pointer-events-none text-muted`}>
                                   <EyeOff size={16} className="shrink-0" />
                                   <span className="min-w-0">
-                                    Hidden from Photos with <span className="font-medium">{hiddenWith.name}</span>
+                                    Hidden from Gallery with <span className="font-medium">{hiddenWith.name}</span>
                                   </span>
                                 </p>
                               ) : (
                                 <MenuItem onSelect={() => (close(), toggleHidden(parent, here))}>
                                   {hereHidden ? <Eye size={16} /> : <EyeOff size={16} />}
-                                  {hereHidden ? "Show in Photos" : "Hide from Photos"}
+                                  {hereHidden ? "Show in Gallery" : "Hide from Gallery"}
                                 </MenuItem>
                               ))}
                             {!allBusy && <MenuDivider />}

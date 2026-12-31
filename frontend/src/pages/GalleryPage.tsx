@@ -415,7 +415,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
     if (done) setSelected(new Set());
   }
 
-  const title = personId ? (person ? (person.name ?? "No name yet") : "Person") : albumId ? (album.data?.name ?? "Album") : page ? way.name : folderId ? (folder?.name ?? "Folder") : "Photos";
+  const title = personId ? (person ? (person.name ?? "No name yet") : "Person") : albumId ? (album.data?.name ?? "Album") : page ? way.name : folderId ? (folder?.name ?? "Folder") : "Gallery";
   const missing =
     (albumId !== null && album.error instanceof ApiError && album.error.status === 404) ||
     ((folderId !== null || personId !== null || within !== null) && gallery.error instanceof ApiError && gallery.error.status === 404);
@@ -506,7 +506,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                     </>
                   )}
                   {page && rightHere && hasInner && " right in this folder"}
-                  {folderHidden && " · hidden from Photos"}
+                  {folderHidden && " · hidden from Gallery"}
                 </span>
                 {within && (
                   <Link to={personId ? personUrl(drive, personId) : albumUrl(drive, albumId ?? "")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
@@ -559,7 +559,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
               />
             )}
             {timeline && (
-              <Menu label="Photos settings">
+              <Menu label="Gallery settings">
                 {(close) => (
                   <>
                     {vision.server && (
@@ -628,7 +628,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                     {folderId !== "root" && (
                       <MenuItem onSelect={() => (close(), void hideFolder(folderId, !folderHidden).catch((e) => setNotice(e.message)))}>
                         {folderHidden ? <Eye size={16} /> : <EyeOff size={16} />}
-                        {folderHidden ? "Show in Photos" : "Hide from Photos"}
+                        {folderHidden ? "Show in Gallery" : "Hide from Gallery"}
                       </MenuItem>
                     )}
                   </>
@@ -761,7 +761,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
 
           {foldersShown && theirFolders.data?.folders.length === 0 && !missing && (
             <Empty title="In no folder yet" Icon={Folder}>
-              {within ? `Folders in ${way.name} with photos or videos they are in for sure show up here.` : "Folders with photos or videos they are in for sure show up here, except those hidden from Photos."}
+              {within ? `Folders in ${way.name} with photos or videos they are in for sure show up here.` : "Folders with photos or videos they are in for sure show up here, except those hidden from Gallery."}
             </Empty>
           )}
           {foldersShown && personId && (
@@ -788,7 +788,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                   ? `Every word has to ${fuzzy ? "be close to one" : "be"} in the file’s name.`
                   : `Every word has to ${fuzzy ? "be close to one" : "be"} in the file’s name, in the name of a folder it is in, or in that of someone in it.`}
                 {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
-                {timeline && !starredOnly && " Folders hidden from Photos aren’t searched."}
+                {timeline && !starredOnly && " Folders hidden from Gallery aren’t searched."}
               </Empty>
             ) : starredOnly ? (
               <Empty title="Nothing starred here">
@@ -798,12 +798,12 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
               <Empty title="Nothing here">Nothing in this album is from {way.name}.</Empty>
             ) : albumId ? (
               <Empty title="This album is empty">
-                Select photos or videos in Photos or in a folder, then choose Add to album.
+                Select photos or videos in Gallery or in a folder, then choose Add to album.
               </Empty>
             ) : person?.sure && person.maybe > 0 ? (
               <Empty title="None for sure yet">Photos and videos show up here once you say which of the faces above are {person.name ?? "theirs"}.</Empty>
             ) : personId ? (
-              <Empty title="No photos or videos of them">They may be in the trash, or in a folder hidden from Photos.</Empty>
+              <Empty title="No photos or videos of them">They may be in the trash, or in a folder hidden from Gallery.</Empty>
             ) : page && rightHere && hasInner ? (
               <Empty title="None right in this folder">
                 They are in the folders inside it.
@@ -816,7 +816,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
             ) : (
               <Empty title={kind === "video" ? "No videos yet" : kind === "image" ? "No photos yet" : "No photos or videos yet"}>
                 Photos and videos uploaded anywhere in {drive} show up here, newest first, except in folders hidden from
-                Photos.
+                Gallery.
               </Empty>
             ))}
 
@@ -1282,7 +1282,7 @@ function FolderCard({ drive, folder, to = photoFolderUrl(drive, folder.id) }: { 
       />
       <span className="mt-2 flex items-center gap-1.5 text-sm font-medium">
         <span className="truncate">{folder.name}</span>
-        {folder.hidden && <EyeOff size={13} className="shrink-0 text-muted" aria-label="Hidden from Photos" />}
+        {folder.hidden && <EyeOff size={13} className="shrink-0 text-muted" aria-label="Hidden from Gallery" />}
       </span>
       <span className="block truncate text-xs text-muted" title={[drive, ...folder.path.map((c) => c.name)].join(" › ")}>
         {folder.path.length ? `${folder.path.map((c) => c.name).join(" › ")} · ` : ""}
@@ -1344,10 +1344,10 @@ function FoldersView({ drive, within }: { drive: string; within: string | null }
         {(hidden.data?.folders.length ?? 0) > 0 && (
           <section className="mt-12" aria-labelledby="hidden-folders">
             <h2 id="hidden-folders" className="text-sm font-semibold">
-              Hidden from Photos
+              Hidden from Gallery
             </h2>
             <p className="mt-1 text-sm text-muted">
-              What is in these folders, and in the folders inside them, stays out of Photos. It still shows in albums it
+              What is in these folders, and in the folders inside them, stays out of Gallery. It still shows in albums it
               was added to.
             </p>
             <ul className="mt-3 divide-y divide-line rounded-xl border border-line bg-surface">
@@ -1360,7 +1360,7 @@ function FoldersView({ drive, within }: { drive: string; within: string | null }
                   </Link>
                   <Button size="sm" onClick={() => void hideFolder(f.id, false).catch((e) => setError(e.message))}>
                     <Eye size={14} aria-hidden="true" />
-                    Show in Photos
+                    Show in Gallery
                   </Button>
                 </li>
               ))}
@@ -1412,11 +1412,11 @@ function AlbumsView({ drive, within }: { drive: string; within: string | null })
           <ErrorNote>{albums.error ? albums.error.message : null}</ErrorNote>
           {albums.isPending && <CardsSkeleton columns={CARDS} count={4} />}
           {albums.isSuccess && list.length === 0 && within && (
-            <Empty title="No albums here">Albums with photos or videos from {way.name} show up here. Select some in Photos, then choose Add to album.</Empty>
+            <Empty title="No albums here">Albums with photos or videos from {way.name} show up here. Select some in Gallery, then choose Add to album.</Empty>
           )}
           {albums.isSuccess && list.length === 0 && !within && (
             <Empty title="No albums yet">
-              Make one here, or select photos and videos in Photos or in a folder and choose Add to album.
+              Make one here, or select photos and videos in Gallery or in a folder and choose Add to album.
             </Empty>
           )}
           <ul className="mt-5 grid gap-x-4 gap-y-6" style={CARDS}>

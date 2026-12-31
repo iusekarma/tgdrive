@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 
 import { api, type Entry, type FileInfo, type SheetsInfo, type SheetsJob } from "./api";
 import { isTransportStream, previewKind } from "./format";
-import { canDecodeFrames, openDecoded, whileShown, type FrameSource } from "./frames";
+import { canDecodeFrames, frameTime as thumbnailTime, openDecoded, whileShown, type FrameSource } from "./frames";
 import { nearestKeyframe, readKeyframes, type Keyframes } from "./keyframes";
 import { FrameSender } from "./sharpframes";
 
@@ -501,7 +501,18 @@ export async function makeSheets(
         if (!image || signal?.aborted) return info;
         await api.putSheet(drive, id, level, part, image);
       }
-      if (sender && level + 1 === Math.min(sender.levels, target)) void sender.done();
+      if (sender && level + 1 === Math.min(sender.levels, target)) {
+        if (sender.thumbnail) {
+          const time = thumbnailTime(duration);
+          try {
+            await frames.start([time], ...sender.size(width, height));
+            await sender.sendThumbnail(time, await frames.frame(time), width, height);
+          } catch {
+            /* the thumbnail itself is looked at in any case */
+          }
+        }
+        void sender.done();
+      }
       plan = { ...plan, levels: level + 1 };
       info = await api.putFileInfo(drive, id, { sheets: plan });
       onLevel?.(info);

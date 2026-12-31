@@ -18,6 +18,14 @@ export type FrameSource = {
   close: () => void;
 };
 
+/** Where a video's thumbnail is taken: a tenth of the way in, but at least
+ * 3 s and at most 3 min, so it's a real scene rather than a black title card
+ * or a logo. Never past halfway, for short clips. */
+export function frameTime(duration: number): number {
+  if (!Number.isFinite(duration) || duration <= 0) return 0;
+  return Math.min(Math.max(duration * 0.1, 3), 180, duration / 2);
+}
+
 /** Longest wait for one decoded frame, which may be far from its keyframe. */
 const FRAME_WAIT = 60_000;
 

@@ -38,7 +38,7 @@ pixels decides.
 - **Only suggested, never automatic.** Nothing is selected or trashed without the user, and the
   page doesn't offer "select all but one" across every group, as the exact page does.
 - **Needs content search on in the drive**, with its model downloaded. The vectors are the shortlist.
-  Without them the page says so and offers to turn it on, as Photos does.
+  Without them the page says so and offers to turn it on, as Gallery does.
 - **Looks only at what is already kept:** the 320 px thumbnail of a photo and the 240 px frames of
   a video's first preview sheet. Nothing is downloaded beyond those, and nothing new is sent to Telegram.
 - **Files with the same content hash count as one.** The exact page already deals with those, so

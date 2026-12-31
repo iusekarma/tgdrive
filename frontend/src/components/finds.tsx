@@ -77,7 +77,7 @@ const Sign = ({ children }: { children: ReactNode }) => (
 );
 
 /** People, photo albums, artists, albums and songs that a search of the whole
- * drive found, each kind on its own, and the way to the same search in Photos. */
+ * drive found, each kind on its own, and the way to the same search in Gallery. */
 export function Finds({ drive, q, fuzzy, finds }: { drive: string; q: string; fuzzy: boolean; finds: LibraryFinds }) {
   const vision = useContentSearch(drive);
   /** People and photo albums have no search of their own to go to, so all of them show here. */
@@ -113,12 +113,12 @@ export function Finds({ drive, q, fuzzy, finds }: { drive: string; q: string; fu
         </Group>
       )}
       {(finds.photos || vision.ready) && (
-        <Group title="Photos">
+        <Group title="Gallery">
           <Row wide>
             {finds.photos && (
               <Hit
                 to={`${photosUrl(drive)}?${new URLSearchParams({ q })}`}
-                name="Search in Photos"
+                name="Search in Gallery"
                 about="By name, folder or person"
                 picture={<Sign><Images size={18} aria-hidden="true" /></Sign>}
               />

@@ -6,7 +6,7 @@ photodates.py), and its picture's size in a track's `tkhd` box just after.
 Any other video, or an MP4 that doesn't say both, is given to ffprobe if the
 server has it. Songs' lengths come with their tags.
 
-The size is what tells an upright video (the feed in Photos keeps to those if
+The size is what tells an upright video (the feed in Gallery keeps to those if
 asked). One whose size couldn't be found gets `sized` set, so it isn't read
 again for it.
 """

@@ -292,10 +292,10 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
     async def test_larger_frames_of_what_passes(self):
         """They are handed over once the video is stored: see vision/sharp.py, played here by a stub."""
         class Sharp:
-            levels, fed = 3, {}
+            levels, thumbnail, fed = 3, True, {}
 
             def wanted(self, drive):
-                return self.levels, 1280
+                return self.levels, 1280, True
 
             def feed(self, drive, node_id):
                 self.now = self.fed[node_id] = []
@@ -318,7 +318,7 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         def check(nid):
             *frames, done, closed = sharp.fed.pop(nid)
             self.assertEqual((done, closed), ("done", "closed"))
-            self.assertEqual({(level, m) for level, m, _, _ in frames}, {(level, m) for level in range(2) for m in range(16)})
+            self.assertEqual({(level, m) for level, m, _, _ in frames}, {(level, m) for level in range(2) for m in range(16)} | {(-1, 0)})
             self.assertEqual({size for *_, size in frames}, {(320, 180)})   # no larger than the video
             self.assertIn((0, 4, 75.0, (320, 180)), frames)
         nid = await self.old("a.mp4", self.videos["end.mp4"])
@@ -339,7 +339,7 @@ class LiveTest(unittest.IsolatedAsyncioTestCase):
         # Too much to keep, no room for them, or not wanted: the preview alone.
         for name, patch in (("kept", mock.patch.object(livesheets, "FRAMES_KEPT", 50_000)),
                             ("room", mock.patch.object(livesheets, "FRAMES_KEPT", livesheets.MEMORY)),
-                            ("off", mock.patch.object(sharp, "wanted", lambda drive: (0, 0)))):
+                            ("off", mock.patch.object(sharp, "wanted", lambda drive: (0, 0, False)))):
             with self.subTest(name), patch:
                 nid = await self.old(f"{name}.mp4", self.videos["end.mp4"])
                 await self.rewrite()

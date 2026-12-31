@@ -33,6 +33,7 @@ export class FrameSender {
   private asked = false;
   private wanted = 0;
   private side = 0;
+  private pictured = false;
   private sending = new Set<Promise<void>>();
 
   constructor(private drive: string, private id: string) {}
@@ -42,8 +43,9 @@ export class FrameSender {
     if (this.asked) return;
     this.asked = true;
     try {
-      const { levels, side } = await api.beginFrames(this.drive, this.id);
+      const { levels, side, thumbnail } = await api.beginFrames(this.drive, this.id);
       this.side = side;
+      this.pictured = thumbnail;
       this.wanted = levels;
     } catch {
       /* none, then */
@@ -55,6 +57,11 @@ export class FrameSender {
     return this.wanted;
   }
 
+  /** Whether the frame the thumbnail is of is to be sent too. */
+  get thumbnail(): boolean {
+    return this.pictured && this.wanted > 0;
+  }
+
   /** The size to send frames of a video this large in, never larger than they are. */
   size(width: number, height: number): [number, number] {
     const scale = Math.min(1, this.side / Math.max(width, height));
@@ -63,22 +70,30 @@ export class FrameSender {
 
   /** Copies the frame at once, and resolves when there is room for another. `at`: its moment by the preview's plan. */
   async send(level: number, m: number, at: number, frame: CanvasImageSource, width: number, height: number): Promise<void> {
-    if (level >= this.wanted) return;
+    if (level < this.wanted) await this.sendTo([level, m], at, frame, width, height);
+  }
+
+  /** The same for the frame the thumbnail is of. */
+  async sendThumbnail(at: number, frame: CanvasImageSource, width: number, height: number): Promise<void> {
+    if (this.thumbnail) await this.sendTo("thumbnail", at, frame, width, height);
+  }
+
+  private async sendTo(place: [number, number] | "thumbnail", at: number, frame: CanvasImageSource, width: number, height: number): Promise<void> {
     const canvas = document.createElement("canvas");
     [canvas.width, canvas.height] = this.size(width, height);
     const ctx = canvas.getContext("2d");
     if (!ctx) return void (this.wanted = 0);
     ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-    const job: Promise<void> = this.put(canvas, level, m, at).finally(() => this.sending.delete(job));
+    const job: Promise<void> = this.put(canvas, place, at).finally(() => this.sending.delete(job));
     this.sending.add(job);
     if (this.sending.size >= AT_ONCE) await Promise.race(this.sending);
   }
 
-  private async put(canvas: HTMLCanvasElement, level: number, m: number, at: number): Promise<void> {
+  private async put(canvas: HTMLCanvasElement, place: [number, number] | "thumbnail", at: number): Promise<void> {
     try {
       const image = await encode(canvas);
       if (!image) throw new Error("the frame can't be written");
-      if (this.wanted > 0) await api.putFrame(this.drive, this.id, level, m, at, image, AbortSignal.timeout(SEND_WAIT));
+      if (this.wanted > 0) await api.putFrame(this.drive, this.id, place, at, image, AbortSignal.timeout(SEND_WAIT));
     } catch {
       this.wanted = 0;
     } finally {

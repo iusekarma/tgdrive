@@ -249,7 +249,7 @@ function Details({ drive, d, ffmpeg }: { drive: string; d: DriveDebug; ffmpeg: b
         )}
       </Section>
 
-      <Section title="Photos and music">
+      <Section title="Gallery and music">
         <Pairs
           rows={[
             ["search by content", photos.search_on],

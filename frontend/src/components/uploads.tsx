@@ -1048,16 +1048,21 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
 
   const [minimized, setMinimized] = useSavedFlag(MINIMIZED_KEY);
 
-  // The page's dock (its Add button, toasts) sits above this panel: its height is shared as --uploads.
+  // The page's dock (its Add button, toasts) sits above this panel, or beside it on wide pages:
+  // the room it takes is shared as --uploads, from below, and --uploads-side, from the right.
   const [panel, setPanel] = useState<HTMLElement | null>(null);
   useEffect(() => {
     if (!panel) return;
     const root = document.documentElement;
-    const observer = new ResizeObserver(() => root.style.setProperty("--uploads", `${panel.offsetHeight + 8}px`));
+    const observer = new ResizeObserver(() => {
+      root.style.setProperty("--uploads", `${panel.offsetHeight + 8}px`);
+      root.style.setProperty("--uploads-side", `calc(${panel.offsetWidth}px + 2.25rem)`);
+    });
     observer.observe(panel);
     return () => {
       observer.disconnect();
       root.style.removeProperty("--uploads");
+      root.style.removeProperty("--uploads-side");
     };
   }, [panel]);
 

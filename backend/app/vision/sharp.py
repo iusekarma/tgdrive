@@ -22,8 +22,9 @@ from typing import TYPE_CHECKING
 
 from ..gallery import media_kind
 from ..storage import Conflict, Drive
-from ..videosheets import level_frames
+from ..videosheets import THUMBNAIL, level_frames
 from .client import WorkerError
+from .faces import Face
 from .finding import FACE_LEVELS, FACE_SIDE, FaceFinder, _once_each, in_frame
 from .people import Found
 from .search import VisionSearch
@@ -52,7 +53,8 @@ class _Video:
     model: str | None
     taken: set[tuple[int, int]] = field(default_factory=set)   # level and place of each frame that came
     found: list[Found] = field(default_factory=list)
-    looked: int = 0                                            # frames that could be read for faces
+    pictured: list[Face] = field(default_factory=list)         # the faces in the frame the thumbnail is of
+    looked: int = 0                                            # frames that could be read for faces, but for that one
     vectors: list[tuple[float, "np.ndarray"]] = field(default_factory=list)
     ended: bool = False
     timer: asyncio.TimerHandle | None = None
@@ -85,7 +87,8 @@ class SharpFrames:
 
     def begin(self, drive: Drive, node_id: str) -> dict:
         """A preview of the video is about to be made: which larger frames are
-        wanted. Those of the first `levels` levels, none if 0, no larger than `side`."""
+        wanted. Those of the first `levels` levels, none if 0, no larger than `side`;
+        `thumbnail`: and the one its thumbnail is of."""
         entry = self.finder.store.stat(drive, node_id)
         old = self._videos.get(node_id)
         if old is not None:   # begun again: a tab was reloaded, say
@@ -97,17 +100,17 @@ class SharpFrames:
         if not faces and model is None:
             if old is not None:
                 self._nudge(drive)
-            return {"levels": 0, "side": 0}
+            return {"levels": 0, "side": 0, "thumbnail": False}
         video = _Video(drive, node_id, FACE_LEVELS if faces else SEARCH_LEVELS, faces, model)
         self._videos[node_id] = video
         self._wait(video)
-        return {"levels": video.levels, "side": FACE_SIDE if faces else SEARCH_SIDE}
+        return {"levels": video.levels, "side": FACE_SIDE if faces else SEARCH_SIDE, "thumbnail": faces}
 
-    def wanted(self, drive: Drive) -> tuple[int, int]:
-        """What `begin` would answer, levels and side, for a video on its way into the drive."""
+    def wanted(self, drive: Drive) -> tuple[int, int, bool]:
+        """What `begin` would answer, levels, side and thumbnail, for a video on its way into the drive."""
         if self.finder.wants_frames(drive):
-            return FACE_LEVELS, FACE_SIDE
-        return (0, 0) if self.search.wants_frames(drive) is None else (SEARCH_LEVELS, SEARCH_SIDE)
+            return FACE_LEVELS, FACE_SIDE, True
+        return (0, 0, False) if self.search.wants_frames(drive) is None else (SEARCH_LEVELS, SEARCH_SIDE, False)
 
     def feed(self, drive: Drive, node_id: str) -> Feed | None:
         """`begin`, for a preview made here; None if no frames are wanted."""
@@ -122,9 +125,10 @@ class SharpFrames:
 
     def add(self, drive: Drive, node_id: str, level: int, m: int, at: float, picture: bytes) -> bool:
         """Frame `m` of a level, `at` seconds into the video by the preview's
-        plan. False if there is no room for it: the video is given up."""
+        plan. `level` THUMBNAIL, `m` 0: the one its thumbnail is of. False if there
+        is no room for it: the video is given up."""
         video = self._video(drive, node_id)
-        if level >= video.levels or m >= level_frames(16, level):
+        if not (video.faces and m == 0 if level == THUMBNAIL else 0 <= level < video.levels and m < level_frames(16, level)):
             raise Conflict("this frame isn't wanted")
         self._wait(video)
         if (level, m) in video.taken:   # sent again
@@ -211,9 +215,12 @@ class SharpFrames:
         if video.faces:
             [faces] = await self.finder.reader.read([picture])
             if faces is not None:
-                video.looked += 1
+                if level == THUMBNAIL:
+                    video.pictured = faces
+                else:
+                    video.looked += 1
                 video.found = _once_each(video.found + [in_frame(f, at) for f in faces])
-        if video.model is not None and level < SEARCH_LEVELS:
+        if video.model is not None and 0 <= level < SEARCH_LEVELS:   # the thumbnail is added there
             vector = await self.search.vector(video.model, picture)
             if vector is not None:
                 video.vectors.append((at, vector))
@@ -223,7 +230,7 @@ class SharpFrames:
         kept = True
         if video.faces:
             if video.looked:
-                await self.finder.keep_frames(video.drive, video.node_id, video.found, video.looked)
+                await self.finder.keep_frames(video.drive, video.node_id, video.found, video.looked, video.pictured)
             else:
                 kept = False
         # It may have been given up while the faces were being stored.
@@ -248,13 +255,21 @@ class Feed:
         expected = self._sharp._videos.get(self._of.node_id) is self._of and not self._of.ended
         return self._of.levels if expected else 0
 
+    @property
+    def thumbnail(self) -> bool:
+        """Whether the frame the thumbnail is of is wanted, as level THUMBNAIL."""
+        return self.levels > 0 and self._of.faces
+
+    def _wants(self, level: int) -> bool:
+        return self.thumbnail if level == THUMBNAIL else level < self.levels
+
     async def send(self, level: int, m: int, at: float, picture: bytes) -> None:
         """As SharpFrames.add, but waits for room, which nobody else is held up by."""
         sharp = self._sharp
-        while level < self.levels and sharp._bytes >= WAITING_MAX // 2:
+        while self._wants(level) and sharp._bytes >= WAITING_MAX // 2:
             sharp._room.clear()
             await sharp._room.wait()
-        if level < self.levels:
+        if self._wants(level):
             sharp.add(self._of.drive, self._of.node_id, level, m, at, picture)
 
     def done(self) -> None:

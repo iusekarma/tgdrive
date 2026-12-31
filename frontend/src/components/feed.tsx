@@ -182,7 +182,7 @@ function Folders({ drive, title, note, folders, add, onChange }: {
   );
 }
 
-/** What the feed in Photos shows, and whether Photos offers it. `onSaved` gets the settings saved. */
+/** What the feed in Gallery shows, and whether Gallery offers it. `onSaved` gets the settings saved. */
 export function FeedSettingsDialog({ drive, settings, onClose, onSaved }: {
   drive: string;
   settings: FeedSettings;
@@ -215,8 +215,8 @@ export function FeedSettingsDialog({ drive, settings, onClose, onSaved }: {
         <p className="text-sm text-muted">
           Photos and videos one at a time, full screen, shuffled or in order: scroll or swipe for the next.
         </p>
-        <Row title="Show the feed in Photos" note="A Feed button on the timeline opens it.">
-          <Switch label="Show the feed in Photos" on={form.enabled} onChange={(enabled) => set({ enabled })} />
+        <Row title="Show the feed in Gallery" note="A Feed button on the timeline opens it.">
+          <Switch label="Show the feed in Gallery" on={form.enabled} onChange={(enabled) => set({ enabled })} />
         </Row>
 
         <div className="space-y-3 rounded-xl border border-line p-3">
@@ -264,7 +264,7 @@ export function FeedSettingsDialog({ drive, settings, onClose, onSaved }: {
         <Folders
           drive={drive}
           title="Only from these folders"
-          note="And the folders inside them. None chosen: all of the drive. Folders hidden from Photos stay out unless chosen here."
+          note="And the folders inside them. None chosen: all of the drive. Folders hidden from Gallery stay out unless chosen here."
           folders={form.include}
           add="Add"
           onChange={(include) => set({ include, exclude: form.exclude.filter((f) => !include.includes(f)) })}

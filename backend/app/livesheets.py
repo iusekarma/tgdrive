@@ -30,7 +30,7 @@ from typing import AsyncIterator, Awaitable, Callable
 from PIL import Image
 
 from .storage import Drive, Storage
-from .videosheets import (BLOCK, COLUMNS, MISSES, PER_PART, THUMB_SIDE, FFmpeg, FFmpegError, Opener, ServerSheets,
+from .videosheets import (BLOCK, COLUMNS, MISSES, PER_PART, THUMB_SIDE, THUMBNAIL, FFmpeg, FFmpegError, Opener, ServerSheets,
                           _png, _read_file, frame_place, frame_time, is_video, larger, level_frames, new_plan,
                           sheet_levels, split, thumb_time)
 
@@ -64,7 +64,7 @@ class Live:
         self.small = size <= WINDOW   # all of it is kept, and made once it is all here
         self.memory = CACHE if path else size if self.small else WINDOW + CACHE
         #: The levels whose frames are to be kept larger too, and their longest side.
-        self.larger = (0, 0)
+        self.larger = (0, 0, False)
         self.received = 0
         self._low = 0             # the first byte still kept
         self._pieces: deque[tuple[int, bytes]] = deque()
@@ -227,7 +227,7 @@ class Live:
             scale = THUMB_SIDE / max(w, h)
             thumb_size = max(1, round(w * scale)), max(1, round(h * scale))
             sheets: dict[tuple[int, int], Image.Image] = {}
-            spots = [(thumb_time(plan["span"]), -1, 0)]
+            spots = [(thumb_time(plan["span"]), THUMBNAIL, 0)]
             for level in range(plan["levels"]):
                 count = level_frames(base, level)
                 for part in range(-(-count // PER_PART)):
@@ -237,12 +237,12 @@ class Live:
             thumb: Image.Image | None = None
             held: Image.Image | None = None   # the last frame had, standing in for one that can't be
             missed = 0
-            levels, side = self.larger
+            levels, side, pictured = self.larger   # `pictured`: the thumbnail's frame is looked at too
             levels, big = min(levels, plan["levels"]), larger(width, height, side) if side else (w, h)
             frames: list[tuple[int, int, float, bytes]] = []
             kept = 0
             for at, level, m in sorted(spots):
-                size = big if 0 <= level < levels else (w, h) if level >= 0 else thumb_size
+                size = big if (pictured if level < 0 else level < levels) else (w, h) if level >= 0 else thumb_size
                 try:
                     # The first frame exactly: the keyframe before it is the black start.
                     im = await ffmpeg.frame(url, at, *size, level >= 0 and frame_place(base, level, m) == 0)
@@ -256,15 +256,15 @@ class Live:
                         raise
                     im = held
                 else:
-                    if level < 0:
-                        thumb = im
-                        continue
-                    if level < levels:
-                        im, picture = await asyncio.to_thread(split, im, w, h)
+                    if pictured if level < 0 else level < levels:
+                        im, picture = await asyncio.to_thread(split, im, *(thumb_size if level < 0 else (w, h)))
                         kept += len(picture)
                         frames.append((level, m, at, picture))
                         if kept > FRAMES_KEPT:   # some would say less than the whole preview
-                            levels, frames = 0, []
+                            levels, pictured, frames = 0, False, []
+                    if level < 0:
+                        thumb = im
+                        continue
                     missed, held = 0, im
                 self._indexing = False
                 i = m % PER_PART
@@ -375,6 +375,7 @@ class LiveSheets:
             feed = self.sheets.sharp.feed(drive, node_id)   # before the preview is there to be looked at instead
             if feed is not None:
                 try:
+                    await self._save_thumbnail(drive, node_id, made)   # it is looked at with them
                     for frame in made["frames"]:
                         await feed.send(*frame)
                     feed.done()
@@ -384,13 +385,16 @@ class LiveSheets:
         learned = {k: v for k, v in made["info"].items() if not known.get(k)}
         if learned:
             store.set_info(drive, node_id, learned)
-        if made["thumb"] is not None and not store.has_thumbnail(node_id):
-            await store.set_thumbnail(drive, node_id, _png(made["thumb"]))
+        await self._save_thumbnail(drive, node_id, made)
         for (level, part), sheet in made["sheets"].items():
             await store.set_sheet(drive, node_id, level, part, _png(sheet))
         store.set_info(drive, node_id, {"sheets": made["plan"]})
         self.sheets.on_made(drive)
         store.on_change()
+
+    async def _save_thumbnail(self, drive: Drive, node_id: str, made: dict) -> None:
+        if made["thumb"] is not None and not self.store.has_thumbnail(node_id):
+            await self.store.set_thumbnail(drive, node_id, _png(made["thumb"]))
 
     async def stop(self) -> None:
         for live in list(self._lives):

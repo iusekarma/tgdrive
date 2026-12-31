@@ -143,7 +143,7 @@ fixed over the window's foot: the uploads panel, the queue) and, below
 ## components/pageBars.tsx
 
 What says where you are, the same on every page in a drive. `Trail` is the way to
-the page in the top bar (drive › Photos › People › Anna): the steps in
+the page in the top bar (drive › Gallery › People › Anna): the steps in
 between fold into a menu, and a narrow bar has only the last, with an arrow up.
 `Breadcrumbs` (files), `Bar` (photos) and the music page give it their steps.
 The page's own title is the `<h1>` below, never repeated in the bar. `TabRow` is
@@ -153,7 +153,7 @@ under on. `ShowMenu` holds those controls where there is no room for them.
 
 Shared by them all too: `OrderMenu` (`components/SortMenu.tsx`), what a list is
 sorted by; `SelectionFrame` and `BarButton` (`components/browserBars.tsx`), the
-bar while something is selected, with `SelectionBar` in it for files, in Photos as
+bar while something is selected, with `SelectionBar` in it for files, in Gallery as
 well; and `DriveGate`, below.
 
 ## activity.ts
@@ -162,14 +162,14 @@ well; and `DriveGate`, below.
 (`noteActivity`). `api.ts` then marks its requests `X-Tgdrive-Automatic`, so a tab
 left open doesn't put off the server's idle lock.
 
-## Links between Files, Photos and Music
+## Links between Files, Gallery and Music
 
 - A song in Files that is in the music library plays in the player, and the songs
   after it in the list follow (`playFile`); any other audio opens in the viewer. Its menu has Play
   next, Add to queue, Go to album, Go to its artists (`SongFileItems` in `music/files.tsx`)
   and Open in viewer. `useSongsAmong` asks which files are songs (`POST /music/songs/among`).
 - A song's Details link its artists, album and genres to the music pages.
-- A folder with photos or videos right in it has **View in Photos** (`PhotosMenuItem`).
+- A folder with photos or videos right in it has **View in Gallery** (`PhotosMenuItem`).
 
 ## components/work.tsx
 
@@ -183,7 +183,7 @@ What the server is working on, shown the same way everywhere. The shell asks for
   what is being done for that page and how far it is. It opens to each task's row,
   its buttons, the page's dialog about it (`onDetails`) and the Tasks page.
   `useWork(drive, kinds, known)` picks a page's tasks: rewriting in Files, dates,
-  the look for searching by content and its model in Photos, faces in People, tags in
+  the look for searching by content and its model in Gallery, faces in People, tags in
   Music, hashes in Duplicates. It has the page's own query about the job asked
   again when the task changes, and the other way round.
 - `TaskGroupRow`, on the Tasks page: tasks started together (`grouped`), folded to one line
@@ -405,7 +405,7 @@ frame (`preload="metadata"`), a comic or PDF only its index and first page (whic
 `api.fileUrlAhead`), audio only its tags, whose song details (title, artist, album...) are
 saved at the same time. **Read details of N songs** does the same for a folder's songs that
 have none saved (`readSongDetails()`), found with one `POST /files/info`. The folder's **⋯** menu does either for everything
-under it, subfolders included, from `GET /tree`; inside a folder it also hides it from Photos or shows it again, or says which folder it is in hides it. Audio found to have no cover art is
+under it, subfolders included, from `GET /tree`; inside a folder it also hides it from Gallery or shows it again, or says which folder it is in hides it. Audio found to have no cover art is
 remembered for as long as the tab is open (`hasNoCover()`), and marked on the server like any other file none can be made of: an
 image the server can't read, a video its ffmpeg or this browser's player can't show, a damaged or locked PDF or comic. One that couldn't be fetched, or took too long, isn't marked. Those marked
 (`thumb_failed`, and `sheet_failed` for previews) are left out too, unless the dialog that then opens first (`MakeDialog`) is told to include them; their own menu can also try again. The run is kept in `runs.ts`, not in the page, so it goes on when the folder is
@@ -485,7 +485,7 @@ card here is a new entry, and Back returns here.
 ## pages/SettingsPage.tsx
 
 `/d/:drive/settings`, **Settings** under the drive in the sidebar and in its menu:
-everything that can be set for a drive, in sections (Photos, Music, Files, Drive).
+everything that can be set for a drive, in sections (Gallery, Music, Files, Drive).
 Each `Setting` says how it is now and has the button that changes it, which opens
 the same dialog as the page it is about (`FacesDialog`, `ContentSearchDialog`,
 `LibraryDialog`, …), or goes there. It reads the same queries as those pages, so
@@ -560,12 +560,12 @@ The drive's photos and videos (`/d/:drive/photos`), the folders they are
 in (`/photos/folders`) and one folder (`/photos/folders/:folderId`, `root`
 for the top of the drive), its albums (`/photos/albums`) and one album
 (`/photos/albums/:albumId`), from `GET /gallery`, `/gallery/folders` and
-`/albums`. The timeline leaves out folders hidden from Photos.
+`/albums`. The timeline leaves out folders hidden from Gallery.
 
 A folder is a place of its own: on its page the tabs lead to the folder's photos, people
 (`/photos/folders/:folderId/people`), folders (`/folders`) and albums (`/albums`, and `/albums/:albumId`), not the
 drive's (`Tabs` and `useFolderWay` in `components/galleryBars.tsx`). It shows what is in it at any depth, or, with **This
-folder only** (remembered), just what is right in it. On a person's page the tabs are Photos, Faces, People and Folders, and
+folder only** (remembered), just what is right in it. On a person's page the tabs are Gallery, Faces, People and Folders, and
 stay with them. `root`, the top of the drive, has the drive's tabs.
 
 The Folders page
@@ -652,13 +652,13 @@ The file browser for one drive and folder.
   whole drive (`?in=drive`), until the search is cleared or another folder
   opened. `/` focuses the box. A search of the whole drive also shows, above the
   files, the people, photo albums, artists, albums and songs it finds, and the
-  way to the same search in Photos (`Finds` in `components/finds.tsx`): a few of
-  each, then all of them, in Music for music. Photos and Music offer that search with
+  way to the same search in Gallery (`Finds` in `components/finds.tsx`): a few of
+  each, then all of them, in Music for music. Gallery and Music offer that search with
   what was typed (`SearchAll`); pages without a search box (People, Duplicate files,
   Trash, Settings) have a button to it in the top bar (`SearchDrive`, which sends
   `{search: true}` as the location's state). The ≈ button in `SearchBox` turns on fuzzy search
   (`fuzzy=true`; matching is the server's, see `fuzzy.py`), one choice for the
-  file, Photos and Music boxes, kept in `localStorage` (`tgdrive.fuzzySearch`, `useFuzzySearch`).
+  file, Gallery and Music boxes, kept in `localStorage` (`tgdrive.fuzzySearch`, `useFuzzySearch`).
 - **Starred** (`/d/:drive/starred`, `<BrowserPage starred />`): what is
   starred anywhere in the drive stands in for the folder, as search results
   do (`gathered`), each with its folder path, in the order starred unless a
@@ -700,7 +700,7 @@ The file browser for one drive and folder.
   when it is starred (`starred` from `GET /nodes`).
 - **Details**: each item's menu has **Details**, which opens
   `DetailsDialog`. Each folder in its **Location** is a link, in the viewer
-  and in Photos too; the item is highlighted there (`show` in the
+  and in Gallery too; the item is highlighted there (`show` in the
   navigation's state). On wide screens the panel button in the top bar
   shows `DetailsPanel` (remembered in `localStorage`): the one selected item,
   totals for several, or the folder when nothing is selected. When any
@@ -758,11 +758,11 @@ whose shape isn't known yet sends it once its metadata loads. Down the side:
 star, sound, add to album, open in the viewer, trash (with Undo), and Show in
 folder, Download and Delete permanently. Keys: arrows, `j`/`k`, space, `m`,
 `s`, Delete, Esc. `components/feed.tsx` is the settings dialog, opened from the
-feed, the Photos menu and Settings. With the feed on, the timeline has a Feed button.
-`?folder=ID` is one folder's feed: a folder in Photos has the button too, and
+feed, the Gallery menu and Settings. With the feed on, the timeline has a Feed button.
+`?folder=ID` is one folder's feed: a folder in Gallery has the button too, and
 "Open in feed" (`FeedMenuItem`) is in the folder's menu there and in Files, in a row's menu in Files, and in
 an unlocked drive's menu on the Drives page. `?starred=true` is what is starred:
-the Feed button on Starred, and in Photos with only starred showing.
+the Feed button on Starred, and in Gallery with only starred showing.
 Close goes back to wherever it was opened from.
 
 ## pages/PersonFacesPage.tsx
@@ -776,7 +776,7 @@ The Faces tab of a person (`/photos/people/:personId/faces`, and in a folder
 Everyone found in a drive's photos, sorted by most photos, name, or similar
 faces (`GET /people?order=alike`: groups that may be one person end up side by
 side); the choice is remembered in the browser. **People here** in a folder's
-menu in Files, or the People tab of a folder in Photos, opens it for that folder and those in it
+menu in Files, or the People tab of a folder in Gallery, opens it for that folder and those in it
 (`/photos/folders/:folderId/people`, and `/:personId` for their photos there). Anyone without a name can be
 given one there. Several can be selected, as photos are, and given one name or
 merged into someone there is (**Same person…**). `?show=named` leaves out those without a name. With
@@ -937,7 +937,7 @@ unlocked drives, then **Lock tgdrive** and the settings (appearance, master
 password) at the foot. It collapses to a rail of icons (`tgdrive.rail`). Folders load
 lazily (`["nodes", drive, id]`, only when expanded), sharing the cache with
 the main listing. Above its folders an open drive has its parts: **Files** (the
-top of the drive), **Photos**, **Music**, **Starred**, **Trash** and **Settings**; the rail shows
+top of the drive), **Gallery**, **Music**, **Starred**, **Trash** and **Settings**; the rail shows
 their icons under the drive the page is in. That drive is open while the page is in
 it, unless closed by hand. Other drives, and folders, open only by their arrows,
 which is remembered in the browser (`tgdrive.expanded`: drive names and folder

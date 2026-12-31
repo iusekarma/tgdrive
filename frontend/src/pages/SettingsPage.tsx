@@ -179,7 +179,7 @@ export default function SettingsPage() {
             <ErrorNote>{error ?? failed?.message}</ErrorNote>
           </div>
 
-          <Section title="Photos">
+          <Section title="Gallery">
             <Setting
               Icon={ScanFace}
               title="Find people"
@@ -228,7 +228,7 @@ export default function SettingsPage() {
             <Setting
               Icon={EyeOff}
               title="Hidden folders"
-              state={hidden.data && (hiddenCount > 0 ? `${plural(hiddenCount, "folder")} kept out of Photos` : "None. A folder’s menu in Files hides it from Photos")}
+              state={hidden.data && (hiddenCount > 0 ? `${plural(hiddenCount, "folder")} kept out of Gallery` : "None. A folder’s menu in Files hides it from Gallery")}
             >
               {hiddenCount > 0 && button("See them", "Hidden folders", () => navigate(`${photoFoldersUrl(drive)}#hidden-folders`))}
             </Setting>

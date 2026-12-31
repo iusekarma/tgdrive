@@ -78,6 +78,7 @@ SHORT = 30           # videos shorter than this get 8 frames, not 16, and no mor
 MISSES = 3           # frames missed in a row, after some came, before giving up
 FIRST_LEVELS = 2     # what a video gets without being opened
 FRAMES_AT_ONCE = 3   # ffmpeg runs at once for a video read from Telegram; one read from disk gets one
+THUMBNAIL = -1       # stands for the level of the frame the thumbnail is of, where frames are looked at
 THUMB_SIDE = 320     # as thumbs.SIZE
 STILL_SIDE = 4096    # longest side of one frame taken whole (ServerSheets.still)
 
@@ -134,7 +135,7 @@ def new_plan(duration: float, width: int, height: int) -> dict:
 
 
 def thumb_time(duration: float) -> float:
-    """As frameTime in frontend/src/thumbs.ts."""
+    """As frameTime in frontend/src/frames.ts."""
     return min(max(duration * 0.1, 3), 180, duration / 2)
 
 
@@ -739,7 +740,7 @@ class ServerSheets:
         return None, (min(j.after for j in waiting) - now if waiting else None)
 
     async def still(self, drive: Drive, node_id: str, at: float | None, other: bool = False) -> bytes:
-        """The frame at `at` seconds, one of the video's sheets, or that of its thumbnail (None), as large as
+        """The frame at `at` seconds, one of the video's sheets or its thumbnail's, or that of its thumbnail (None), as large as
         it is, as a BMP. Reads only what it takes of the video. `other`: the
         keyframe instead of the frame at that very moment, or the other way
         round, for sheets that were made differently. Raises FFmpegError."""
@@ -751,7 +752,11 @@ class ServerSheets:
                 if at is None:
                     at, exact = thumb_time(duration), False
                 elif plan:
-                    at, exact = nearest_frame(plan, at)
+                    near, exact = nearest_frame(plan, at)
+                    pictured = thumb_time(duration)
+                    if abs(pictured - at) < abs(near - at):   # seen in the frame the thumbnail is of
+                        near, exact = pictured, False
+                    at = near
                 else:
                     exact = False
                 scale = min(1, STILL_SIDE / max(width, height))
@@ -760,10 +765,10 @@ class ServerSheets:
         await asyncio.to_thread(im.save, buf, "BMP")
         return buf.getvalue()
 
-    async def frames(self, drive: Drive, node_id: str, levels: int, side: int) -> AsyncIterator[tuple[float, bytes]]:
+    async def frames(self, drive: Drive, node_id: str, levels: int, side: int) -> AsyncIterator[tuple[float, bytes, bool]]:
         """The frames of the first `levels` levels the video's sheets have, or would
-        have, `side` pixels on their longest side at most: when each is, in seconds, and
-        itself as a JPEG. The sheets are left alone. Frames that can't be had are left out.
+        have, and last the one its thumbnail is of, `side` pixels on their longest side at
+        most: when each is, in seconds, itself as a JPEG, and whether it is the thumbnail's. The sheets are left alone. Frames that can't be had are left out.
         Raises FFmpegError if none can be, and whatever kept the file from being read."""
         entry = self.store.stat(drive, node_id)
         plan = self.store.info(drive, node_id).get("sheets") or {}
@@ -781,21 +786,23 @@ class ServerSheets:
 
         async with self._looks:
             with self.source.serve(entry.size, opener) as url:
-                coming_in: deque[tuple[float, asyncio.Task]] = deque()
+                coming_in: deque[tuple[float, bool, asyncio.Task]] = deque()
                 try:
                     duration, width, height = await self.ffmpeg.probe(url)
                     if not plan.get("levels"):
                         plan = new_plan(duration, width, height)
                     size, good, missed = larger(width, height, side), False, 0
-                    todo = deque((frame_time(plan, level, m), frame_place(plan["base"], level, m) == 0)
+                    todo = deque((frame_time(plan, level, m), frame_place(plan["base"], level, m) == 0, False)
                                  for level in range(min(levels, sheet_levels(plan["base"], plan["span"])))
                                  for m in range(level_frames(plan["base"], level)))
+                    # Where a browser made the sheets, it most likely took the thumbnail at its very moment too.
+                    todo.append((thumb_time(duration), plan["levels"] > 0 and not plan.get("keyframes"), True))
                     while todo or coming_in:
                         # As when sheets are made: one alone until one came, then several, used in order.
                         while todo and len(coming_in) < (FRAMES_AT_ONCE if good else 1):
-                            at, exact = todo.popleft()
-                            coming_in.append((at, asyncio.create_task(self.ffmpeg.frame(url, at, *size, exact))))
-                        at, task = coming_in[0]
+                            at, exact, of_thumbnail = todo.popleft()
+                            coming_in.append((at, of_thumbnail, asyncio.create_task(self.ffmpeg.frame(url, at, *size, exact))))
+                        at, of_thumbnail, task = coming_in[0]
                         try:
                             im = await task
                         except FFmpegError:
@@ -809,15 +816,15 @@ class ServerSheets:
                             if task.done():
                                 coming_in.popleft()
                         good, missed = True, 0
-                        yield at, await asyncio.to_thread(_jpeg, im)
+                        yield at, await asyncio.to_thread(_jpeg, im), of_thumbnail
                 except FFmpegError:
                     if unread is not None:
                         raise unread
                     raise
                 finally:
-                    for _, task in coming_in:
+                    for *_, task in coming_in:
                         task.cancel()
-                    await asyncio.gather(*(task for _, task in coming_in), return_exceptions=True)
+                    await asyncio.gather(*(task for *_, task in coming_in), return_exceptions=True)
 
     # --- working ----------------------------------------------------------
 
@@ -909,16 +916,22 @@ class ServerSheets:
             if not job.exact:
                 plan["keyframes"] = True
 
-            if not store.has_thumbnail(node_id):
+            missing = not store.has_thumbnail(node_id)
+            looked_at = feed is not None and feed.thumbnail   # its frame is wanted larger, even if it is there
+            if missing or looked_at:
                 side = THUMB_SIDE / max(plan["w"], plan["h"])
+                small = max(1, round(plan["w"] * side)), max(1, round(plan["h"] * side))
+                at = thumb_time(plan["span"])
                 try:
-                    im = await self.ffmpeg.frame(url, thumb_time(plan["span"]),
-                                                 max(1, round(plan["w"] * side)), max(1, round(plan["h"] * side)),
-                                                 job.exact)
-                    await store.set_thumbnail(drive, node_id, _png(im))
+                    im = await self.ffmpeg.frame(url, at, *(size if looked_at else small), job.exact)
+                    if looked_at:
+                        im, picture = await asyncio.to_thread(split, im, *small)
+                        await feed.send(THUMBNAIL, 0, at, picture)
+                    if missing:
+                        await store.set_thumbnail(drive, node_id, _png(im))
                 except Exception as e:
                     log.info("no thumbnail of video %s: %s", node_id, e)
-                    if isinstance(e, FFmpegError):
+                    if missing and isinstance(e, FFmpegError):
                         give_up(e, "thumb")
 
             first = plan["levels"]

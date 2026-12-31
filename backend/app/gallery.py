@@ -342,7 +342,7 @@ class Gallery:
     def hidden_folders(self, drive: Drive) -> list[dict]:
         """The hidden folders still in the drive, each with the folders it is in.
         Those in the trash, or in a folder there, are left out: nothing in them
-        shows in Photos anyway. They stay chosen, so one restored is hidden again."""
+        shows in Gallery anyway. They stay chosen, so one restored is hidden again."""
         out = []
         for folder_id in self.hidden(drive):
             try:

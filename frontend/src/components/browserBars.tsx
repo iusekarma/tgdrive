@@ -284,8 +284,8 @@ type LabelFrom = keyof typeof LABEL;
 const BAR_BUTTON =
   "inline-flex h-9 shrink-0 items-center gap-2 rounded-lg px-2.5 text-sm transition-colors hover:bg-ink/7 disabled:opacity-45 @max-sm:px-1.5";
 
-/** One thing to do with the selection. */
-export function BarButton({ Icon, label, title = label, from = "always", danger = false, onClick }: {
+/** One thing to do with the selection. A label that may be hidden is its tooltip too; one always there needn't be said twice. */
+export function BarButton({ Icon, label, from = "always", title = from === "always" ? undefined : label, danger = false, onClick }: {
   Icon: LucideIcon;
   label: string;
   title?: string;

@@ -168,7 +168,7 @@ class GalleryTest(unittest.TestCase):
         self.assertEqual(self.c.get(f"{DRIVE}/gallery/hidden").json(), {"folders": []})
 
     def test_inside_a_folder(self):
-        """All there is to a drive in Photos, of one folder: photos, folders and albums, at any depth."""
+        """All there is to a drive in Gallery, of one folder: photos, folders and albums, at any depth."""
         trip = self.c.post(f"{DRIVE}/folders", json={"name": "Trip"}).json()["id"]
         day = self.c.post(f"{DRIVE}/folders", json={"name": "Day one", "parent_id": trip}).json()["id"]
         night = self.c.post(f"{DRIVE}/folders", json={"name": "Night", "parent_id": day}).json()["id"]

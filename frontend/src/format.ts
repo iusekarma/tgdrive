@@ -78,7 +78,7 @@ export const duplicatesUrl = (drive: string, folderId?: string) =>
   `${driveUrl(drive)}/duplicates${folderId ? `?folder=${encodeURIComponent(folderId)}` : ""}`;
 export const starredUrl = (drive: string) => `${driveUrl(drive)}/starred`;
 export const photosUrl = (drive: string) => `${driveUrl(drive)}/photos`;
-// Photos has a drive's photos, people, folders and albums, and the same of one folder (`within`): what is in it, at any depth.
+// Gallery has a drive's photos, people, folders and albums, and the same of one folder (`within`): what is in it, at any depth.
 export const albumsUrl = (drive: string, within?: string | null) => `${within ? photoFolderUrl(drive, within) : photosUrl(drive)}/albums`;
 export const albumUrl = (drive: string, id: string, within?: string | null) => `${albumsUrl(drive, within)}/${id}`;
 export const photoFoldersUrl = (drive: string, within?: string | null): string => `${within ? photoFolderUrl(drive, within) : photosUrl(drive)}/folders`;

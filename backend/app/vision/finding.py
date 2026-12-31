@@ -18,7 +18,8 @@ to the jobs. Where new files wait to be asked for (People.auto), photos passing 
 are let go, except while a job is at work in the drive.
 
 Larger frames of a video, sent while its preview is made, are looked at in
-sharp.py; until that is done the video is left alone here (`coming`).
+sharp.py; until that is done the video is left alone here (`coming`). The one its
+thumbnail is of is among them, and the thumbnail itself is always looked at too.
 
 The faces found are then put together into people (grouping.py): once a job is
 done, and every so often while there are new ones.
@@ -525,16 +526,22 @@ class FaceFinder:
     async def _look_at_frames(self, sheets: ServerSheets, drive: Drive, node_id: str) -> str:
         """At larger frames of the video, got for it. If none can be, what was found before stays."""
         found: list[Found] = []
+        pictured: list[Face] = []
         looked = 0
         try:
             async with contextlib.aclosing(sheets.frames(drive, node_id, FACE_LEVELS, FACE_SIDE)) as frames:
-                async for at, picture in frames:
+                async for at, picture, of_thumbnail in frames:
                     if self.full.stopped(drive):
                         return "stopped"
                     [faces] = await self.reader.read([picture])
                     if faces is not None:
-                        looked += 1
+                        if of_thumbnail:
+                            pictured = faces
+                        else:
+                            looked += 1
                         found = _once_each(found + [in_frame(face, at) for face in faces])
+            if looked:
+                found = await self._with_thumbnail(drive, node_id, found, pictured)
         except FFmpegError as e:
             log.info("no frames of video %s to look for faces in: %s", node_id, e)
             return "failed"
@@ -560,8 +567,22 @@ class FaceFinder:
         return (self.reader.ready and self.people.enabled(drive) and self.people.auto(drive)
                 and (node_id is None or (not self._done(node_id, full=True) and self.people.looks_in(drive, node_id))))
 
-    async def keep_frames(self, drive: Drive, node_id: str, found: list[Found], frames: int) -> None:
-        """Stores the faces seen in `frames` larger frames of a video."""
+    async def _with_thumbnail(self, drive: Drive, node_id: str, found: list[Found], pictured: list[Face]) -> list[Found]:
+        """`found` in larger frames of a video, and whoever only its thumbnail shows. `pictured`:
+        the faces in the larger frame it is of, which aren't taken again from the thumbnail."""
+        thumb = await self.store.thumbnail(drive, node_id)
+        if thumb is None:
+            return found
+        [faces] = await self.reader.read([thumb], small=True)
+        return _once_each(found + [Found(f, full=False) for f in faces or [] if same_face(f, pictured) is None])
+
+    async def keep_frames(self, drive: Drive, node_id: str, found: list[Found], frames: int, pictured: list[Face]) -> None:
+        """Stores the faces seen in `frames` larger frames of a video, `pictured` in that of
+        its thumbnail, and those in the thumbnail itself."""
+        try:
+            found = await self._with_thumbnail(drive, node_id, found, pictured)
+        except (StorageError, crypto.BadKey):   # the frames are gone after this, so what they showed is kept
+            log.info("video %s is looked through for faces without its thumbnail", node_id, exc_info=True)
         await self._keep(drive, node_id, found, True, frames, pictured=True)
 
     async def _keep(self, drive: Drive, node_id: str, found: list[Found], full: bool, frames: int = 0,

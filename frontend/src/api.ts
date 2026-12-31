@@ -62,7 +62,7 @@ export type FeedEntry = GalleryEntry & { duration: number | null; width: number;
 export type FeedScope = { folder: string | null; person: string | null; starred: boolean };
 /** `byFolder`: one folder after another. It and `desc` mean nothing to a shuffle. */
 export type FeedOrder = { by: "shuffle" | "date" | "name" | "size"; desc: boolean; byFolder: boolean };
-/** What the feed in Photos shows. `max_length`: seconds, null for any; `include` none: all of the drive.
+/** What the feed in Gallery shows. `max_length`: seconds, null for any; `include` none: all of the drive.
  * `count`: how many it shows, with these. */
 export type FeedSettings = {
   enabled: boolean;
@@ -1257,11 +1257,13 @@ export const api = {
     sentToServer.uploads += 1;
   },
   /** Which frames of a video to send larger, while its preview is made: those of
-   * the first `levels` levels (0: none), at most `side` pixels; see sharpframes.ts. */
+   * the first `levels` levels (0: none), at most `side` pixels, and with `thumbnail`
+   * the one its thumbnail is of; see sharpframes.ts. */
   beginFrames: (drive: string, id: string) =>
-    request<{ levels: number; side: number }>("POST", `${drivePath(drive)}/files/${id}/frames`),
-  putFrame: async (drive: string, id: string, level: number, m: number, at: number, image: Blob, signal?: AbortSignal) => {
-    const res = await fetch(`/api${drivePath(drive)}/files/${id}/frames/${level}/${m}?at=${at}`, { method: "PUT", body: image, signal });
+    request<{ levels: number; side: number; thumbnail: boolean }>("POST", `${drivePath(drive)}/files/${id}/frames`),
+  /** `place`: its level and which it is there, or that it is the thumbnail's. */
+  putFrame: async (drive: string, id: string, place: [level: number, m: number] | "thumbnail", at: number, image: Blob, signal?: AbortSignal) => {
+    const res = await fetch(`/api${drivePath(drive)}/files/${id}/frames/${place === "thumbnail" ? place : place.join("/")}?at=${at}`, { method: "PUT", body: image, signal });
     if (!res.ok) throw new ApiError(res.status, `Frame upload failed (${res.status}).`);
     sentToServer.bytes += image.size;
     sentToServer.uploads += 1;

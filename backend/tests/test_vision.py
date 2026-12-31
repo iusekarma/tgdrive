@@ -193,7 +193,7 @@ class VisionApi(unittest.TestCase):
         """Sent while its preview is made, they are looked at instead of it."""
         self.turn_on()
         video = self.upload("clip.mp4", b"not really a video")
-        self.assertEqual(self.c.post(f"{DRIVE}/files/{video}/frames").json(), {"levels": 1, "side": 640})
+        self.assertEqual(self.c.post(f"{DRIVE}/files/{video}/frames").json(), {"levels": 1, "side": 640, "thumbnail": False})
         self.c.put(f"{DRIVE}/files/{video}/thumbnail", content=picture("green"))
         self.c.put(f"{DRIVE}/files/{video}/sheets/0/0", content=sheet(["green"] * 8))
         self.c.put(f"{DRIVE}/files/{video}/info", json={"sheets": {"base": 8, "levels": 1, "span": 16.0, "w": 64, "h": 36}})

@@ -167,7 +167,7 @@ def _shared(a: tuple[float, ...], b: tuple[float, ...]) -> float:
     return both / ((a[2] * a[3] + b[2] * b[3] - both) or 1)
 
 
-def same_face(face: KnownFace, found: Iterable[Face]) -> Face | None:
+def same_face(face: KnownFace | Face, found: Iterable[Face]) -> Face | None:
     """Which of those found in a better picture of the same thing it is, if any."""
     def fits(f: Face) -> float:
         alike = 0.0 if f.vector is None or face.vector is None else float(f.vector @ face.vector)

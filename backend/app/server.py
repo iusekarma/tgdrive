@@ -58,7 +58,7 @@ from .tasks import Tasks
 from .torrents import MAX_TORRENT_FILE, Aria2, TorrentError, Torrents, find_magnets
 from .urlimport import PasteError, UrlImports, parse_paste
 from .livesheets import LiveSheets
-from .videosheets import FIRST_LEVELS, FFmpeg, ServerSheets, clear_local
+from .videosheets import FIRST_LEVELS, THUMBNAIL, FFmpeg, ServerSheets, clear_local
 from .vision.client import Worker, WorkerError
 from .vision.faces import FaceReader
 from .vision.finding import FaceFinder
@@ -347,7 +347,7 @@ class HiddenFolders(BaseModel):
 
 
 class FeedSettings(BaseModel):
-    """The feed in Photos (see gallery.py); those left out stay as they are.
+    """The feed in Gallery (see gallery.py); those left out stay as they are.
     `max_length`: seconds a video may last at most, or null for any."""
     enabled: bool | None = None
     photos: bool | None = None
@@ -1260,7 +1260,7 @@ async def gallery_feed(seed: Annotated[int, Query(ge=0, le=2**53)] = 0, folder: 
     follow on; a new one, a new shuffle. With `folder`, only what is in that
     folder ("root": all of the drive), at any depth, hidden or not, whatever
     the settings' folders. With `person`, only what they are in, as their
-    page in Photos shows (of `folder`, with it), whatever the settings' folders.
+    page in Gallery shows (of `folder`, with it), whatever the settings' folders.
     With `starred`, only what is starred or in a starred folder, hidden or not,
     again whatever the settings' folders. With an `order` other than "shuffle",
     by "date" (`at`), "name" or "size" instead, the other way round with `desc`;
@@ -1282,11 +1282,11 @@ async def gallery_feed(seed: Annotated[int, Query(ge=0, le=2**53)] = 0, folder: 
 
 @router.get("/drives/{name}/gallery/feed/settings")
 async def gallery_feed_settings(request: Request, drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery)):
-    """Whether the feed is on (`enabled`: Photos offers it), whether it shows
+    """Whether the feed is on (`enabled`: Gallery offers it), whether it shows
     `photos` and `videos`, only upright videos (`vertical_only`), none longer
     than `max_length` seconds (null: any), only from folders in `include`
     (none: all of the drive) and never from those in `exclude`, at any depth.
-    Folders hidden from Photos stay out unless chosen in `include`. `count`:
+    Folders hidden from Gallery stay out unless chosen in `include`. `count`:
     how many it shows; `unread`: how many videos of the drive have no length
     or size read yet, which those two settings leave out until they have."""
     return _feed_settings(request, drive, gallery, gallery.feed_settings(drive))
@@ -2684,8 +2684,16 @@ async def get_sharp(request: Request) -> SharpFrames:
 async def begin_frames(node_id: str, drive: Drive = Depends(unlocked_drive), sharp: SharpFrames = Depends(get_sharp)):
     """For a browser about to make a video's preview: which of its frames to
     send larger too, to find faces and search by content with. Those of the
-    first `levels` levels (0: none), at most `side` pixels on their longest side, never enlarged."""
+    first `levels` levels (0: none), at most `side` pixels on their longest side, never enlarged;
+    with `thumbnail`, also the one the video's thumbnail is of."""
     return sharp.begin(drive, node_id)
+
+
+@router.put("/drives/{name}/files/{node_id}/frames/thumbnail", status_code=204)
+async def put_thumbnail_frame(node_id: str, request: Request, at: float = Query(ge=0, allow_inf_nan=False),
+                              drive: Drive = Depends(unlocked_drive), sharp: SharpFrames = Depends(get_sharp)):
+    """The frame the video's thumbnail is of, `at` seconds into it, as put_frame has the others."""
+    return await put_frame(node_id, THUMBNAIL, 0, request, at, drive, sharp)
 
 
 @router.put("/drives/{name}/files/{node_id}/frames/{level}/{m}", status_code=204)

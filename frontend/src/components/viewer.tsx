@@ -14,7 +14,8 @@ import { formatDate, formatSize, isConvertedImage, isTransportStream, previewKin
 import { highlightCode } from "../highlight";
 import { useSavedFlag } from "../saved";
 import { canSheet, checkOldFormat, frameAt, makeStoredSheets, sheetLevels } from "../sheets";
-import { cachedThumbnail, frameTime, hasThumbnail, loadThumbnail, useThumbnailVersion, sendFrame, sendPdfPage, sendPicture } from "../thumbs";
+import { frameTime } from "../frames";
+import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion, sendFrame, sendPdfPage, sendPicture } from "../thumbs";
 import { byName, junk, listZip, pageType, readZipEntry, zipEntryStart, type ZipEntry } from "../zip";
 import { dropWarmVideo, warmVideo } from "../player/bytes";
 import { sidecarTag } from "../player/subtitles";

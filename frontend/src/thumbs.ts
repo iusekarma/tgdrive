@@ -3,7 +3,7 @@ import { useSyncExternalStore } from "react";
 import { api, type Entry, type FileInfo } from "./api";
 import { readExif, seconds } from "./fileinfo";
 import { previewKind } from "./format";
-import { canDecodeFrames, openDecoded, whileShown } from "./frames";
+import { canDecodeFrames, frameTime, openDecoded, whileShown } from "./frames";
 import { firstPage, UndrawablePage } from "./pdf/page";
 import { forgetSheets } from "./sheets";
 import { comicPages, listZip, pageType, readZipEntry, ZipError, type ZipSource } from "./zip";
@@ -205,14 +205,6 @@ async function fromCover(source: Blob | string, size: number, signal?: AbortSign
 function captureFrame(video: HTMLVideoElement): Promise<Blob | null> {
   if (!video.videoWidth || !video.videoHeight) return Promise.resolve(null);
   return toBlob(video, video.videoWidth, video.videoHeight);
-}
-
-/** Where a video's thumbnail is taken: a tenth of the way in, but at least
- * 3 s and at most 3 min, so it's a real scene rather than a black title card
- * or a logo. Never past halfway, for short clips. */
-export function frameTime(duration: number): number {
-  if (!Number.isFinite(duration) || duration <= 0) return 0;
-  return Math.min(Math.max(duration * 0.1, 3), 180, duration / 2);
 }
 
 /** Loads media (a local copy, or a URL on this server) far enough to answer

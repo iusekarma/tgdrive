@@ -209,7 +209,7 @@ function FeedOf({ address, drive, scope }: { address: string; drive: string; sco
   const people = usePeople(drive, person !== null);
   const personName = person ? (people.data?.people.find((p) => p.id === person)?.name ?? "No name yet") : null;
   const navigate = useNavigate();
-  // Back where it was opened from: Files, a folder in Photos, the timeline.
+  // Back where it was opened from: Files, a folder in Gallery, the timeline.
   const leave = () => ((window.history.state?.idx ?? 0) > 0 ? navigate(-1) : navigate(photosUrl(drive)));
   const queryClient = useQueryClient();
   const settings = useFeedSettings(drive);
