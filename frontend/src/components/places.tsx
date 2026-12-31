@@ -16,7 +16,7 @@ import { useUndo } from "./maybeFaces";
 import { Menu, MenuDivider, MenuHeading, MenuItem } from "./menu";
 import { PageHeader } from "./pageBars";
 import { useListSearch } from "./search";
-import { Dock, Notice, Page } from "./shell";
+import { Dock, Main, Notice, Page } from "./shell";
 import { CardsSkeleton, Empty } from "./states";
 import { Button, ErrorNote } from "./ui";
 import { order, ViewControls } from "./viewControls";
@@ -265,7 +265,7 @@ export function FoldersView({ drive, within }: { drive: string; within: string |
         <Bar drive={drive} steps={[...way.steps, { name: "Folders" }]} covered={search.covered}>
           {search.box}
         </Bar>
-        <main className="px-4 pb-32 pt-6 @3xl:px-8">
+        <Main>
           <PageHeader title={within ? way.name : "Gallery"}>
             <span className="truncate">
               {folders.isPending ? "Loading…" : `${shown.length.toLocaleString()} ${shown.length === 1 ? "folder" : "folders"} ${search.q ? `matching “${search.q}”` : "with photos or videos"}`}
@@ -303,7 +303,7 @@ export function FoldersView({ drive, within }: { drive: string; within: string |
               {cards(hiddenOnes)}
             </section>
           )}
-        </main>
+        </Main>
         <Dock>
           {notice && (
             <Notice onDismiss={() => setNotice(null)}>{notice}</Notice>
@@ -337,7 +337,7 @@ export function AlbumsView({ drive, within }: { drive: string; within: string | 
         <Bar drive={drive} steps={[...way.steps, { name: "Albums" }]} covered={search.covered}>
           {search.box}
         </Bar>
-        <main className="px-4 pb-32 pt-6 @3xl:px-8">
+        <Main>
           <PageHeader
             title={within ? way.name : "Gallery"}
             actions={
@@ -395,7 +395,7 @@ export function AlbumsView({ drive, within }: { drive: string; within: string | 
               />
             ))}
           </ul>
-        </main>
+        </Main>
       </Page>
       {open === "new" && (
         <NameDialog

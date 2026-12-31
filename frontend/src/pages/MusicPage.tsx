@@ -15,10 +15,10 @@ import {
   type SongSort,
 } from "../api";
 import { SearchBox, useSearchKey } from "../components/search";
-import { CardsSkeleton, dimmed } from "../components/states";
-import { TabRow, Trail, type Step } from "../components/pageBars";
+import { dimmed, Empty } from "../components/states";
+import { PageHeader, TabRow, Trail, type Step } from "../components/pageBars";
 import { OrderMenu } from "../components/SortMenu";
-import { Page, Topbar } from "../components/shell";
+import { Main, Page, Topbar } from "../components/shell";
 import { Button, ErrorNote, ICON_BUTTON, useSubmit } from "../components/ui";
 import { Offer, useWork, WorkChip } from "../components/work";
 import { driveUrl, formatDuration } from "../format";
@@ -29,7 +29,7 @@ import { HomeView, MixView } from "../music/HomeViews";
 import { YearView } from "../music/YearView";
 import { LibraryDialog } from "../music/LibraryDialog";
 import { artistUrl, genreUrl, musicUrl } from "../music/links";
-import { AlbumTile, ArtistTile, Empty, Grid, Heading, Hero, HERO_ART, More, NameShown, PlayButtons, plural } from "../music/pieces";
+import { AlbumTile, ArtistTile, Grid, Heading, Hero, HERO_ART, LibrarySkeleton, More, NameShown, PlayButtons, plural } from "../music/pieces";
 import { Rating, StarButton } from "../music/marks";
 import { QUEUE_MAX, usePlayer } from "../music/player";
 import { SearchAll } from "../components/finds";
@@ -65,7 +65,9 @@ function AlbumsView({ drive }: { drive: string }) {
         <p className="text-sm text-muted">{albums.data && plural(albums.data.pages[0].total, "album")}</p>
         <OrderMenu value={sort} onChange={setSort} options={[["name", "Name"], ["artist", "Artist"], ["year", "Year"], ["added", "Recently added"]]} />
       </div>
-      {albums.data && list.length === 0 && <Empty>No albums yet.</Empty>}
+      {albums.isPending && <LibrarySkeleton of="covers" />}
+      <ErrorNote>{albums.error?.message}</ErrorNote>
+      {albums.data && list.length === 0 && <Empty title="No albums yet" Icon={Music} />}
       <Grid>{list.map((a) => <AlbumTile key={a.id} drive={drive} album={a} />)}</Grid>
       <More hasMore={!!albums.hasNextPage} loading={albums.isFetchingNextPage} onMore={() => void albums.fetchNextPage()} />
     </>
@@ -87,7 +89,9 @@ function ArtistsView({ drive }: { drive: string }) {
         <p className="text-sm text-muted">{artists.data && plural(artists.data.pages[0].total, "artist")}</p>
         <OrderMenu value={sort} onChange={setSort} options={[["name", "Name"], ["songs", "Most songs"], ["albums", "Most albums"]]} />
       </div>
-      {artists.data && list.length === 0 && <Empty>No artists yet.</Empty>}
+      {artists.isPending && <LibrarySkeleton of="covers" />}
+      <ErrorNote>{artists.error?.message}</ErrorNote>
+      {artists.data && list.length === 0 && <Empty title="No artists yet" Icon={Music} />}
       <Grid>{list.map((a) => <ArtistTile key={a.id} drive={drive} artist={a} />)}</Grid>
       <More hasMore={!!artists.hasNextPage} loading={artists.isFetchingNextPage} onMore={() => void artists.fetchNextPage()} />
     </>
@@ -121,7 +125,9 @@ function Songs({ drive, filter, source }: { drive: string; filter: { q?: string;
           />
         </div>
       </div>
-      {songs.data && list.length === 0 && <Empty>No songs here.</Empty>}
+      {songs.isPending && <LibrarySkeleton of="songs" />}
+      <ErrorNote>{songs.error?.message}</ErrorNote>
+      {songs.data && list.length === 0 && <Empty title="No songs here" Icon={Music} />}
       <SongList drive={drive} songs={list} source={source} />
       <More hasMore={!!songs.hasNextPage} loading={songs.isFetchingNextPage} onMore={() => void songs.fetchNextPage()} />
     </>
@@ -133,7 +139,9 @@ function GenresView({ drive }: { drive: string }) {
   const list = genres.data?.genres ?? [];
   return (
     <>
-      {genres.data && list.length === 0 && <Empty>No genres yet: none of the songs have a genre tag.</Empty>}
+      {genres.isPending && <LibrarySkeleton of="covers" />}
+      <ErrorNote>{genres.error?.message}</ErrorNote>
+      {genres.data && list.length === 0 && <Empty title="No genres yet" Icon={Music}>None of the songs have a genre tag.</Empty>}
       <Grid>
         {list.map((g) => (
           <Link key={g.name} to={genreUrl(drive, g.name)} className="group min-w-0" title={g.name}>
@@ -149,8 +157,8 @@ function GenresView({ drive }: { drive: string }) {
 
 function AlbumView({ drive, id }: { drive: string; id: string }) {
   const album = useQuery({ queryKey: ["music", drive, "album", id], queryFn: () => api.album(drive, id) });
-  if (album.error) return <Empty>{album.error.message}</Empty>;
-  if (!album.data) return <Empty>Loading…</Empty>;
+  if (album.error) return <ErrorNote>{album.error.message}</ErrorNote>;
+  if (!album.data) return <LibrarySkeleton of="one" />;
   const a = album.data;
   const discs = [...new Set(a.tracks.map((t) => t.disc ?? 1))];
   const source = `album ${a.name}`;
@@ -195,8 +203,8 @@ function AlbumView({ drive, id }: { drive: string; id: string }) {
 
 function ArtistView({ drive, id }: { drive: string; id: string }) {
   const artist = useQuery({ queryKey: ["music", drive, "artist", id], queryFn: () => api.artist(drive, id) });
-  if (artist.error) return <Empty>{artist.error.message}</Empty>;
-  if (!artist.data) return <Empty>Loading…</Empty>;
+  if (artist.error) return <ErrorNote>{artist.error.message}</ErrorNote>;
+  if (!artist.data) return <LibrarySkeleton of="one" />;
   const a = artist.data;
   const source = `artist ${a.name}`;
   return (
@@ -234,7 +242,8 @@ function GenreView({ drive, name }: { drive: string; name: string }) {
   const albums = useQuery({ queryKey: ["music", drive, "albums", "genre", name], queryFn: () => api.albums(drive, { genre: name, sort: "artist", limit: 2000 }) });
   return (
     <>
-      <h1 className="mb-6 text-3xl font-semibold tracking-tight">{name}</h1>
+      <PageHeader title={name}>Genre</PageHeader>
+      <div className="h-5" />
       {albums.data && albums.data.albums.length > 0 && (
         <>
           <Heading>Albums</Heading>
@@ -250,21 +259,20 @@ function GenreView({ drive, name }: { drive: string; name: string }) {
 function SearchResults({ drive, q, fuzzy }: { drive: string; q: string; fuzzy: boolean }) {
   const results = useQuery({ queryKey: ["music", drive, "search", q, fuzzy], queryFn: () => api.searchMusic(drive, q, fuzzy, 12), placeholderData: (prev) => prev });
   const data = results.data;
-  if (results.error) return <Empty>{results.error.message}</Empty>;
-  if (!data) return <CardsSkeleton columns={{ gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))" }} />;
+  if (results.error) return <ErrorNote>{results.error.message}</ErrorNote>;
+  if (!data) return <LibrarySkeleton of="covers" />;
   const { totals } = data;
   const none = !totals.songs && !totals.albums && !totals.artists;
   return (
     <div className={dimmed(results.isPlaceholderData)}>
-      <h1 className="truncate text-2xl font-semibold tracking-tight">Results for “{q}”</h1>
-      <div className="mb-6 mt-1 flex h-7 items-center gap-3 text-sm text-muted">
-        <p className="truncate">In Music</p>
+      <PageHeader title={`Results for “${q}”`}>
+        <span className="truncate">In Music</span>
         <SearchAll drive={drive} q={q} />
-      </div>
+      </PageHeader>
+      <div className="h-5" />
       {none && (
-        <Empty>
-          Nothing matches “{q}”.
-          {!fuzzy && " “Similar names” in the search box also finds those spelled a little differently."}
+        <Empty title={`Nothing matches “${q}”`} Icon={Music}>
+          {!fuzzy && "“Similar names” in the search box also finds those spelled a little differently."}
         </Empty>
       )}
       {data.artists.length > 0 && (
@@ -419,8 +427,8 @@ export default function MusicPage() {
   );
 
   let body: ReactNode;
-  if (overview.error) body = <Empty>{overview.error.message}</Empty>;
-  else if (!data) body = <Empty>Loading…</Empty>;
+  if (overview.error) body = <ErrorNote>{overview.error.message}</ErrorNote>;
+  else if (!data) body = <LibrarySkeleton of="covers" />;
   else if (!data.settings) body = <Setup onSetUp={() => setSetup(true)} />;
   else if (q) body = <SearchResults drive={drive} q={q} fuzzy={fuzzy} />;
   else if (detail && view === "albums") body = <AlbumView drive={drive} id={id} />;
@@ -434,20 +442,19 @@ export default function MusicPage() {
   else {
     body = (
       <>
-        <h1 className="text-2xl font-semibold tracking-tight">{tab === "home" ? "Music" : VIEWS[tab]}</h1>
-        <div className="mt-1 flex h-7 items-center gap-3 text-sm text-muted">
-          <p className="truncate">
+        <PageHeader title="Music">
+          <span className="truncate">
             {counts &&
               [plural(counts.songs, "song"), plural(counts.albums, "album"), plural(counts.artists, "artist"),
                 counts.duration ? formatDuration(counts.duration) : null].filter(Boolean).join(" · ")}
-          </p>
+          </span>
           <WorkChip tasks={work} />
-        </div>
+        </PageHeader>
         {tabs}
         <div className="h-5" />
         <ScanOffer drive={drive} overview={data} />
         {counts && counts.songs === 0 ? (
-          <Empty>No songs in the library's folders yet.</Empty>
+          <Empty title="No songs yet" Icon={Music}>Songs in the library’s folders show up here.</Empty>
         ) : (
           <>
             {tab === "home" && <HomeView drive={drive} />}
@@ -491,12 +498,12 @@ export default function MusicPage() {
           </>
         )}
       </Topbar>
-      <main className="mx-auto w-full max-w-7xl shrink-0 px-4 pb-24 pt-6 @3xl:px-8">
+      <Main>
         {/* A page within a tab, or a search, has its own title below the tabs. */}
         {(q || item) && tabs}
         {(q || item) && tabs && <div className="h-5" />}
         <NameShown value={setShown}>{body}</NameShown>
-      </main>
+      </Main>
       {setup && data && <LibraryDialog drive={drive} settings={data.settings} onClose={() => setSetup(false)} />}
     </Page>
   );

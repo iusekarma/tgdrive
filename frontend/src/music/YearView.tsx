@@ -1,16 +1,17 @@
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, Plus } from "lucide-react";
+import { ChevronLeft, ChevronRight, Music, Plus } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 
 import { api, type YourYear } from "../api";
-import { Button, ICON_BUTTON } from "../components/ui";
+import { Empty } from "../components/states";
+import { Button, ErrorNote, ICON_BUTTON } from "../components/ui";
 import { formatDuration } from "../format";
 import { SaveAsPlaylist } from "./CollectionViews";
 import { Cover } from "./Cover";
 import { Figure, useTip } from "./HistoryViews";
 import { artistNames, genreUrl, yearUrl } from "./links";
-import { AlbumTile, ArtistTile, Empty, Grid, Heading, PlayButtons, plural } from "./pieces";
+import { AlbumTile, ArtistTile, Grid, Heading, LibrarySkeleton, PlayButtons, plural } from "./pieces";
 import { usePlayer } from "./player";
 import { SongList } from "./SongList";
 
@@ -155,9 +156,9 @@ export function YearView({ drive, year }: { drive: string; year: number }) {
         </div>
       </div>
       {!y ? (
-        <Empty>{data.error ? data.error.message : "Loading…"}</Empty>
+        data.error ? <ErrorNote>{data.error.message}</ErrorNote> : <LibrarySkeleton of="songs" />
       ) : y.plays === 0 && y.seconds === 0 ? (
-        <Empty>Nothing listened to in {year}.</Empty>
+        <Empty title={`Nothing listened to in ${year}`} Icon={Music} />
       ) : (
         <>
           <div className="mb-8 grid grid-cols-2 gap-3 @xl:grid-cols-3 @4xl:grid-cols-5">

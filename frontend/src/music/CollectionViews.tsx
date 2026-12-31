@@ -1,15 +1,16 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CopyPlus, Download, Heart, ListMinus, Pencil, Play, Plus, Sparkles, Trash2, Upload } from "lucide-react";
+import { CopyPlus, Download, Heart, ListMinus, Music, Pencil, Play, Plus, Sparkles, Trash2, Upload } from "lucide-react";
 import { useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { api, type PlaylistDetail, type PlaylistImport, type QueueSummary } from "../api";
 import { MenuItem } from "../components/menu";
+import { Empty } from "../components/states";
 import { Button, Dialog, DialogActions, ErrorNote, Field, ICON_BUTTON, useSubmit } from "../components/ui";
 import { formatDate, formatDuration } from "../format";
 import { musicUrl, playlistUrl, queueUrl } from "./links";
 import { useRefreshMarks } from "./marks";
-import { AlbumTile, ArtistTile, Empty, Grid, Heading, Hero, HERO_ART, More, Mosaic, PlayButtons, plural } from "./pieces";
+import { AlbumTile, ArtistTile, Grid, Heading, Hero, HERO_ART, LibrarySkeleton, More, Mosaic, PlayButtons, plural } from "./pieces";
 import { usePlayer } from "./player";
 import { describeRules, SmartPlaylistDialog } from "./SmartDialog";
 import { SongList } from "./SongList";
@@ -115,7 +116,7 @@ export function PlaylistsView({ drive }: { drive: string }) {
     <>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-muted">{lists.data && plural(list.length, "playlist")}</p>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button size="sm" onClick={() => file.current?.click()} title="Import an M3U or M3U8 playlist">
             <Upload size={14} aria-hidden="true" />
             Import M3U
@@ -181,8 +182,8 @@ export function PlaylistView({ drive, id }: { drive: string; id: string }) {
   const navigate = useNavigate();
   const refresh = useRefreshMarks(drive);
 
-  if (playlist.error) return <Empty>{playlist.error.message}</Empty>;
-  if (!playlist.data) return <Empty>Loading…</Empty>;
+  if (playlist.error) return <ErrorNote>{playlist.error.message}</ErrorNote>;
+  if (!playlist.data) return <LibrarySkeleton of="one" />;
   const p = playlist.data;
   const isSmart = p.kind === "smart" && !!p.rules;
   const source = `playlist ${p.name}`;
@@ -240,7 +241,7 @@ export function PlaylistView({ drive, id }: { drive: string; id: string }) {
       </Hero>
       {error && <div className="mb-4"><ErrorNote>{error}</ErrorNote></div>}
       {p.tracks.length === 0 ? (
-        <Empty>{isSmart ? "No songs match its rules yet." : "No songs yet. Add some with “Add to playlist…” in a song's menu."}</Empty>
+        <Empty title={isSmart ? "No songs match its rules yet" : "No songs yet"} Icon={Music}>{!isSmart && "Add some with “Add to playlist…” in a song’s menu."}</Empty>
       ) : isSmart ? (
         <SongList drive={drive} songs={p.tracks} source={source} />
       ) : (
@@ -296,8 +297,8 @@ export function PlaylistView({ drive, id }: { drive: string; id: string }) {
 
 export function FavouritesView({ drive }: { drive: string }) {
   const starred = useQuery({ queryKey: ["music", drive, "starred"], queryFn: () => api.starred(drive) });
-  if (starred.error) return <Empty>{starred.error.message}</Empty>;
-  if (!starred.data) return <Empty>Loading…</Empty>;
+  if (starred.error) return <ErrorNote>{starred.error.message}</ErrorNote>;
+  if (!starred.data) return <LibrarySkeleton of="one" />;
   const { songs, albums, artists } = starred.data;
   const duration = songs.reduce((n, s) => n + (s.duration ?? 0), 0);
   return (
@@ -315,7 +316,7 @@ export function FavouritesView({ drive }: { drive: string }) {
         {songs.length > 0 && <PlayButtons drive={drive} source="favourites" songs={async () => songs} />}
       </Hero>
       {!songs.length && !albums.length && !artists.length && (
-        <Empty>Nothing yet. The heart on a song, album or artist adds it here.</Empty>
+        <Empty title="No favourites yet" Icon={Heart}>The heart on a song, album or artist adds it here.</Empty>
       )}
       {artists.length > 0 && (
         <>
@@ -393,7 +394,7 @@ export function QueuesView({ drive }: { drive: string }) {
         {queues.data && plural(queues.data.pages[0].total, "queue")}
         {" · "}Playing an album, playlist or search starts a new queue; starred ones are kept.
       </p>
-      {queues.data && list.length === 0 && <Empty>No queues yet: they appear here once something plays.</Empty>}
+      {queues.data && list.length === 0 && <Empty title="No queues yet" Icon={Music}>They appear here once something plays.</Empty>}
       <ol className="-mx-2">
         {list.map((q) => (
           <li key={q.id} className="group flex items-center gap-3 rounded-lg px-2 py-2 hover:bg-ink/4">
@@ -454,8 +455,8 @@ export function QueueView({ drive, id }: { drive: string; id: string }) {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  if (queue.error) return <Empty>{queue.error.message}</Empty>;
-  if (!queue.data) return <Empty>Loading…</Empty>;
+  if (queue.error) return <ErrorNote>{queue.error.message}</ErrorNote>;
+  if (!queue.data) return <LibrarySkeleton of="one" />;
   const q = queue.data;
   return (
     <>

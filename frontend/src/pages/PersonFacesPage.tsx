@@ -7,7 +7,7 @@ import { Bar, Tabs, useFolderWay } from "../components/galleryBars";
 import { useUndo } from "../components/maybeFaces";
 import { PageHeader } from "../components/pageBars";
 import { useFaces, usePeople } from "../components/people";
-import { Dock, Notice, Page } from "../components/shell";
+import { Dock, Main, Notice, Page } from "../components/shell";
 import { Button, ErrorNote } from "../components/ui";
 import { order, ViewControls } from "../components/viewControls";
 import { peopleUrl, personFacesUrl, personUrl } from "../format";
@@ -32,7 +32,7 @@ export default function PersonFacesPage() {
     <>
       <Page>
         <Bar drive={drive} steps={[...way.steps, { name: "People", to: peopleUrl(drive, folder) }, { name, to: personUrl(drive, personId, folder) }, { name: "Faces" }]} />
-        <main className="px-4 pb-32 pt-6 @3xl:px-8">
+        <Main>
           <PageHeader
             title={name}
             actions={
@@ -60,7 +60,7 @@ export default function PersonFacesPage() {
           </Tabs>
           <ErrorNote>{way.error?.message ?? people.error?.message ?? (people.isSuccess && !person ? "This person is no longer here. Their faces may be with someone else now." : null)}</ErrorNote>
           {faces.list}
-        </main>
+        </Main>
         <Dock>
           {notice && (
             <Notice onDismiss={() => setNotice(null)}>{notice}</Notice>

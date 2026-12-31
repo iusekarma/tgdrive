@@ -1,14 +1,15 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { RefreshCw, Upload } from "lucide-react";
+import { Music, RefreshCw, Upload } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 
 import { api, type Mix } from "../api";
-import { Button, ICON_BUTTON } from "../components/ui";
+import { Empty } from "../components/states";
+import { Button, ErrorNote, ICON_BUTTON } from "../components/ui";
 import { formatDuration } from "../format";
 import { mixUrl, musicUrl, queueUrl } from "./links";
 import { NamidaImportDialog } from "./NamidaImport";
-import { AlbumTile, ArtistTile, Empty, Grid, Heading, Hero, HERO_ART, Mosaic, PlayButtons, plural } from "./pieces";
+import { AlbumTile, ArtistTile, Grid, Heading, Hero, HERO_ART, LibrarySkeleton, Mosaic, PlayButtons, plural } from "./pieces";
 import { usePlayer } from "./player";
 import { SongList } from "./SongList";
 
@@ -55,9 +56,9 @@ export function HomeView({ drive }: { drive: string }) {
     }
   };
 
-  if (home.error) return <Empty>{home.error.message}</Empty>;
+  if (home.error) return <ErrorNote>{home.error.message}</ErrorNote>;
   const data = home.data;
-  if (!data) return <Empty>Loading…</Empty>;
+  if (!data) return <LibrarySkeleton of="covers" />;
   return (
     <>
       {!data.listened && (
@@ -135,8 +136,8 @@ export function MixView({ drive, id }: { drive: string; id: string }) {
     queryFn: () => api.mix(drive, id, { tz: tz(), playing: seed }),
     placeholderData: (prev) => prev,
   });
-  if (mix.error) return <Empty>{mix.error.message}</Empty>;
-  if (!mix.data) return <Empty>Loading…</Empty>;
+  if (mix.error) return <ErrorNote>{mix.error.message}</ErrorNote>;
+  if (!mix.data) return <LibrarySkeleton of="one" />;
   const m = mix.data;
   const source = `mix ${m.name}`;
   return (
@@ -149,7 +150,7 @@ export function MixView({ drive, id }: { drive: string; id: string }) {
       >
         {m.songs > 0 && <PlayButtons drive={drive} source={source} songs={async () => m.tracks} />}
       </Hero>
-      {m.songs === 0 && <Empty>Nothing in this mix yet: it fills up as you listen.</Empty>}
+      {m.songs === 0 && <Empty title="Nothing in this mix yet" Icon={Music}>It fills up as you listen.</Empty>}
       <SongList drive={drive} songs={m.tracks} source={source} />
     </>
   );

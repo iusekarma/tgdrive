@@ -33,10 +33,10 @@ import {
 import { SearchDrive } from "../components/finds";
 import { FolderName } from "../components/FolderPicker";
 import { MusicAppsDialog } from "../components/MusicAppsDialog";
-import { Trail } from "../components/pageBars";
+import { PageHeader, Trail } from "../components/pageBars";
 import { FeedSettingsDialog, useFeedSettings } from "../components/feed";
 import { FacesDialog, facesWaiting, useFaces } from "../components/people";
-import { Page, Topbar } from "../components/shell";
+import { Main, Page, Topbar } from "../components/shell";
 import { Button, ErrorNote, Switch, useSubmit } from "../components/ui";
 import { useUploads } from "../components/uploads";
 import { useWork, WorkChip } from "../components/work";
@@ -169,13 +169,12 @@ export default function SettingsPage() {
           </div>
           <SearchDrive drive={drive} />
         </Topbar>
-        <main className="mx-auto w-full max-w-3xl shrink-0 space-y-7 px-4 pb-24 pt-6 @3xl:px-8">
+        <Main narrow className="space-y-7">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight">Settings</h1>
-            <div className="mt-1 flex h-7 items-center gap-3 text-sm text-muted">
-              <p className="truncate">For {drive} only</p>
+            <PageHeader title="Settings">
+              <span className="truncate">For {drive} only</span>
               <WorkChip tasks={work} />
-            </div>
+            </PageHeader>
             <ErrorNote>{error ?? failed?.message}</ErrorNote>
           </div>
 
@@ -325,7 +324,7 @@ export default function SettingsPage() {
             </Link>
             .
           </p>
-        </main>
+        </Main>
       </Page>
 
       {open?.type === "faces" && <FacesDialog drive={drive} onClose={close} />}

@@ -1,9 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Copy, Pause, Play } from "lucide-react";
+import { Activity as ActivityIcon, ArrowDown, ArrowUp, Copy, Pause, Play } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 
 import { api, type DebugActivity, type DebugTransfer, type Traffic } from "../api";
-import { Page, Topbar } from "../components/shell";
+import { PageHeader, Trail } from "../components/pageBars";
+import { Main, Page, Topbar } from "../components/shell";
+import { Empty, RowsSkeleton } from "../components/states";
 import { Button, ErrorNote, Segmented } from "../components/ui";
 import { formatElapsed, useDebug } from "../debug";
 import { formatDateTime, formatSize } from "../format";
@@ -30,26 +32,37 @@ export default function ActivityPage() {
   return (
     <Page>
       <Topbar>
-        <span className="min-w-0 truncate px-1 text-[15px] font-semibold tracking-tight">Server activity</span>
-        <div className="ml-auto flex items-center gap-1">
-          {d && <CopyJson data={d} />}
-          <Button size="sm" onClick={() => setPaused((p) => !p)}>
-            {paused ? <Play size={14} aria-hidden="true" /> : <Pause size={14} aria-hidden="true" />}
-            {paused ? "Resume" : "Pause"}
-          </Button>
-        </div>
+        <Trail steps={[{ name: "All drives", to: "/" }, { name: "Server activity" }]} />
       </Topbar>
-      <main className="mx-auto w-full max-w-6xl px-4 pb-24 pt-6 text-[13px] @3xl:px-8">
-        {!debug ? (
-          <p className="text-muted">Server activity is off. Start the server with TGDRIVE_DEBUG=true.</p>
-        ) : query.error ? (
-          <ErrorNote>{query.error.message}</ErrorNote>
-        ) : !d ? (
-          <p className="text-muted">Loading…</p>
-        ) : (
-          <Activity d={d} rates={rates} />
-        )}
-      </main>
+      <Main className="text-[13px]">
+        <PageHeader
+          title="Server activity"
+          actions={
+            debug && (
+              <>
+                {d && <CopyJson data={d} />}
+                <Button size="sm" onClick={() => setPaused((p) => !p)}>
+                  {paused ? <Play size={14} aria-hidden="true" /> : <Pause size={14} aria-hidden="true" />}
+                  {paused ? "Resume" : "Pause"}
+                </Button>
+              </>
+            )
+          }
+        >
+          <span className="truncate">{!debug ? "Off" : paused ? "Paused" : "What the server is doing now, every second"}</span>
+        </PageHeader>
+        <div className="mt-5">
+          {!debug ? (
+            <Empty title="Server activity is off" Icon={ActivityIcon}>Start the server with TGDRIVE_DEBUG=true.</Empty>
+          ) : query.error ? (
+            <ErrorNote>{query.error.message}</ErrorNote>
+          ) : !d ? (
+            <RowsSkeleton />
+          ) : (
+            <Activity d={d} rates={rates} />
+          )}
+        </div>
+      </Main>
     </Page>
   );
 }

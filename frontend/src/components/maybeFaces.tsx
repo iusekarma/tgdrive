@@ -9,7 +9,7 @@ import { everyFace, facesText, FaceViewer, useFoundFaces } from "./foundFaces";
 import { Bar, useFolderWay } from "./galleryBars";
 import { assignAll, FacePicture, peopleKey, useFaces, unsayAll, usePeople, useRefreshPeople, whyMaybe } from "./people";
 import { PageHeader } from "./pageBars";
-import { Dock, Notice, Page } from "./shell";
+import { Dock, Main, Notice, Page } from "./shell";
 import { Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 
 // The blurry faces that are only maybe someone's: a few above their photos, to
@@ -192,7 +192,7 @@ export function MaybeReview() {
           drive={drive}
           steps={[...way.steps, { name: "People", to: peopleUrl(drive, folder) }, { name, to: back }, { name: "Maybe" }]}
         />
-        <main className="px-4 pb-32 pt-6 @3xl:px-8">
+        <Main>
           <PageHeader
             title={`Maybe ${person?.name ?? "them"}`}
             actions={
@@ -213,7 +213,7 @@ export function MaybeReview() {
           </PageHeader>
           <ErrorNote>{people.error?.message ?? (people.isSuccess && !person ? "This person is no longer here. Their photos may be with someone else now." : null)}</ErrorNote>
           {faces.list}
-        </main>
+        </Main>
         <Dock>
           {notice && (
             <Notice onDismiss={() => setNotice(null)}>{notice}</Notice>

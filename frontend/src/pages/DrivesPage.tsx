@@ -26,7 +26,9 @@ import {
 import { FeedMenuItem } from "../components/feed";
 import LockDial from "../components/LockDial";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
-import { Page, Topbar } from "../components/shell";
+import { PageHeader } from "../components/pageBars";
+import { Main, Page, Topbar } from "../components/shell";
+import { RowsSkeleton } from "../components/states";
 import { Button, ErrorNote, useSavedView, ViewToggle } from "../components/ui";
 import { driveUrl, settingsUrl } from "../format";
 import { forgetThumbnails } from "../thumbs";
@@ -175,23 +177,27 @@ export default function DrivesPage() {
           </Topbar>
         </div>
 
-        <main className="mx-auto w-full max-w-6xl shrink-0 px-4 pb-24 pt-6 @3xl:px-8 lg:pt-9">
-          <div className="flex items-center justify-between gap-4">
-            <h1 className="text-2xl font-semibold tracking-tight">Drives</h1>
-            <div className="flex shrink-0 items-center gap-2">
-              <ViewToggle view={view} onChange={changeView} />
-              <Button variant="primary" onClick={() => setOpen({ type: "create" })}>
-                <Plus size={16} aria-hidden="true" />
-                Create drive
-              </Button>
-            </div>
-          </div>
-          <p className="mt-1.5 max-w-3xl text-pretty text-sm leading-relaxed text-muted">
+        <Main>
+          <PageHeader
+            title="Drives"
+            actions={
+              <div className="flex shrink-0 items-center gap-2">
+                <ViewToggle view={view} onChange={changeView} />
+                <Button variant="primary" onClick={() => setOpen({ type: "create" })}>
+                  <Plus size={16} aria-hidden="true" />
+                  Create drive
+                </Button>
+              </div>
+            }
+          >
+            <span className="truncate">{drives.data && `${drives.data.length.toLocaleString()} ${drives.data.length === 1 ? "drive" : "drives"}`}</span>
+          </PageHeader>
+          <p className="mt-3 max-w-3xl text-pretty text-sm leading-relaxed text-muted">
             Every drive is encrypted before it leaves this server, so Telegram only ever holds what it can't read.
           </p>
 
           <div className="mt-6">
-            {drives.isPending && <p className="text-sm text-muted">Loading drives…</p>}
+            {drives.isPending && <RowsSkeleton count={3} />}
             {drives.error && <ErrorNote>{drives.error.message}</ErrorNote>}
             {drives.data?.length === 0 && (
               <div className="flex flex-col items-center rounded-2xl border border-dashed border-line px-6 py-16 text-center">
@@ -264,7 +270,7 @@ export default function DrivesPage() {
               </ul>
             )}
           </div>
-        </main>
+        </Main>
       </Page>
 
       {open?.type === "unlock" && (

@@ -6,8 +6,9 @@ import { useParams } from "react-router-dom";
 import { api, type TrashEntry } from "../api";
 import { DeleteNodeDialog } from "../components/fileDialogs";
 import { SearchDrive } from "../components/finds";
-import { Trail } from "../components/pageBars";
-import { Page, Topbar } from "../components/shell";
+import { PageHeader, Trail } from "../components/pageBars";
+import { Dock, Main, Page, Toast, Topbar } from "../components/shell";
+import { Empty, RowsSkeleton } from "../components/states";
 import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, useSubmit } from "../components/ui";
 import { driveUrl, formatDate, formatSize } from "../format";
 
@@ -65,31 +66,25 @@ export default function TrashPage() {
     <Page>
       <Topbar>
         <Trail steps={[{ name: drive, to: driveUrl(drive) }, { name: "Trash" }]} />
-        <div className="ml-auto flex items-center gap-1.5">
-          {chosen.length === 0 && <SearchDrive drive={drive} />}
-          {chosen.length > 0 && (
-            <>
-              <Button size="sm" onClick={() => void restore(chosen)}>
-                <RotateCcw size={14} aria-hidden="true" />
-                Restore {chosen.length}
-              </Button>
-              <Button size="sm" variant="danger" onClick={() => setDeleting(chosen)}>
-                <Trash2 size={14} aria-hidden="true" />
-                Delete {chosen.length} permanently
-              </Button>
-            </>
-          )}
-          {chosen.length === 0 && entries.length > 0 && (
-            <Button size="sm" variant="danger" onClick={() => setEmptying(true)}>
-              <Trash2 size={14} aria-hidden="true" />
-              Empty trash
-            </Button>
-          )}
+        <div className="ml-auto">
+          <SearchDrive drive={drive} />
         </div>
       </Topbar>
-      <main className="mx-auto w-full max-w-5xl px-4 pb-24 pt-6 @3xl:px-8">
-        <h1 className="text-2xl font-semibold tracking-tight">Trash</h1>
-        <p className="mb-4 mt-1 text-sm text-muted">
+      <Main narrow>
+        <PageHeader
+          title="Trash"
+          actions={
+            entries.length > 0 && (
+              <Button size="sm" variant="danger" onClick={() => setEmptying(true)}>
+                <Trash2 size={14} aria-hidden="true" />
+                Empty trash
+              </Button>
+            )
+          }
+        >
+          <span className="truncate">{trash.isPending ? "Loading…" : `${entries.length.toLocaleString()} ${entries.length === 1 ? "item" : "items"}`}</span>
+        </PageHeader>
+        <p className="mb-4 mt-3 text-pretty text-sm text-muted">
           {days
             ? `Items in the trash are deleted permanently after ${days} ${days === 1 ? "day" : "days"}.`
             : "Items stay in the trash until you empty it."}{" "}
@@ -97,14 +92,9 @@ export default function TrashPage() {
         </p>
         <ErrorNote>{error ?? (trash.error ? trash.error.message : null)}</ErrorNote>
         {trash.isPending ? (
-          <p className="text-sm text-muted">Loading…</p>
+          <RowsSkeleton />
         ) : entries.length === 0 ? (
-          <div className="flex flex-col items-center px-4 py-20 text-center">
-            <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-ink/6 text-muted">
-              <Trash2 size={22} aria-hidden="true" />
-            </span>
-            <p className="mt-4 text-sm font-medium">The trash is empty</p>
-          </div>
+          <Empty title="The trash is empty" Icon={Trash2} />
         ) : (
           <ul className="divide-y divide-line rounded-xl border border-line bg-surface">
             {entries.map((e) => (
@@ -151,7 +141,27 @@ export default function TrashPage() {
             ))}
           </ul>
         )}
-      </main>
+      </Main>
+      <Dock>
+        {chosen.length > 0 && (
+          <Toast>
+            <span>{chosen.length.toLocaleString()} selected</span>
+            <span className="flex items-center gap-1.5">
+              <Button size="sm" onClick={() => setSelected(new Set())}>
+                Clear
+              </Button>
+              <Button size="sm" onClick={() => void restore(chosen)}>
+                <RotateCcw size={14} aria-hidden="true" />
+                Restore
+              </Button>
+              <Button size="sm" variant="danger" onClick={() => setDeleting(chosen)}>
+                <Trash2 size={14} aria-hidden="true" />
+                Delete permanently
+              </Button>
+            </span>
+          </Toast>
+        )}
+      </Dock>
       {deleting && (
         <DeleteNodeDialog
           entries={deleting}

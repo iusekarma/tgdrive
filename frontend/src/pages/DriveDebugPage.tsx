@@ -7,7 +7,8 @@ import { api, type DriveDebug, type Entry, type FileInfo, type Task, type TaskLi
 import { HashDialog } from "../components/driveDialogs";
 import { MakeDialog } from "../components/MakeDialog";
 import { Trail } from "../components/pageBars";
-import { Page, Topbar } from "../components/shell";
+import { Main, Page, Topbar } from "../components/shell";
+import { RowsSkeleton } from "../components/states";
 import { Button, ErrorNote } from "../components/ui";
 import { Progress, useTaskActions, useWork } from "../components/work";
 import { debugPath, trafficText, useDebug } from "../debug";
@@ -44,17 +45,17 @@ export default function DriveDebugPage() {
           </Button>
         </div>
       </Topbar>
-      <main className="mx-auto w-full max-w-6xl px-4 pb-24 pt-6 text-[13px] @3xl:px-8">
+      <Main className="text-[13px]">
         {!debug ? (
           <p className="text-muted">Technical details are off. Start the server with TGDRIVE_DEBUG=true.</p>
         ) : query.error ? (
           <ErrorNote>{query.error.message}</ErrorNote>
         ) : !d ? (
-          <p className="text-muted">Counting…</p>
+          <RowsSkeleton />
         ) : (
           <Details drive={drive} d={d} ffmpeg={features.data?.ffmpeg ?? false} />
         )}
-      </main>
+      </Main>
     </Page>
   );
 }

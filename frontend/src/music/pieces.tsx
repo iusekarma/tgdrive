@@ -3,6 +3,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { Link } from "react-router-dom";
 
 import type { Album, Artist, Song } from "../api";
+import { CardsSkeleton, RowsSkeleton } from "../components/states";
 import { Button, ICON_BUTTON } from "../components/ui";
 import { Cover } from "./Cover";
 import { albumUrl, artistUrl } from "./links";
@@ -14,7 +15,7 @@ export const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocal
 
 export function Grid({ children }: { children: ReactNode }) {
   return (
-    <div className="grid grid-cols-2 gap-x-4 gap-y-6 @xl:grid-cols-3 @3xl:grid-cols-4 @5xl:grid-cols-5 @7xl:grid-cols-6">
+    <div className="grid grid-cols-2 gap-x-4 gap-y-6 @xl:grid-cols-3 @3xl:grid-cols-4 @5xl:grid-cols-5 @7xl:grid-cols-6 @[96rem]:grid-cols-8">
       {children}
     </div>
   );
@@ -97,8 +98,23 @@ export function More({ hasMore, loading, onMore }: { hasMore: boolean; loading: 
   );
 }
 
-export function Empty({ children }: { children: ReactNode }) {
-  return <p className="py-16 text-center text-sm text-muted">{children}</p>;
+/** What a page of the library is like, to look at while it loads: covers, songs, or a cover and its songs. */
+export function LibrarySkeleton({ of }: { of: "covers" | "songs" | "one" }) {
+  if (of === "covers") return <CardsSkeleton columns={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(150px, calc((100% - 1rem) / 2)), 1fr))" }} />;
+  if (of === "songs") return <RowsSkeleton />;
+  return (
+    <>
+      <div className="flex animate-pulse flex-col gap-5 @2xl:flex-row @2xl:items-end" aria-hidden="true">
+        <span className="block aspect-square w-44 rounded-2xl bg-ink/6 @2xl:w-52" />
+        <span className="block flex-1 space-y-3">
+          <span className="block h-7 w-1/2 rounded bg-ink/8" />
+          <span className="block h-3 w-1/4 rounded bg-ink/6" />
+          <span className="block h-9 w-40 rounded-lg bg-ink/6" />
+        </span>
+      </div>
+      <RowsSkeleton />
+    </>
+  );
 }
 
 export function Heading({ children, action }: { children: ReactNode; action?: ReactNode }) {

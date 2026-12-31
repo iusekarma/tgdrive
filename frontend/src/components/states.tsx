@@ -51,3 +51,20 @@ export function CardsSkeleton({ columns, count = 8, round = false, lines = 2 }: 
     </ul>
   );
 }
+
+/** Rows to look at while a list loads: files, tasks, songs. */
+export function RowsSkeleton({ count = 8 }: { count?: number }) {
+  return (
+    <ul role="status" aria-label="Loading" className="mt-5 animate-pulse space-y-4">
+      {Array.from({ length: count }, (_, i) => (
+        <li key={i} className="flex items-center gap-3">
+          <span className="h-9 w-9 shrink-0 rounded-lg bg-ink/6" />
+          <span className="flex-1">
+            <span className="block h-3 w-2/5 rounded bg-ink/8" />
+            <span className="mt-1.5 block h-2.5 w-1/4 rounded bg-ink/6" />
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}

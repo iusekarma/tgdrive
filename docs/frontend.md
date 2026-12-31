@@ -54,7 +54,7 @@ invalidation refreshes everything affected:
 | `["nodes", drive, "search-library", q, fuzzy, limit]` | `GET /search/library`: people, albums and music a search of the whole drive finds | As the results below |
 | `["nodes", drive, "search", q, scope, fuzzy]` | Search results | Same prefix, so results refresh with the folder |
 | `["nodes", drive, "search-folders", q, fuzzy]` | `GET /search?folders=true`, for the folder pickers (`useFolderSearch`) | Same prefix |
-| `["nodes", drive, "gallery", kind, album, folder, person, starred, oldestFirst, q, fuzzy, byContent, like]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
+| `["nodes", drive, "gallery", kind, album, folder, person, starred, oldestFirst, q, fuzzy, byContent, like, match]` | Pages of `GET /drives/{name}/gallery` | Same prefix: a move, rename or trash anywhere refreshes it |
 | `["nodes", drive, "gallery-folders" \| "gallery-hidden"]` | `GET /gallery/folders`, `/gallery/hidden` | Same prefix; and after hiding or showing a folder |
 | `["nodes", drive, "feed", scope, seed or order]`, `["nodes", drive, "feed-settings"]` | Pages of `GET /gallery/feed`, and its settings | Same prefix; set from the settings dialog's answer |
 | `["dates", drive]` | `GET /gallery/dates`: the date-reading job, and how many files are undated | Polled every 1.5 s while it runs, every 10 s while the timeline has undated files |
@@ -128,7 +128,9 @@ Rules that keep the layout from breaking:
 `Shell` is the layout route: the `Sidebar` and the panel the page is drawn in.
 From the `lg` breakpoint up the panel scrolls inside the window; below it the
 window scrolls and the sidebar is a drawer (a modal `<dialog>`). `Page` is the
-scrolling part, `Topbar` sticks to its top, and `Dock` floats over its foot. `Toast` is one
+scrolling part, `Topbar` sticks to its top, and `Dock` floats over its foot. `Main` is what is between, in one of two
+widths: all there is, for browsing (files, photos, music, drives, technical details), or `narrow`, for lists and settings
+(tasks, uploads, trash, duplicates, settings). `Toast` is one
 message in the dock, and `Notice` one with Undo and Dismiss. The master password dialog lives here too. Above it all,
 `SnapshotBanner` polls `GET /api/snapshot` every minute and, while another
 server has stored a newer snapshot, shows "Not backed up" with what to run.
@@ -172,8 +174,8 @@ magnifier is a spinner; what was found before stays, dimmed (`dimmed` in `states
 
 ## components/states.tsx
 
-What a page shows in place of its things: `Empty`, that there are none, and `TilesSkeleton` and
-`CardsSkeleton` while they load.
+What a page shows in place of its things: `Empty`, that there are none, and `TilesSkeleton`,
+`CardsSkeleton` and `RowsSkeleton` while they load. Music puts them together in `LibrarySkeleton` (`music/pieces.tsx`).
 
 ## activity.ts
 
@@ -546,7 +548,7 @@ by id (`UploadRow.task`); all else is done by the upload queue itself. **Clear**
 (`GET /api/tasks`, polled every second here; see `components/work.tsx`), those going on first, then those
 that stopped. Each row shows the task's kind, drive, state, progress and
 speed, and a button for each action the server says it takes
-(`POST /api/tasks/action`). **Pause background work** in the top bar
+(`POST /api/tasks/action`). **Pause background work** by the title
 holds rewriting, tag reading, hashing and video previews (`POST /api/tasks/hold`).
 Tasks in locked drives are only counted.
 
@@ -573,7 +575,7 @@ those in it (`?folder=`). A checkbox adds the copies its files have elsewhere in
 the drive (`&elsewhere=1`); the copies in the folder, or those outside it, can then
 be selected at once. A button goes on to the whole drive.
 
-**Folders** in the top bar (`?view=folders`, `components/FolderDuplicates.tsx`)
+**Folders** by the title (`?view=folders`, `components/FolderDuplicates.tsx`)
 lists pairs of folders with files in common, those that share the most first,
 each with a few thumbnails of what is only in one, in both, and only in the
 other. **Merge…** opens a dialog that asks which folder to keep (the one with

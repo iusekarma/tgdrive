@@ -14,7 +14,7 @@ import { PageHeader } from "../components/pageBars";
 import { FACE_ORDERS, useFaceOrder, useFoundFaces } from "../components/foundFaces";
 import { useUndo } from "../components/maybeFaces";
 import { confirmShown, FacesDialog, PersonPicture, useFaces, usePeople, useRefreshPeople, WhoDialog } from "../components/people";
-import { Dock, Notice, Page } from "../components/shell";
+import { Dock, Main, Notice, Page } from "../components/shell";
 import { Button, ErrorNote } from "../components/ui";
 import { choice, order, ViewControls } from "../components/viewControls";
 import { useWork, WorkChip } from "../components/work";
@@ -211,7 +211,7 @@ export default function PeoplePage() {
         <Bar drive={drive} steps={[...way.steps, { name: "People" }]} covered={search.covered}>
           {here?.enabled && search.box}
         </Bar>
-        <main className="px-4 pb-32 pt-6 @3xl:px-8">
+        <Main>
           <PageHeader
             title={folder ? name : "Gallery"}
             actions={
@@ -361,7 +361,7 @@ export default function PeoplePage() {
               {cards(hidden)}
             </section>
           )}
-        </main>
+        </Main>
         <Dock>
           {notice && (
             <Notice onDismiss={() => setNotice(null)}>{notice}</Notice>

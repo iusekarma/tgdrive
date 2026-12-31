@@ -43,7 +43,7 @@ import { FolderName } from "../components/FolderPicker";
 import { MaybeReview, MaybeStrip, useUndo } from "../components/maybeFaces";
 import { ChoosePictureDialog } from "../components/ChoosePicture";
 import { confirmShown, FrameDialog, LookAgainDialog, OtherNamesDialog, PersonPicture, useFrames, usePeople, useFaces, useRefreshPeople, WhoDialog } from "../components/people";
-import { Dock, Notice, Page } from "../components/shell";
+import { Dock, Main, Notice, Page } from "../components/shell";
 import { Button, Dialog, DialogActions, ErrorNote, useSavedTileSize, type TileSize } from "../components/ui";
 import { Cycle } from "../components/listing";
 import { canSheet } from "../sheets";
@@ -512,7 +512,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
             inputRef={searchInput}
           />
         </Bar>
-        <main className="px-4 pb-32 pt-6 @3xl:px-8">
+        <Main>
           <PageHeader
             title={title}
             picture={person && <PersonPicture drive={drive} person={person} className="h-16 w-16 shrink-0" />}
@@ -804,7 +804,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
           {ranked && entries.length > 0 && !hasNextPage && <div className="mt-6 flex h-8 items-center justify-center">{showWeaker}</div>}
           <div ref={end} aria-hidden="true" />
           {isFetchingNextPage && <p className="mt-6 text-center text-sm text-muted">Loading more…</p>}
-        </main>
+        </Main>
 
         <Dock>
           {notice && (

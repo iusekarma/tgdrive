@@ -6,7 +6,7 @@ import { api, type Task, type TaskActionName, type UploadWait } from "../api";
 import { usingLabel } from "../components/linkDialogs";
 import { ListSection, Rows } from "../components/more";
 import { PageHeader, Trail } from "../components/pageBars";
-import { Page, Topbar } from "../components/shell";
+import { Main, Page, Topbar } from "../components/shell";
 import { Empty } from "../components/states";
 import { Button, Dialog, DialogActions, ErrorNote } from "../components/ui";
 import { ACTIVE, percentOf, tally, useUploadList, useUploads, type Item, type UploadRow } from "../components/uploads";
@@ -51,7 +51,7 @@ export default function UploadsPage() {
       <Topbar>
         <Trail steps={[{ name: "All drives", to: "/" }, { name: "Uploads" }]} />
       </Topbar>
-      <main className="mx-auto w-full max-w-4xl px-4 pb-24 pt-6 @3xl:px-8">
+      <Main narrow>
         <PageHeader
           title="Uploads"
           actions={
@@ -122,7 +122,7 @@ export default function UploadsPage() {
             </ListSection>
           )}
         </div>
-      </main>
+      </Main>
       {asking === "cancel" && (
         <Confirm
           title="Cancel all uploads?"

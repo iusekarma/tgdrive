@@ -9,7 +9,9 @@ import { HashDialog } from "../components/driveDialogs";
 import { SearchDrive } from "../components/finds";
 import { FolderDuplicates } from "../components/FolderDuplicates";
 import { Thumb } from "../components/listing";
-import { Dock, Notice, Page, Toast, Topbar } from "../components/shell";
+import { PageHeader } from "../components/pageBars";
+import { Dock, Main, Notice, Page, Toast, Topbar } from "../components/shell";
+import { Empty, RowsSkeleton } from "../components/states";
 import { Button, ErrorNote, ICON_BUTTON, Segmented } from "../components/ui";
 import { Viewer } from "../components/viewer";
 import { Offer, useWork, WorkChip } from "../components/work";
@@ -80,6 +82,22 @@ function Duplicates({ drive }: { drive: string }) {
   const unknown = hashes.data?.twins.files ?? 0;
   const note = (
     <>
+      <PageHeader
+        title="Duplicate files"
+        actions={
+          <Segmented
+            label="Show duplicates by"
+            value={view}
+            onChange={(v) => change("view", v === "folders" ? v : null)}
+            options={[
+              { value: "files", label: "Files" },
+              { value: "folders", label: "Folders" },
+            ]}
+          />
+        }
+      >
+        <span className="truncate">{view === "folders" ? "Folders with files in common" : "Files with the same contents"}, in {folder === null ? `all of ${drive}` : folderName}</span>
+      </PageHeader>
       {folder !== null && (
         <Offer>
           <p className="flex min-w-0 flex-1 basis-64 items-center gap-2">
@@ -131,15 +149,6 @@ function Duplicates({ drive }: { drive: string }) {
             <Breadcrumbs drive={drive} path={path ?? []} end="Duplicate files" />
           </div>
           <SearchDrive drive={drive} />
-          <Segmented
-            label="Show duplicates by"
-            value={view}
-            onChange={(v) => change("view", v === "folders" ? v : null)}
-            options={[
-              { value: "files", label: "Files" },
-              { value: "folders", label: "Folders" },
-            ]}
-          />
         </Topbar>
         {view === "folders" ? (
           <FolderDuplicates key={folder} drive={drive} scope={scope} note={note} />
@@ -252,18 +261,13 @@ function FileDuplicates({
 
   return (
     <>
-      <main className="mx-auto w-full max-w-5xl space-y-4 px-4 pb-24 pt-4 @3xl:px-8">
+      <Main narrow className="space-y-4">
         {note}
         <ErrorNote>{error ?? found.error?.message}</ErrorNote>
         {!d ? (
-          found.isPending && <p className="text-sm text-muted">Loading…</p>
+          found.isPending && <RowsSkeleton />
         ) : d.total === 0 ? (
-          <div className="flex flex-col items-center px-4 py-20 text-center">
-            <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-ink/6 text-muted">
-              <Copy size={22} aria-hidden="true" />
-            </span>
-            <p className="mt-4 text-sm font-medium">No duplicates found{scope.folder && !scope.elsewhere ? " in here" : ""}</p>
-          </div>
+          <Empty title={`No duplicates found${scope.folder && !scope.elsewhere ? " in here" : ""}`} Icon={Copy} />
         ) : (
           <>
             <div className="flex flex-wrap items-center gap-2">
@@ -321,14 +325,14 @@ function FileDuplicates({
             )}
           </>
         )}
-      </main>
+      </Main>
       <Dock>
         {chosen.length > 0 ? (
           <Toast>
             <span>
               {files(chosen.length)} selected, {formatSize(chosenSize)}
             </span>
-            <span className="flex items-center">
+            <span className="flex items-center gap-1.5">
               <Button size="sm" onClick={() => setSelected(new Set())}>
                 Clear
               </Button>

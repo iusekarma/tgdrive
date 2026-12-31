@@ -41,7 +41,7 @@ import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
 import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
 import { GridView, ListingSkeleton, ListView, type ListingHandle, type ListingProps } from "../components/listing";
 import { DeleteMenuItem, Menu, MENU_ROW, MenuDivider, MenuItem } from "../components/menu";
-import { Dock, Notice, Page, Toast, Topbar } from "../components/shell";
+import { Dock, Main, Notice, Page, Toast, Topbar } from "../components/shell";
 import { ContentSearchDialog, useContentSearch } from "../components/ContentSearch";
 import { SearchBox, type SearchMode } from "../components/search";
 import { SortMenu } from "../components/SortMenu";
@@ -1154,7 +1154,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
           {driveMenu()}
         </Topbar>
 
-        <main className="shrink-0 px-4 pb-32 pt-6 @3xl:px-8">
+        <Main>
           {!trouble && (
             <>
               <div className="flex items-center gap-1.5">
@@ -1400,7 +1400,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
 
             {entries.length > 0 && view === "grid" && <GridView {...listingProps} size={tileSize} />}
           </div>
-        </main>
+        </Main>
 
         <Dock>
           {notice && (

@@ -6,7 +6,8 @@ import { Link } from "react-router-dom";
 import { api, type DuplicateScope, type Entry, type FolderPair, type MergeDone, type PairedFolder, type PlannedFile, type PlannedFiles } from "../api";
 import { driveUrl, formatSize, previewKind } from "../format";
 import { Thumb } from "./listing";
-import { Dock, Notice } from "./shell";
+import { Dock, Main, Notice } from "./shell";
+import { Empty, RowsSkeleton } from "./states";
 import { Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 import { Viewer } from "./viewer";
 
@@ -59,20 +60,15 @@ export function FolderDuplicates({ drive, scope, note }: { drive: string; scope:
   const d = found.data;
   return (
     <>
-      <main className="mx-auto w-full max-w-5xl space-y-4 px-4 pb-24 pt-4 @3xl:px-8">
+      <Main narrow className="space-y-4">
         {note}
         <ErrorNote>{error ?? found.error?.message}</ErrorNote>
         {!d ? (
-          found.isPending && <p className="text-sm text-muted">Loading…</p>
+          found.isPending && <RowsSkeleton />
         ) : (
           <>
             {d.total === 0 ? (
-              <div className="flex flex-col items-center px-4 py-20 text-center">
-                <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-ink/6 text-muted">
-                  <Folders size={22} aria-hidden="true" />
-                </span>
-                <p className="mt-4 text-sm font-medium">No folders with files in common{scope.folder && !scope.elsewhere ? " in here" : ""}</p>
-              </div>
+              <Empty title={`No folders with files in common${scope.folder && !scope.elsewhere ? " in here" : ""}`} Icon={Folders} />
             ) : (
               d.pairs.map((pair) => (
                 <Pair
@@ -97,7 +93,7 @@ export function FolderDuplicates({ drive, scope, note }: { drive: string; scope:
             )}
           </>
         )}
-      </main>
+      </Main>
       <Dock>
         {done && (
           <Notice busy={busy} onUndo={() => void undo(done.result)} onDismiss={() => setDone(null)}>

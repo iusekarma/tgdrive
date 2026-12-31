@@ -216,6 +216,11 @@ function OpenNavigation({ onClick }: { onClick: () => void }) {
   );
 }
 
+/** What a page shows, under its top bar. `narrow`, for lists and settings: no wider than reads well. The others are for browsing, and take all there is. */
+export function Main({ narrow = false, className = "", children }: { narrow?: boolean; className?: string; children: ReactNode }) {
+  return <main className={`w-full shrink-0 px-4 pb-32 pt-6 @3xl:px-8 ${narrow ? "mx-auto max-w-4xl" : ""} ${className}`}>{children}</main>;
+}
+
 /** Sticks to the top of the page. One row, whatever is in it: 56px tall. */
 export function Topbar({ children }: { children: ReactNode }) {
   const openDrawer = useContext(OpenDrawer);

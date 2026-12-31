@@ -1,16 +1,17 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ListEnd, ListStart, Trash2, X } from "lucide-react";
+import { ListEnd, ListStart, Music, Trash2, X } from "lucide-react";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 
 import { api, type ListenDay, type Play as PlayRow, type Song } from "../api";
 import { Menu, MenuDivider, MenuItem } from "../components/menu";
 import { OrderMenu } from "../components/SortMenu";
-import { Segmented } from "../components/ui";
+import { Empty } from "../components/states";
+import { ErrorNote, Segmented } from "../components/ui";
 import { formatDuration } from "../format";
 import { Cover } from "./Cover";
 import { artistNames, genreUrl, yearUrl } from "./links";
-import { AlbumTile, ArtistTile, Empty, Grid, Heading, More, plural } from "./pieces";
+import { AlbumTile, ArtistTile, Grid, Heading, LibrarySkeleton, More, plural } from "./pieces";
 import { usePlayer } from "./player";
 import { SongList } from "./SongList";
 
@@ -222,7 +223,7 @@ export function HistoryView({ drive }: { drive: string }) {
         <OrderMenu value={order} onChange={setOrder} options={[["newest", "Newest first"], ["oldest", "Oldest first"]]} />
       </div>
       {history.data && plays.length === 0 && (
-        <Empty>{day ? "Nothing was listened to that day." : "Nothing listened to yet. A song counts once enough of it has been heard: 40 seconds or 40 % unless the library settings say otherwise."}</Empty>
+        <Empty title={day ? "Nothing was listened to that day" : "Nothing listened to yet"} Icon={Music}>{!day && "A song counts once enough of it has been heard: 40 seconds or 40 % unless the library settings say otherwise."}</Empty>
       )}
       {groups.map((g) => (
         <section key={g.day}>
@@ -444,9 +445,9 @@ export function StatsView({ drive }: { drive: string }) {
         )}
       </div>
       {!data ? (
-        <Empty>{stats.error ? stats.error.message : "Loading…"}</Empty>
+        stats.error ? <ErrorNote>{stats.error.message}</ErrorNote> : <LibrarySkeleton of="songs" />
       ) : data.plays === 0 && data.seconds === 0 ? (
-        <Empty>Nothing listened to {range === "all" ? "yet" : "in this time"}.</Empty>
+        <Empty title={`Nothing listened to ${range === "all" ? "yet" : "in this time"}`} Icon={Music} />
       ) : (
         <>
           <div className="mb-8 grid grid-cols-3 gap-3">
