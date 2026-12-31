@@ -1,6 +1,9 @@
 import { CaseSensitive, LoaderCircle, ScanSearch, Search, X } from "lucide-react";
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { useSearchParams } from "react-router-dom";
 
+import { matcher } from "../fuzzy";
+import { useFuzzySearch } from "../saved";
 import { ICON_BUTTON } from "./ui";
 
 // The search box of every page, and the pieces it shares with the one for picking a folder.
@@ -273,4 +276,59 @@ export function useSearchKey(inputRef: RefObject<HTMLInputElement | null>, onExp
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [inputRef, onExpand]);
+}
+
+/**
+ * Searching a page's own cards by name, as they are typed: the `box` for the top bar, and whether
+ * something that goes by some names `matches`. The search is in the URL (?q=), so Back returns to it.
+ * `drop`: what a search takes out of the URL, as it isn't of that.
+ */
+export function useListSearch(label: string, drop?: string) {
+  const [params, setParams] = useSearchParams();
+  const q = (params.get("q") ?? "").trim();
+  const [typed, setTyped] = useState(q);
+  const [open, setOpen] = useState(false);
+  const [fuzzy, setFuzzy] = useFuzzySearch();
+  const input = useRef<HTMLInputElement>(null);
+  useSearchKey(input, setOpen);
+  // Follow the URL (Back) without undoing a space typed between words.
+  useEffect(() => setTyped((t) => (t.trim() === q ? t : q)), [q]);
+  useEffect(() => {
+    const words = typed.trim();
+    if (words === q) return;
+    const timer = setTimeout(
+      () =>
+        setParams((p) => {
+          const next = new URLSearchParams(p);
+          if (words) next.set("q", words);
+          else next.delete("q");
+          if (words && drop) next.delete(drop);
+          return next;
+        }, { replace: true }),
+      250,
+    );
+    return () => clearTimeout(timer);
+  }, [typed, q, drop, setParams]);
+  const matches = useMemo(() => matcher(typed, fuzzy), [typed, fuzzy]);
+  const covered = open || typed !== "";
+  return {
+    q: typed.trim(),
+    fuzzy,
+    matches,
+    covered,
+    box: (
+      <SearchBox
+        label={label}
+        value={typed}
+        onChange={setTyped}
+        onClear={() => setTyped("")}
+        mode={fuzzy ? "similar" : "exact"}
+        onMode={(mode) => setFuzzy(mode === "similar")}
+        busy={false}
+        expanded={covered}
+        onExpand={setOpen}
+        inputRef={input}
+      />
+    ),
+  };
 }

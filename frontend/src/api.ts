@@ -90,6 +90,8 @@ export type GalleryQuery = {
   content?: string;
   /** Finds what looks like this file. */
   like?: string | null;
+  /** With either: -1 (weaker matches too) to 1 (only close ones). */
+  match?: number;
   /** Only what this person is in. */
   person?: string | null;
   /** Only what is in this folder, at any depth. */
@@ -1102,7 +1104,7 @@ export const api = {
   gallery: (drive: string, q: GalleryQuery, offset: number, limit: number) =>
     request<GalleryPage>(
       "GET",
-      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, person: q.person, within: q.within, starred: q.starred || null, q: q.q || null, fuzzy: (q.q && q.fuzzy) || null, content: q.content || null, like: q.like, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
+      `${drivePath(drive)}/gallery${query({ kind: q.kind, album: q.album, folder: q.folder, person: q.person, within: q.within, starred: q.starred || null, q: q.q || null, fuzzy: (q.q && q.fuzzy) || null, content: q.content || null, like: q.like, match: q.match || null, order: q.oldestFirst ? "oldest" : null, offset, limit })}`,
     ),
   vision: () => request<Vision>("GET", "/vision"),
   /** Chooses the model for the server, and downloads it if it isn't there. */

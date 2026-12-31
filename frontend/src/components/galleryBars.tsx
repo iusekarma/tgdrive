@@ -1,9 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
+import { Eye } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
 
 import { api } from "../api";
 import { albumsUrl, driveUrl, peopleUrl, personFacesUrl, personFoldersInUrl, personFoldersUrl, personUrl, photoFoldersUrl, photoFolderUrl, photosUrl } from "../format";
 import { TabRow, Trail, type Step } from "./pageBars";
 import { usePeopleHere } from "./people";
+import type { Control } from "./viewControls";
 import { Topbar } from "./shell";
 
 /** The way to a folder in Gallery, from the top of the drive, for `Bar`; and its name. Null: nowhere. */
@@ -17,8 +20,8 @@ export function useFolderWay(drive: string, folder: string | null) {
   return { path, steps, name: path.at(-1)?.name ?? "Folder", error: listing.error, known: listing.isSuccess };
 }
 
-/** Gallery, People, Folders and Albums, with the page's own controls after them: those of the
- * whole drive, or of what is in `folder`. With `person`, Gallery, Faces and Folders are theirs, and People is back to everyone. */
+/** Photos, People, Folders and Albums, with the page's own controls after them: those of the
+ * whole drive, or of what is in `folder`. With `person`, Photos, Faces and Folders are theirs, and People is back to everyone. */
 export function Tabs({ drive, here, folder = null, person = null, children }: {
   drive: string;
   here: "photos" | "faces" | "people" | "folders" | "albums";
@@ -34,7 +37,7 @@ export function Tabs({ drive, here, folder = null, person = null, children }: {
       label="Gallery"
       here={here}
       tabs={[
-        { key: "photos", label: "Gallery", to: photos },
+        { key: "photos", label: "Photos", to: photos },
         ...(person ? [{ key: "faces", label: "Faces", to: personFacesUrl(drive, person, folder) }] : []),
         ...(people ? [{ key: "people", label: "People", to: peopleUrl(drive, folder) }] : []),
         { key: "folders", label: "Folders", to: folders },
@@ -44,6 +47,24 @@ export function Tabs({ drive, here, folder = null, person = null, children }: {
       {children}
     </TabRow>
   );
+}
+
+/** Whether a page of folders or people has the `count` hidden ones too, below the others: in the
+ * URL (?hidden=1), so Back returns to it. And the control for it, null with none hidden. */
+export function useShowHidden(): { showHidden: boolean; setShowHidden: (on: boolean) => void; hiddenControl: (count: number) => Control | null } {
+  const [params, setParams] = useSearchParams();
+  const showHidden = params.has("hidden");
+  function setShowHidden(on: boolean) {
+    setParams((p) => {
+      const next = new URLSearchParams(p);
+      if (on) next.set("hidden", "1");
+      else next.delete("hidden");
+      return next;
+    }, { replace: true });
+  }
+  const hiddenControl = (count: number): Control | null =>
+    count === 0 ? null : { kind: "flag", label: `Show ${count.toLocaleString()} hidden`, title: showHidden ? "Leave out those that are hidden" : "Show those that are hidden too, below the others", Icon: Eye, on: showHidden, onChange: setShowHidden };
+  return { showHidden, setShowHidden, hiddenControl };
 }
 
 /** `steps`: the way to the page from Gallery. `children` go at the end; `covered`

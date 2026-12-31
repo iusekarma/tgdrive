@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { api, type DriveVision, type Vision, type VisionModel } from "../api";
 import { formatSize } from "../format";
+import { useMinimumMatch } from "../saved";
 import { Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 import { Progress, waitText } from "./work";
 
@@ -70,6 +71,41 @@ function ModelChoice({ model, chosen, current, recommended, onChoose }: {
         .
       </span>
     </label>
+  );
+}
+
+/** How close a match has to be; the middle is what is usual for the model. */
+function MinimumMatch() {
+  const [match, setMatch] = useMinimumMatch();
+  return (
+    <div className="border-t border-line pt-4">
+      <span className="flex h-8 items-center justify-between">
+        <label htmlFor="minimum-match" className="font-medium">
+          Minimum match
+        </label>
+        {match !== 0 && (
+          <Button size="sm" onClick={() => setMatch(0)}>
+            Reset
+          </Button>
+        )}
+      </span>
+      <input
+        id="minimum-match"
+        type="range"
+        min={-1}
+        max={1}
+        step={0.25}
+        value={match}
+        aria-valuetext={match === 0 ? "As usual" : match < 0 ? "More results" : "Closer matches"}
+        onChange={(e) => setMatch(Number(e.target.value))}
+        className="mt-2 block w-full accent-accent"
+      />
+      <span aria-hidden="true" className="mt-1 flex justify-between text-[13px] text-muted">
+        <span>More results</span>
+        <span>Closer matches</span>
+      </span>
+      <p className="mt-2 text-[13px] text-muted">For searching by content and Find similar, in every drive, in this browser.</p>
+    </div>
   );
 }
 
@@ -239,6 +275,7 @@ export function ContentSearchDialog({ drive, onClose }: { drive: string; onClose
               Change
             </Button>
           </div>
+          <MinimumMatch />
           {spare.map((m) => (
             <div key={m.id} className="flex items-center gap-2 text-[13px] text-muted">
               <span className="flex-1">{m.name} is also downloaded, but not used.</span>

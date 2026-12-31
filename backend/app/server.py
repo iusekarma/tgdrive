@@ -1198,6 +1198,7 @@ async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] 
                   starred: bool = False,
                   q: Annotated[str, Query(max_length=200)] = "", fuzzy: bool = False,
                   content: Annotated[str, Query(max_length=300)] = "", like: str | None = None,
+                  match: Annotated[float, Query(ge=-1, le=1)] = 0,
                   order: Annotated[str, Query(pattern="^(newest|oldest)$")] = "newest",
                   offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=1000)] = 200,
                   drive: Drive = Depends(unlocked_drive), gallery: Gallery = Depends(get_gallery),
@@ -1216,14 +1217,15 @@ async def gallery(kind: Annotated[str | None, Query(pattern="^(image|video)$")] 
     With `content`, those that words describe, or with `like` (a file's id),
     those like it, of the ones above: the best match first, whatever `order`,
     at most a few hundred, and `months` null. Each has a `score`, and in a
-    video `moment`, where in it that is (seconds). 409 when that isn't set up
+    video `moment`, where in it that is (seconds). `match`, from -1 to 1, has
+    weaker matches too, or only closer ones. 409 when that isn't set up
     (see /vision)."""
     items = gallery.select(drive, kind, album, folder, starred, q, fuzzy,
                            only=None if person is None else faces.people.files_of(drive, person),
                            also=faces.people.names(drive) if q.strip() else None, within=within)
     ranked = None
     if content.strip() or like is not None:
-        found = await vision.find(drive, items, words=content, like=like)
+        found = await vision.find(drive, items, words=content, like=like, match=match)
         items, ranked = [item for item, _ in found], {m.id: m for _, m in found}
     elif order == "oldest":
         items = items[::-1]   # a copy: `select` may hand back the cached list

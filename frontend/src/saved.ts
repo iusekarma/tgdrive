@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 
 /** An on/off choice, remembered in this browser under `key`. */
 export function useSavedFlag(key: string): [boolean, (on: boolean) => void] {
@@ -39,6 +39,37 @@ export function useSavedChoice<T extends string>(key: string, options: Record<T,
     }
   }
   return [choice, change];
+}
+
+const MATCH = "tgdrive.minimumMatch";
+const matchChanged = new Set<() => void>();
+let matchKept: number | null = null;
+function readMatch(): number {
+  if (matchKept === null) {
+    try {
+      const saved = Number(localStorage.getItem(MATCH));
+      matchKept = saved >= -1 && saved <= 1 ? saved : 0;
+    } catch {
+      matchKept = 0;
+    }
+  }
+  return matchKept;
+}
+
+/** How close a match has to be when searching by content, from -1 (weaker ones too) to 1 (only close ones), 0 as
+ * usual: remembered in this browser, for every drive. Changed in a dialog, it changes on the page under it too. */
+export function useMinimumMatch(): [number, (match: number) => void] {
+  const match = useSyncExternalStore((changed) => (matchChanged.add(changed), () => void matchChanged.delete(changed)), readMatch);
+  function change(next: number) {
+    matchKept = next;
+    try {
+      localStorage.setItem(MATCH, String(next));
+    } catch {
+      /* private mode: just not remembered */
+    }
+    matchChanged.forEach((changed) => changed());
+  }
+  return [match, change];
 }
 
 /** Whether searches are fuzzy (find names close to what was typed): one choice for every search box. */

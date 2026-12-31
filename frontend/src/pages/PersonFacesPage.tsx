@@ -8,8 +8,8 @@ import { useUndo } from "../components/maybeFaces";
 import { PageHeader } from "../components/pageBars";
 import { useFaces, usePeople } from "../components/people";
 import { Dock, Notice, Page } from "../components/shell";
-import { OrderMenu } from "../components/SortMenu";
 import { Button, ErrorNote } from "../components/ui";
+import { order, ViewControls } from "../components/viewControls";
 import { peopleUrl, personFacesUrl, personUrl } from "../format";
 
 /** Every face of one person, for sure or maybe, to take out those that aren't theirs. Under a
@@ -20,11 +20,11 @@ export default function PersonFacesPage() {
   const way = useFolderWay(drive, folder);
   const people = usePeople(drive);
   const person = people.data?.people.find((p) => p.id === personId);
-  const [order, setOrder] = useFaceOrder();
+  const [sort, setSort] = useFaceOrder();
   const [notice, setNotice] = useState<string | null>(null);
   const undo = useUndo();
   const faces = useFoundFaces({
-    drive, folder, person, order, enabled: person !== undefined,
+    drive, folder, person, order: sort, enabled: person !== undefined,
     onNotice: (text, back) => (text && back ? (setNotice(null), undo.said(text, back)) : setNotice(text)),
   });
   const name = person ? (person.name ?? "No name yet") : "Person";
@@ -56,7 +56,7 @@ export default function PersonFacesPage() {
             )}
           </PageHeader>
           <Tabs drive={drive} folder={folder} person={personId} here="faces">
-            {faces.total > 1 && <OrderMenu value={order} options={Object.entries(FACE_ORDERS) as [FaceOrder, string][]} onChange={setOrder} />}
+            <ViewControls controls={[faces.total > 1 && order({ value: sort, options: Object.entries(FACE_ORDERS) as [FaceOrder, string][], onChange: setSort })]} />
           </Tabs>
           <ErrorNote>{way.error?.message ?? people.error?.message ?? (people.isSuccess && !person ? "This person is no longer here. Their faces may be with someone else now." : null)}</ErrorNote>
           {faces.list}

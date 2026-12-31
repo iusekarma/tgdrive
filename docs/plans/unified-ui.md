@@ -7,7 +7,7 @@ Tick steps off as they are done. Delete this file once all are, and the docs des
 
 - [x] 1. Shared pieces: the search box and its loader, one toast, one empty state, one page header
 - [x] 2. Uploads in the sidebar, with a page of their own
-- [ ] 3. Gallery, with the minimum match for content search
+- [x] 3. Gallery, with the minimum match for content search
 - [ ] 4. Face pictures in the background
 - [ ] 5. The remaining pages
 
@@ -54,7 +54,9 @@ results stay, dimmed. A first search shows placeholders. Folder pickers have it 
 
 **Minimum match**, for content search and Find similar:
 
-- A slider from More results to Closer matches, remembered in the browser. The middle is today's result.
+- A slider from More results to Closer matches in the **Search by content** dialog, not in the tab row: it is
+  set once, for every drive. Remembered in the browser. The middle is today's result.
+- **Show weaker matches**, at the end of the results or when there are none, loosens it for that search only.
 - Relative to the model's own floor (`text_floor`, `like_floor`), as raw scores differ between models.
 - It must move the spread below the best match too (`TEXT_SPREAD`, `LIKE_SPREAD` in `vision/search.py`),
   or lowering the floor often changes nothing.

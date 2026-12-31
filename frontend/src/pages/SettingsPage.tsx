@@ -230,7 +230,7 @@ export default function SettingsPage() {
               title="Hidden folders"
               state={hidden.data && (hiddenCount > 0 ? `${plural(hiddenCount, "folder")} kept out of Gallery` : "None. A folder’s menu in Files hides it from Gallery")}
             >
-              {hiddenCount > 0 && button("See them", "Hidden folders", () => navigate(`${photoFoldersUrl(drive)}#hidden-folders`))}
+              {hiddenCount > 0 && button("See them", "Hidden folders", () => navigate(`${photoFoldersUrl(drive)}?hidden=1#hidden-folders`))}
             </Setting>
             <Setting
               Icon={GalleryVerticalEnd}

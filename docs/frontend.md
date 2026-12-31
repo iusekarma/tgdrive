@@ -592,20 +592,28 @@ for the top of the drive), its albums (`/photos/albums`) and one album
 
 A folder is a place of its own: on its page the tabs lead to the folder's photos, people
 (`/photos/folders/:folderId/people`), folders (`/folders`) and albums (`/albums`, and `/albums/:albumId`), not the
-drive's (`Tabs` and `useFolderWay` in `components/galleryBars.tsx`). It shows what is in it at any depth, or, with **This
-folder only** (remembered), just what is right in it. On a person's page the tabs are Gallery, Faces, People and Folders, and
+drive's (`Tabs` and `useFolderWay` in `components/galleryBars.tsx`). The title is always the place (Gallery, the
+folder, the person), and the tab says which part of it. It shows what is in it at any depth, or, with **This
+folder only** (remembered), just what is right in it. On a person's page the tabs are Photos, Faces, People and Folders, and
 stay with them. `root`, the top of the drive, has the drive's tabs.
 
-The Folders page
+What a page shows and how (filters, order, tile size) it gives as a list to `ViewControls`
+(`components/viewControls.tsx`), which lays them out after the tabs, or behind one button where there is less room.
+Folders, albums and people are searched by name in the browser (`useListSearch` in `components/search.tsx`), by the
+server's own rules (`fuzzy.ts` is `backend/app/fuzzy.py` again: change both).
+
+The Folders and Albums pages are in `components/places.tsx`, with the card they share (`PlaceCard`) and its **⋯** menu:
+rename, open in Files, hide, move to the trash (with Undo), or delete an album. The Folders page
 lists folders by their newest file or by name (natural order, then by where they
 are; remembered as `tgdrive.photoFoldersByName`), either way round
-(`tgdrive.photoFoldersReversed`), and lists hidden ones apart, to show again, and a folder's menu in the file
-browser, or its **⋯** menu once inside it, hides or shows it (`useHideFolder`). When some files aren't dated by
+(`tgdrive.photoFoldersReversed`). Hidden ones are left out until **Show hidden** (`?hidden=1`, `useShowHidden`,
+the same for people), then listed below the others. A folder's menu in the file
+browser, on its card, or once inside it, hides or shows it (`useHideFolder`). When some files aren't dated by
 when they were taken, the timeline offers to read their dates on the server
 (`POST /gallery/dates`), shows the job's progress while it runs, and
 refreshes when it ends. New files are read on the way in, so this is
 mostly for older ones. Newest first, or oldest first (`order` on
-`GET /gallery`; the arrow button beside Starred, remembered as
+`GET /gallery`; the order menu beside Starred, remembered as
 `tgdrive.photosOldestFirst` for the timeline, folders and albums alike),
 under a heading per month
 (months as the server counts them, in UTC), in square tiles whose size is
@@ -629,7 +637,9 @@ in the selection menu, by a file (`?like=<id>`). Both show one section, best mat
 first, and a video opens at the moment found (`startOf`). `ContentSearchDialog`
 (`components/ContentSearch.tsx`) opens when it isn't set up yet, and from the
 **⋯** menu: choosing and downloading the model, turning it on in the drive, how far it
-is, changing the model, previews for videos with no picture, and turning it off.
+is, changing the model, previews for videos with no picture, and turning it off. Its **Minimum match** slider
+(`useMinimumMatch`, `match` on `GET /gallery`) is remembered in the browser, for every drive. **Show weaker matches** under
+the results lowers it for that search alone. A result's score shows on hover.
 
 A click opens the viewer over everything loaded, with Star (`s`) and Move to
 trash (Delete) for the file on screen (`onStar`, `onTrash`, passed by the gallery

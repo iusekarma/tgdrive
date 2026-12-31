@@ -56,6 +56,8 @@ KEPT = 600.0
 FOUND_MAX = 300
 #: How far below the best match the last one may be, for words and for photos like another.
 TEXT_SPREAD, LIKE_SPREAD = 0.1, 0.3
+#: How far the closest match asked for moves the floor, in spreads.
+MATCH_SHIFT = 0.6
 #: A video's frame this like one already kept adds nothing.
 SAME_FRAME = 0.9
 QUERIES_KEPT = 32
@@ -555,9 +557,9 @@ class VisionSearch:
         return self._queries[key]
 
     async def find(self, drive: Drive, items: list[Item], words: str | None = None,
-                   like: str | None = None) -> list[tuple[Item, Match]]:
+                   like: str | None = None, match: float = 0.0) -> list[tuple[Item, Match]]:
         """Those of `items` that `words` describe, or that are like the file
-        `like`, the best match first."""
+        `like`, the best match first. `match`: from -1, weaker matches too, to 1, only close ones."""
         self._check()
         if not self.ready:
             raise Conflict("the model isn't downloaded yet")
@@ -572,6 +574,8 @@ class VisionSearch:
             wanted, floor, spread = opened.files[like][1], model.like_floor, LIKE_SPREAD
         else:
             wanted, floor, spread = await self._query(model.id, " ".join(words.split())), model.text_floor, TEXT_SPREAD
+        # Both: where the best match is far above the floor, the spread is what leaves the rest out.
+        floor, spread = floor + match * MATCH_SHIFT * spread, spread * 2 ** -match
         by_id = {i.id: i for i in items if i.id != like}
         matches = await asyncio.to_thread(self._rank, opened, wanted, by_id.keys(), floor, spread)
         return [(by_id[m.id], m) for m in matches]

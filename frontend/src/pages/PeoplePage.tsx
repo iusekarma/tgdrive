@@ -1,21 +1,22 @@
-import { Check, CircleSlash, Eye, EyeOff, FolderInput, ScanFace, UserRound, UserRoundPen } from "lucide-react";
+import { Check, CircleSlash, FolderInput, ScanFace, UserRound, UserRoundPen } from "lucide-react";
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { api, type FaceOrder, type Person } from "../api";
 import { countText } from "../components/albums";
-import { Bar, Tabs, useFolderWay } from "../components/galleryBars";
+import { Bar, Tabs, useFolderWay, useShowHidden } from "../components/galleryBars";
 import { CardsSkeleton, Empty } from "../components/states";
-import { Menu, MenuChoice, MenuItem } from "../components/menu";
+import { Menu, MenuItem } from "../components/menu";
 import { BarButton, SelectionFrame } from "../components/browserBars";
-import { OrderMenu } from "../components/SortMenu";
-import { PageHeader, ShowMenu } from "../components/pageBars";
-import { SearchDrive } from "../components/finds";
+import { NoMatch } from "../components/finds";
+import { useListSearch } from "../components/search";
+import { PageHeader } from "../components/pageBars";
 import { FACE_ORDERS, useFaceOrder, useFoundFaces } from "../components/foundFaces";
 import { useUndo } from "../components/maybeFaces";
 import { confirmShown, FacesDialog, PersonPicture, useFaces, usePeople, useRefreshPeople, WhoDialog } from "../components/people";
 import { Dock, Notice, Page } from "../components/shell";
-import { Button, ErrorNote, Segmented } from "../components/ui";
+import { Button, ErrorNote } from "../components/ui";
+import { choice, order, ViewControls } from "../components/viewControls";
 import { useWork, WorkChip } from "../components/work";
 import { driveUrl, peopleUrl, personUrl } from "../format";
 import { useSavedChoice } from "../saved";
@@ -107,9 +108,9 @@ export default function PeoplePage() {
   const way = useFolderWay(drive, folder);
   const name = way.name;
   const { server, here, error: failed } = useFaces(drive);
-  const [order, setOrder] = useSavedChoice("tgdrive.peopleOrder", ORDERS, "files");
+  const [sort, setSort] = useSavedChoice("tgdrive.peopleOrder", ORDERS, "files");
   const [faceOrder, setFaceOrder] = useFaceOrder();
-  const people = usePeople(drive, here?.enabled === true, { alike: order === "alike", folder });
+  const people = usePeople(drive, here?.enabled === true, { alike: sort === "alike", folder });
   // Whether this folder is among what is looked through.
   const covered = !here?.folders || way.path.some((c) => here.folders?.includes(c.id)) || (folder !== null && !way.known);
   const refresh = useRefreshPeople(drive);
@@ -119,7 +120,13 @@ export default function PeoplePage() {
   const removed = byFace && show === "removed";
   const named = here?.enabled === true && show === "named";
   const shownAs: Shown = byFace || named ? (show as Shown) : "people";
-  const showAs = (next: Shown) => setParams(next === "people" ? {} : { show: next }, { replace: true });
+  const showAs = (next: Shown) => setParams((p) => {
+    const to = new URLSearchParams(p);
+    if (next === "people") to.delete("show");
+    else to.set("show", next);
+    if (next !== "people" && next !== "named") to.delete("q");   // it is of people
+    return to;
+  }, { replace: true });
   const [notice, setNotice] = useState<string | null>(null);
   const undo = useUndo();
   const faces = useFoundFaces({
@@ -127,13 +134,15 @@ export default function PeoplePage() {
     onNotice: (text, back) => (text && back ? (setNotice(null), undo.said(text, back)) : setNotice(text)),
   });
   const [setup, setSetup] = useState(false);
-  const [showHidden, setShowHidden] = useState(false);
+  const { showHidden, setShowHidden, hiddenControl } = useShowHidden();
+  const search = useListSearch("Search people", byFace ? "show" : undefined);
   const [naming, setNaming] = useState<Person | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const anchor = useRef<string | null>(null);
   const [joining, setJoining] = useState(false);
   const found = here?.enabled && !byFace ? (people.data?.people ?? []).filter((p) => !named || p.name !== null) : [];
-  const all = order === "name" ? byName(found) : found;
+  const matching = search.q && !byFace ? found.filter((p) => search.matches(p.name ?? "", ...p.other_names)) : found;
+  const all = sort === "name" ? byName(matching) : matching;
   const shown = all.filter((p) => !p.hidden && p.sure);
   const unsure = all.filter((p) => !p.hidden && !p.sure);
   const hidden = all.filter((p) => p.hidden);
@@ -198,15 +207,12 @@ export default function PeoplePage() {
   return (
     <>
       <Page>
-        <Bar
-          drive={drive}
-          steps={[...way.steps, { name: "People" }]}
-        >
-          <SearchDrive drive={drive} />
+        <Bar drive={drive} steps={[...way.steps, { name: "People" }]} covered={search.covered}>
+          {here?.enabled && search.box}
         </Bar>
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
           <PageHeader
-            title={`${removed ? "Not faces" : byFace ? "Faces" : "People"}${folder ? ` in ${name}` : ""}`}
+            title={folder ? name : "Gallery"}
             actions={
               <>
                 {byFace && faces.total > 0 && (
@@ -238,12 +244,6 @@ export default function PeoplePage() {
                             Open {name} in Files
                           </MenuItem>
                         )}
-                        {hidden.length > 0 && (
-                          <MenuItem onSelect={() => (close(), setShowHidden(!showHidden))}>
-                            {showHidden ? <EyeOff size={16} /> : <Eye size={16} />}
-                            {showHidden ? "Don’t show hidden" : `Show ${hidden.length.toLocaleString()} hidden`}
-                          </MenuItem>
-                        )}
                       </>
                     )}
                   </Menu>
@@ -253,10 +253,11 @@ export default function PeoplePage() {
           >
             {!here?.enabled
               ? server?.available && !here ? "Loading…" : "Who is in your photos and videos"
-              : byFace ? faces.text : people.isPending ? "Loading…" : [
+              : byFace ? `${faces.text}${removed && faces.total > 0 ? ", said not to be one" : ""}` : people.isPending ? "Loading…" : [
                 (shown.length > 0 || unsure.length === 0) && `${shown.length.toLocaleString()} ${named ? "named" : shown.length === 1 ? "person" : "people"}`,
                 unsure.length > 0 && `${unsure.length.toLocaleString()} less certain`,
               ].filter(Boolean).join(" · ")}
+            {search.q && !byFace && ` matching “${search.q}”`}
             {folder && (
               <Link to={peopleUrl(drive)} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
                 Show all of {drive}
@@ -270,24 +271,14 @@ export default function PeoplePage() {
             )}
           </PageHeader>
           <Tabs drive={drive} folder={folder} here="people">
-            {here?.enabled && (
-              <>
-                <span className="hidden @3xl:block">
-                  <Segmented label="What to show" value={shownAs} onChange={showAs} options={SHOWN} />
-                </span>
-                <ShowMenu on={byFace || named} className="@3xl:hidden">
-                  {(close) =>
-                    SHOWN.map(({ value, label }) => (
-                      <MenuChoice key={value} on={shownAs === value} onSelect={() => (close(), showAs(value))}>
-                        {label}
-                      </MenuChoice>
-                    ))
-                  }
-                </ShowMenu>
-              </>
-            )}
-            {all.length > 1 && <OrderMenu value={order} options={Object.entries(ORDERS) as [Order, string][]} onChange={setOrder} />}
-            {byFace && faces.total > 1 && <OrderMenu value={faceOrder} options={Object.entries(FACE_ORDERS) as [FaceOrder, string][]} onChange={setFaceOrder} />}
+            <ViewControls
+              controls={[
+                here?.enabled === true && choice({ label: "What to show", value: shownAs, onChange: showAs, options: SHOWN }),
+                !byFace && hiddenControl(hidden.length),
+                found.length > 1 && order({ value: sort, options: Object.entries(ORDERS) as [Order, string][], onChange: setSort }),
+                byFace && faces.total > 1 && order({ value: faceOrder, options: Object.entries(FACE_ORDERS) as [FaceOrder, string][], onChange: setFaceOrder }),
+              ]}
+            />
           </Tabs>
           <ErrorNote>{(failed ?? way.error ?? people.error)?.message}</ErrorNote>
           {folder && here?.enabled && !covered && (
@@ -309,7 +300,12 @@ export default function PeoplePage() {
               </span>
             </Empty>
           )}
-          {named && people.isSuccess && all.length === 0 && (
+          {search.q && found.length > 0 && listed.length === 0 && (
+            <NoMatch drive={drive} q={search.q} fuzzy={search.fuzzy} where="one of someone’s names">
+              {hidden.length > 0 && <Button size="sm" onClick={() => setShowHidden(true)}>Show {hidden.length.toLocaleString()} hidden</Button>}
+            </NoMatch>
+          )}
+          {named && people.isSuccess && found.length === 0 && (
             <Empty title="No one has a name yet" Icon={UserRound}>
               {folder ? "Whoever you named shows up here if they are in this folder." : "Whoever you give a name shows up here."}
               <span className="mt-4 block">
@@ -317,7 +313,7 @@ export default function PeoplePage() {
               </span>
             </Empty>
           )}
-          {here?.enabled && !byFace && !named && people.isSuccess && all.length === 0 && (
+          {here?.enabled && !byFace && !named && people.isSuccess && found.length === 0 && (
             <Empty title={looking || here.grouping || !server?.ready ? "No one yet" : "No one found"} Icon={UserRound}>
               {looking || here.grouping || !server?.ready
                 ? "People show up here as photos are looked at."
@@ -326,7 +322,7 @@ export default function PeoplePage() {
                   : "Someone shows up here once they are in at least three photos."}
               {here.with_faces > 0 && (
                 <span className="mt-4 block">
-                  <Button onClick={() => setParams({ show: "faces" }, { replace: true })}>See every face</Button>
+                  <Button onClick={() => showAs("faces")}>See every face</Button>
                 </span>
               )}
             </Empty>

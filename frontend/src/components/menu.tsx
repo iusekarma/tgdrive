@@ -193,6 +193,16 @@ export function MenuChoice({ on, onSelect, children }: { on: boolean; onSelect: 
   );
 }
 
+/** Something that is on or off, ticked when it is. */
+export function MenuFlag({ on, onSelect, children }: { on: boolean; onSelect: () => void; children: ReactNode }) {
+  return (
+    <button type="button" role="menuitemcheckbox" aria-checked={on} className={MENU_ROW} onClick={onSelect}>
+      <Check size={15} className={on ? "text-accent" : "invisible"} aria-hidden="true" />
+      {children}
+    </button>
+  );
+}
+
 export function MenuHeading({ children }: { children: ReactNode }) {
   return <p className="px-2.5 pb-1 pt-1.5 text-xs text-muted">{children}</p>;
 }

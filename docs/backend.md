@@ -861,7 +861,8 @@ does so too. Turning it on in the drive, or changing where to look, always looks
 **Searching.** `find()` opens the drive's vectors into memory (dropped when the
 drive is locked, or after 10 minutes) and compares all of them; no index is
 needed for the tens of thousands of files a drive has. Matches below the
-model's floor, or far below the best one, are left out. What the gallery's
+model's floor, or far below the best one, are left out. `match` (-1 to 1, 0 as
+usual) moves both, in proportion to the model's own, so it means the same with any model. What the gallery's
 other filters leave out is left out here too.
 
 **Debugging.** With `TGDRIVE_DEBUG`, a photo's or video's Details say whether

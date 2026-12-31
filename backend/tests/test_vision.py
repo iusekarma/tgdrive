@@ -189,6 +189,26 @@ class VisionApi(unittest.TestCase):
         self.assertEqual(self.ids(like=c), [])
         self.find(404, like="nothing")
 
+    def test_how_close_a_match_has_to_be(self):
+        faint = self.c.post(f"{DRIVE}/folders", json={"name": "Faint"}).json()["id"]
+        # As close to red as 1, 0.93, 0.85, and, on its own, 0.17: less than is a match.
+        near = [self.upload(f"{i}.png", picture(p)) for i, p in enumerate(["red", (240, 95, 0), (210, 130, 0)])]
+        far = self.upload("far.png", picture((45, 180, 180)), faint)
+        self.turn_on()
+        self.assertEqual(self.ids(content="red"), near[:2])
+        self.assertEqual(self.ids(content="red", match=0), near[:2])
+        self.assertEqual(self.ids(content="red", match=-1), near)
+        self.assertEqual(self.ids(content="red", match=1), near[:1])
+        self.assertEqual(self.ids(content="red", folder=faint), [])
+        self.assertEqual(self.ids(content="red", folder=faint, match=-1), [far])
+        # Like the last of them: 0.98, 0.85.
+        self.assertEqual(self.ids(like=near[2]), [near[1], near[0]])
+        self.assertEqual(self.ids(like=near[2], match=1), [near[1], near[0]])
+        self.assertEqual(self.ids(like=near[0], match=1), [near[1], near[2]])
+        self.assertEqual(self.ids(like=far), [])
+        self.assertEqual(self.ids(like=far, match=-1)[0], near[2])   # 0.51
+        self.find(422, content="red", match=1.5)
+
     def test_larger_frames_of_a_video(self):
         """Sent while its preview is made, they are looked at instead of it."""
         self.turn_on()

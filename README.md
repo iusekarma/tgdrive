@@ -642,7 +642,7 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | GET · PUT | `/api/drives/{name}/vision` | Whether it is on in the drive, the files still to look at (`missing`), those with no picture (`blank`) and the job / turn it on or off (`enabled`; off deletes what was made) |
 | PATCH · POST | `/api/drives/{name}/vision` · `/vision/look` | `auto`: whether new files are looked at by themselves / look at all that wait |
 | POST | `/api/drives/{name}/vision/previews` | With `TGDRIVE_FFMPEG`: make previews of the videos with no picture, to be looked at |
-| GET | `/api/drives/{name}/gallery?content=X` · `?like=ID` | Photos and videos that look like the words, or like a file, best first, each with its `score` and, in a video, the `moment` in seconds |
+| GET | `/api/drives/{name}/gallery?content=X` · `?like=ID` | Photos and videos that look like the words, or like a file, best first, each with its `score` and, in a video, the `moment` in seconds; `match`, from -1 to 1, has weaker matches too, or only closer ones |
 | GET · PUT · DELETE | `/api/drives/{name}/music` | The music library's settings, counts and tag reading / create it or change its settings (`{"folders", ...}`) / turn it off |
 | GET | `/api/drives/{name}/music/home` | The Home page: the mixes (`refresh` to make them again; `playing`, the song playing, for Supremacy; `tz`), recent listens and queues, top albums and artists of the last 30 days, albums added last |
 | GET | `/api/drives/{name}/music/mixes/{id}` · `/similar/{id}` | A mix with its songs / songs like a song (`count`) |

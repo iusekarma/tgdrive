@@ -12,6 +12,7 @@ import { SongList } from "../music/SongList";
 import { countText, Picture } from "./albums";
 import { useContentSearch } from "./ContentSearch";
 import { foundBy, personCount, PersonPicture } from "./people";
+import { Empty } from "./states";
 import { ICON_BUTTON } from "./ui";
 
 /** How many of each kind show at first, and once all are asked for. */
@@ -195,5 +196,19 @@ export function SearchDrive({ drive }: { drive: string }) {
     <Link to={driveUrl(drive)} state={{ search: true }} aria-label={`Search ${drive}`} title={`Search ${drive}`} className={ICON_BUTTON}>
       <Search size={17} aria-hidden="true" />
     </Link>
+  );
+}
+
+/** None of a page's cards go by what was typed. `children`: what else there is to say. */
+export function NoMatch({ drive, q, fuzzy, where, children }: { drive: string; q: string; fuzzy: boolean; where: string; children?: ReactNode }) {
+  return (
+    <Empty title={`Nothing matches “${q}”`} Icon={Search}>
+      Every word has to {fuzzy ? "be close to one" : "be"} in {where}.
+      {!fuzzy && " “Similar names” in the search box also finds those spelled a little differently."}
+      <span className="mt-4 flex flex-wrap justify-center gap-2">
+        {children}
+        <SearchAll drive={drive} q={q} />
+      </span>
+    </Empty>
   );
 }
