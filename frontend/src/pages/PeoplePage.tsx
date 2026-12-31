@@ -1,20 +1,21 @@
-import { Check, CircleSlash, Eye, EyeOff, FolderInput, ScanFace, UserRound, UserRoundPen, X } from "lucide-react";
+import { Check, CircleSlash, Eye, EyeOff, FolderInput, ScanFace, UserRound, UserRoundPen } from "lucide-react";
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { api, type FaceOrder, type Person } from "../api";
 import { countText } from "../components/albums";
-import { Bar, CardsSkeleton, Empty, Tabs, useFolderWay } from "../components/galleryBars";
+import { Bar, Tabs, useFolderWay } from "../components/galleryBars";
+import { CardsSkeleton, Empty } from "../components/states";
 import { Menu, MenuChoice, MenuItem } from "../components/menu";
 import { BarButton, SelectionFrame } from "../components/browserBars";
 import { OrderMenu } from "../components/SortMenu";
-import { ShowMenu } from "../components/pageBars";
+import { PageHeader, ShowMenu } from "../components/pageBars";
 import { SearchDrive } from "../components/finds";
 import { FACE_ORDERS, useFaceOrder, useFoundFaces } from "../components/foundFaces";
 import { useUndo } from "../components/maybeFaces";
 import { confirmShown, FacesDialog, PersonPicture, useFaces, usePeople, useRefreshPeople, WhoDialog } from "../components/people";
-import { Dock, Page, Toast } from "../components/shell";
-import { Button, ErrorNote, ICON_BUTTON, Segmented } from "../components/ui";
+import { Dock, Notice, Page } from "../components/shell";
+import { Button, ErrorNote, Segmented } from "../components/ui";
 import { useWork, WorkChip } from "../components/work";
 import { driveUrl, peopleUrl, personUrl } from "../format";
 import { useSavedChoice } from "../saved";
@@ -204,69 +205,70 @@ export default function PeoplePage() {
           <SearchDrive drive={drive} />
         </Bar>
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
-          <div className="flex flex-wrap items-end gap-x-2 gap-y-3">
-            <div className="min-w-0 flex-1 basis-72">
-              <h1 className="text-2xl font-semibold tracking-tight">{`${removed ? "Not faces" : byFace ? "Faces" : "People"}${folder ? ` in ${name}` : ""}`}</h1>
-              <p className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
-                {!here?.enabled
-                  ? server?.available && !here ? "Loading…" : "Who is in your photos and videos"
-                  : byFace ? faces.text : people.isPending ? "Loading…" : [
-                    (shown.length > 0 || unsure.length === 0) && `${shown.length.toLocaleString()} ${named ? "named" : shown.length === 1 ? "person" : "people"}`,
-                    unsure.length > 0 && `${unsure.length.toLocaleString()} less certain`,
-                  ].filter(Boolean).join(" · ")}
-                {folder && (
-                  <Link to={peopleUrl(drive)} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
-                    Show all of {drive}
-                  </Link>
+          <PageHeader
+            title={`${removed ? "Not faces" : byFace ? "Faces" : "People"}${folder ? ` in ${name}` : ""}`}
+            actions={
+              <>
+                {byFace && faces.total > 0 && (
+                  <Button size="sm" disabled={faces.gathering} title={removed ? "All of these (Ctrl+A)" : "Every face but those already named or marked as no one (Ctrl+A)"} onClick={() => void faces.selectAll()}>
+                    Select all
+                  </Button>
                 )}
-                <WorkChip tasks={work} onDetails={() => setSetup(true)} />
-                {here?.enabled && work.length === 0 && (server?.ready === false || looking) && (
-                  <button type="button" onClick={() => setSetup(true)} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
-                    {server?.ready === false ? "The model isn’t here yet" : `${here.missing.toLocaleString()} still to look at`}
-                  </button>
+                {folder && !removed && here?.enabled && here.with_faces > 0 && (
+                  <Button size="sm" disabled={faces.gathering} title="Give every face in this folder that has no name yet the same one" onClick={() => void faces.nameAll()}>
+                    <UserRoundPen size={14} aria-hidden="true" />
+                    Everyone here is…
+                  </Button>
                 )}
-              </p>
-            </div>
-            {byFace && faces.total > 0 && (
-              <Button size="sm" disabled={faces.gathering} title={removed ? "All of these (Ctrl+A)" : "Every face but those already named or marked as no one (Ctrl+A)"} onClick={() => void faces.selectAll()}>
-                Select all
-              </Button>
-            )}
-            {folder && !removed && here?.enabled && here.with_faces > 0 && (
-              <Button size="sm" disabled={faces.gathering} title="Give every face in this folder that has no name yet the same one" onClick={() => void faces.nameAll()}>
-                <UserRoundPen size={14} aria-hidden="true" />
-                Everyone here is…
-              </Button>
-            )}
-            {here?.enabled && (
-              <Menu label="People settings">
-                {(close) => (
-                  <>
-                    <MenuItem onSelect={() => (close(), setSetup(true))}>
-                      <ScanFace size={16} />
-                      Find people…
-                    </MenuItem>
-                    <MenuItem onSelect={() => (close(), showAs(removed ? "people" : "removed"))}>
-                      <CircleSlash size={16} />
-                      {removed ? "Back to people" : "What you said isn’t a face"}
-                    </MenuItem>
-                    {folder && (
-                      <MenuItem onSelect={() => (close(), navigate(driveUrl(drive, folder)))}>
-                        <FolderInput size={16} />
-                        Open {name} in Files
-                      </MenuItem>
+                {here?.enabled && (
+                  <Menu label="People settings">
+                    {(close) => (
+                      <>
+                        <MenuItem onSelect={() => (close(), setSetup(true))}>
+                          <ScanFace size={16} />
+                          Find people…
+                        </MenuItem>
+                        <MenuItem onSelect={() => (close(), showAs(removed ? "people" : "removed"))}>
+                          <CircleSlash size={16} />
+                          {removed ? "Back to people" : "What you said isn’t a face"}
+                        </MenuItem>
+                        {folder && (
+                          <MenuItem onSelect={() => (close(), navigate(driveUrl(drive, folder)))}>
+                            <FolderInput size={16} />
+                            Open {name} in Files
+                          </MenuItem>
+                        )}
+                        {hidden.length > 0 && (
+                          <MenuItem onSelect={() => (close(), setShowHidden(!showHidden))}>
+                            {showHidden ? <EyeOff size={16} /> : <Eye size={16} />}
+                            {showHidden ? "Don’t show hidden" : `Show ${hidden.length.toLocaleString()} hidden`}
+                          </MenuItem>
+                        )}
+                      </>
                     )}
-                    {hidden.length > 0 && (
-                      <MenuItem onSelect={() => (close(), setShowHidden(!showHidden))}>
-                        {showHidden ? <EyeOff size={16} /> : <Eye size={16} />}
-                        {showHidden ? "Don’t show hidden" : `Show ${hidden.length.toLocaleString()} hidden`}
-                      </MenuItem>
-                    )}
-                  </>
+                  </Menu>
                 )}
-              </Menu>
+              </>
+            }
+          >
+            {!here?.enabled
+              ? server?.available && !here ? "Loading…" : "Who is in your photos and videos"
+              : byFace ? faces.text : people.isPending ? "Loading…" : [
+                (shown.length > 0 || unsure.length === 0) && `${shown.length.toLocaleString()} ${named ? "named" : shown.length === 1 ? "person" : "people"}`,
+                unsure.length > 0 && `${unsure.length.toLocaleString()} less certain`,
+              ].filter(Boolean).join(" · ")}
+            {folder && (
+              <Link to={peopleUrl(drive)} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+                Show all of {drive}
+              </Link>
             )}
-          </div>
+            <WorkChip tasks={work} onDetails={() => setSetup(true)} />
+            {here?.enabled && work.length === 0 && (server?.ready === false || looking) && (
+              <button type="button" onClick={() => setSetup(true)} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+                {server?.ready === false ? "The model isn’t here yet" : `${here.missing.toLocaleString()} still to look at`}
+              </button>
+            )}
+          </PageHeader>
           <Tabs drive={drive} folder={folder} here="people">
             {here?.enabled && (
               <>
@@ -364,12 +366,7 @@ export default function PeoplePage() {
         </main>
         <Dock>
           {notice && (
-            <Toast>
-              <span className="min-w-0 truncate">{notice}</span>
-              <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss" className={ICON_BUTTON}>
-                <X size={16} />
-              </button>
-            </Toast>
+            <Notice onDismiss={() => setNotice(null)}>{notice}</Notice>
           )}
           {undo.toast}
           {selecting && (

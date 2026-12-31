@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, ApiError, type FaceOrder, type FoundFace, type FoundFile, type Person, type WhichFaces } from "../api";
 import { useSavedChoice } from "../saved";
 import { BarButton, SelectionFrame } from "./browserBars";
-import { Empty } from "./galleryBars";
+import { Empty } from "./states";
 import { assignAll, faceName, FacePicture, FACES_AT_ONCE as AT_ONCE, LookAgainDialog, peopleKey, putBack, rejectAll, removeAll, restoreAll, unsayAll, useRefreshPeople, WhoDialog, whyMaybe, withWhy } from "./people";
 import { ErrorNote } from "./ui";
 import { Viewer } from "./viewer";

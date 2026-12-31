@@ -541,8 +541,9 @@ people by name (or another name you gave them, like a pet name or a handle: **Ot
 their menu), photo albums, and artists, albums and songs in the music library, and leads to
 the same search in Gallery. Every word you type must appear in
 the name. Names are decrypted in memory for each search, about half a second
-per 100,000 items. The **≈** button in the box turns on fuzzy search, there and in
-the Gallery and Music search boxes: names with a typo's difference ("vaction") or letters left
+per 100,000 items. Under the box you choose how to search (or press `/` again in the empty box):
+**Exact names**, **Similar names** or, in files and Gallery, **Content**, for what is in a photo.
+With similar names, in Music too, names with a typo's difference ("vaction") or letters left
 out ("itbch" for "Italy Beach") match too, though numbers have to be right. The choice is
 remembered in the browser. Where a folder is picked (to move things to, for the
 music library, or to find people in) a search box finds folders anywhere in the drive.

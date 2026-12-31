@@ -24,16 +24,15 @@ import {
   Trash2,
   Upload,
   Users,
-  X,
   Wrench,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { api, ApiError, type Crumb, type Entry, type FileInfo } from "../api";
 import { infoKey } from "../fileinfo";
 import { ReformatDialog, useRewrite } from "../components/driveDialogs";
-import { AddCards, AddMenu, Breadcrumbs, downloadZip as zip, FilterTabs, RewriteMenuItem, SearchBox, SelectionBar, ShortcutsDialog } from "../components/browserBars";
+import { AddCards, AddMenu, Breadcrumbs, downloadZip as zip, FilterTabs, RewriteMenuItem, SelectionBar, ShortcutsDialog } from "../components/browserBars";
 import { AddToAlbumDialog, hiddenKey, PhotosMenuItem, useHideFolder } from "../components/albums";
 import { FeedLink, FeedMenuItem } from "../components/feed";
 import { usePeopleHere } from "../components/people";
@@ -42,8 +41,11 @@ import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
 import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
 import { GridView, ListingSkeleton, ListView, type ListingHandle, type ListingProps } from "../components/listing";
 import { DeleteMenuItem, Menu, MENU_ROW, MenuDivider, MenuItem } from "../components/menu";
-import { Dock, Page, Toast, Topbar } from "../components/shell";
+import { Dock, Notice, Page, Toast, Topbar } from "../components/shell";
+import { ContentSearchDialog, useContentSearch } from "../components/ContentSearch";
+import { SearchBox, type SearchMode } from "../components/search";
 import { SortMenu } from "../components/SortMenu";
+import { dimmed, Empty } from "../components/states";
 import { Viewer } from "../components/viewer";
 import { Button, ErrorNote, ICON_BUTTON, TileSizeToggle, useSavedTileSize, useSavedView, ViewToggle } from "../components/ui";
 import { LinksDialog } from "../components/LinksDialog";
@@ -65,7 +67,7 @@ import {
 import { beginRun, endRun, stopRun, takeNote, useRuns, type Run, type RunKind } from "../runs";
 import { driveDebugPath, useDebug } from "../debug";
 import { DEFAULT_SORT, sortByColumn, sortEntries, useSavedSort, type Sort } from "../sorting";
-import { driveUrl, duplicatesUrl, feedUrl, formatSize, peopleUrl, previewKind, settingsUrl, trashUrl } from "../format";
+import { driveUrl, duplicatesUrl, feedUrl, formatSize, peopleUrl, photoFolderUrl, photosUrl, previewKind, settingsUrl, trashUrl } from "../format";
 import {
   forgetThumbnails, hasNoCover, hasNoTags, hasSongInfo, regenerateThumbnail,
 } from "../thumbs";
@@ -83,6 +85,7 @@ type Open =
   | { type: "make"; what: "thumbnail" | "video preview"; todo: Entry[]; failed: Entry[]; start: (files: Entry[]) => void }
   | { type: "reformat" }
   | { type: "shortcuts" }
+  | { type: "contentSearch" }
   | { type: "addToAlbum"; entries: Entry[] }
   | null;
 
@@ -109,17 +112,6 @@ function summarize(entries: Entry[]): string {
     parts.push(formatSize(files.reduce((sum, e) => sum + e.size, 0)));
   }
   return parts.join(", ") || "Empty";
-}
-
-/** In place of a listing there is nothing in. */
-function Empty({ icon, title, children }: { icon: ReactNode; title: string; children?: ReactNode }) {
-  return (
-    <div className="flex flex-col items-center px-4 py-20 text-center">
-      <span className="flex h-12 w-12 items-center justify-center rounded-xl bg-ink/6 text-muted">{icon}</span>
-      <p className="mt-4 max-w-full break-words text-sm font-medium">{title}</p>
-      {children && <p className="mt-1 max-w-sm text-pretty text-sm text-muted">{children}</p>}
-    </div>
-  );
 }
 
 /** Shortcuts stay off while typing, but not while a selection checkbox has focus. */
@@ -150,6 +142,8 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   const [filter, setFilter] = useState<Category | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [fuzzy, setFuzzy] = useFuzzySearch();
+  /** What is typed is for searching by content, which Gallery does: Enter goes there. */
+  const [byContent, setByContent] = useState(false);
   /** The cards for adding files are in view, so the top bar needn't offer it too. */
   const [cardsInView, setCardsInView] = useState(true);
   const [view, changeView] = useSavedView("tgdrive.view");
@@ -185,10 +179,16 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
   // Follow the URL (Back, opening a folder) without undoing a space typed between words.
   useEffect(() => setTyped((t) => (t.trim() === query ? t : query)), [query]);
   useEffect(() => {
-    if (typed.trim() === query) return;
+    if (byContent || typed.trim() === query) return;
     const timer = setTimeout(() => setParams(searchParams(typed, wide), { replace: true }), 250);
     return () => clearTimeout(timer);
-  }, [typed, query, wide, setParams]);
+  }, [typed, query, wide, byContent, setParams]);
+  // Another folder is searched by names again, from an empty box.
+  useEffect(() => {
+    setByContent(false);
+    setTyped(query);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drive, parent]);
   const searching = query !== "";
   // Sent here to search, by a page without a search box. Only once: Back finds the page as it was.
   const toSearch = (location.state as { search?: boolean } | null)?.search === true;
@@ -1028,6 +1028,22 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
     onStar: (entry, on) => void setStar([entry], on),
   };
 
+  const vision = useContentSearch(drive);
+  function searchContent() {
+    const q = typed.trim();
+    if (q) navigate(`${scope === null ? photosUrl(drive) : photoFolderUrl(drive, scope)}?${new URLSearchParams({ q, by: "content" })}`);
+  }
+  function changeMode(next: SearchMode) {
+    if (next === "content") {
+      if (!vision.ready) setOpen({ type: "contentSearch" });
+      else if (typed.trim()) searchContent();
+      else setByContent(true);
+      return;
+    }
+    setByContent(false);
+    setFuzzy(next === "similar");
+  }
+
   function clearSearch() {
     setTyped("");
     setParams({}, { replace: true });
@@ -1095,12 +1111,16 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
             <Breadcrumbs drive={drive} path={crumbs} end={starred ? "Starred" : undefined} />
           </div>
           <SearchBox
-            label={`Search ${searched}`}
+            label={byContent ? "Describe a photo" : `Search ${searched}`}
             value={typed}
             onChange={setTyped}
             onClear={clearSearch}
-            fuzzy={fuzzy}
-            onFuzzy={setFuzzy}
+            mode={byContent ? "content" : fuzzy ? "similar" : "exact"}
+            modes={vision.server ? ["exact", "similar", "content"] : undefined}
+            onMode={changeMode}
+            hint={byContent ? "Describe a photo, like “dog on a beach”. Enter shows what is found in Gallery." : undefined}
+            onEnter={byContent ? searchContent : undefined}
+            busy={!byContent && (typed.trim() !== query || (searching && (stale || library.stale)))}
             expanded={searchOpen || typed !== ""}
             onExpand={setSearchOpen}
             inputRef={searchInput}
@@ -1317,7 +1337,11 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
           {(searching ? search.isPending : starred ? starredList.isPending : listing.isPending) && <ListingSkeleton />}
 
           {library.error && !search.error && <ErrorNote>{library.error.message}</ErrorNote>}
-          {library.finds && <Finds drive={drive} q={query} fuzzy={fuzzy} finds={library.finds} />}
+          {library.finds && (
+            <div className={dimmed(library.stale)}>
+              <Finds drive={drive} q={query} fuzzy={fuzzy} finds={library.finds} />
+            </div>
+          )}
           {library.any && everything.length > 0 && <h2 className="mt-6 text-[13px] font-semibold text-muted">Files and folders</h2>}
 
           {everything.length > 0 && (
@@ -1345,75 +1369,52 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
           )}
 
           {searching && search.data && !stale && !library.stale && !library.any && entries.length === 0 && (
-            <Empty icon={<SearchX size={20} aria-hidden="true" />} title="No matches">
+            <Empty Icon={SearchX} title="No matches">
               Nothing in {searched} has a name {fuzzy ? "close to" : "matching"} “{query}”.
-              {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
+              {!fuzzy && " “Similar names” in the search box also finds those spelled a little differently."}
             </Empty>
           )}
 
           {starred && !searching && starredList.data && entries.length === 0 && (
-            <Empty icon={<Star size={20} aria-hidden="true" />} title="Nothing is starred yet">
+            <Empty Icon={Star} title="Nothing is starred yet">
               Star files and folders from their menu to keep them here, wherever they are in {drive}.
             </Empty>
           )}
 
           {!gathered && listing.data && entries.length === 0 && (
-            <Empty icon={<Upload size={20} aria-hidden="true" />} title="This folder is empty">
+            <Empty Icon={Upload} title="This folder is empty">
               Drop files or folders anywhere on this page, or add some.
             </Empty>
           )}
 
-          {entries.length > 0 && view === "list" && (
-            <ListView
-              {...listingProps}
-              sort={sort}
-              onSort={(key) => changeSort(sortByColumn(sort ?? { ...DEFAULT_SORT, key: "type" }, key))}
-              onSelectAll={() => (allSelected ? clearSelection() : selectAll())}
-              onDownloadZip={(entry) => void downloadZip([entry])}
-            />
-          )}
+          <div className={dimmed(searching && stale)}>
+            {entries.length > 0 && view === "list" && (
+              <ListView
+                {...listingProps}
+                sort={sort}
+                onSort={(key) => changeSort(sortByColumn(sort ?? { ...DEFAULT_SORT, key: "type" }, key))}
+                onSelectAll={() => (allSelected ? clearSelection() : selectAll())}
+                onDownloadZip={(entry) => void downloadZip([entry])}
+              />
+            )}
 
-          {entries.length > 0 && view === "grid" && <GridView {...listingProps} size={tileSize} />}
+            {entries.length > 0 && view === "grid" && <GridView {...listingProps} size={tileSize} />}
+          </div>
         </main>
 
         <Dock>
           {notice && (
-            <Toast>
-              <span className="min-w-0">{notice}</span>
-              <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss" className={ICON_BUTTON}>
-                <X size={16} />
-              </button>
-            </Toast>
+            <Notice onDismiss={() => setNotice(null)}>{notice}</Notice>
           )}
           {trashed && (
-            <Toast>
-              <span className="min-w-0 truncate">
-                Moved {trashed.entries.length === 1 ? trashed.entries[0].name : `${trashed.entries.length} items`} to the trash
-              </span>
-              <span className="flex items-center">
-                <Button size="sm" onClick={() => void undoTrash(trashed)}>
-                  Undo
-                </Button>
-                <button type="button" onClick={() => setTrashed(null)} aria-label="Dismiss" className={`${ICON_BUTTON} ml-1`}>
-                  <X size={16} />
-                </button>
-              </span>
-            </Toast>
+            <Notice onUndo={() => void undoTrash(trashed)} onDismiss={() => setTrashed(null)}>
+              Moved {trashed.entries.length === 1 ? trashed.entries[0].name : `${trashed.entries.length} items`} to the trash
+            </Notice>
           )}
           {undoable && (
-            <Toast>
-              <span className="min-w-0 truncate">
-                Renamed {undoable.length} {undoable.length === 1 ? "item" : "items"}
-              </span>
-              <span className="flex items-center">
-                <Button size="sm" onClick={() => void undoRename(undoable)}>
-                  Undo
-                </Button>
-                <button type="button" onClick={() => setUndoable(null)} aria-label="Dismiss" className={`${ICON_BUTTON} ml-1`}>
-                  <X size={16} />
-                </button>
-              </span>
-            </Toast>
+            <Notice onUndo={() => void undoRename(undoable)} onDismiss={() => setUndoable(null)}>
+              Renamed {undoable.length} {undoable.length === 1 ? "item" : "items"}
+            </Notice>
           )}
           {making.map((run) => (
             <Toast key={run.id}>
@@ -1594,6 +1595,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
       )}
       {open?.type === "make" && <MakeDialog {...open} onClose={close} />}
       {open?.type === "reformat" && <ReformatDialog drive={drive} onClose={close} />}
+      {open?.type === "contentSearch" && <ContentSearchDialog drive={drive} onClose={close} />}
       {open?.type === "shortcuts" && <ShortcutsDialog onClose={close} />}
     </>
   );

@@ -76,6 +76,36 @@ export function Trail({ steps, most = 3, label = "Location" }: { steps: Step[]; 
   );
 }
 
+/** What a page is of: its title, a line about it (`children`, of a fixed height, so what comes and goes in it
+ * moves nothing), and what can be done with it. The same on every page, so the tabs under it stay put. */
+export function PageHeader({ title, picture, also, actions, children }: {
+  title: string;
+  /** Before the title: someone's face. */
+  picture?: ReactNode;
+  /** Right under the title: their other names. */
+  also?: ReactNode;
+  actions?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="flex flex-wrap items-end gap-x-2 gap-y-3">
+      <div className="flex min-w-0 flex-1 basis-40 items-end gap-4">
+        {picture}
+        <div className="min-w-0 flex-1">
+          <h1 className="truncate text-2xl font-semibold tracking-tight" title={title}>
+            {title}
+          </h1>
+          {also}
+          <div className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
+            {children}
+          </div>
+        </div>
+      </div>
+      {actions}
+    </div>
+  );
+}
+
 export type Tab = { key: string; label: string; to: string };
 
 const pill = (on: boolean) =>

@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient, useIsFetching } from "@tanstack/react-query";
 import { Music, Settings2 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
@@ -14,7 +14,8 @@ import {
   type Song,
   type SongSort,
 } from "../api";
-import { SearchBox } from "../components/browserBars";
+import { SearchBox, useSearchKey } from "../components/search";
+import { CardsSkeleton, dimmed } from "../components/states";
 import { TabRow, Trail, type Step } from "../components/pageBars";
 import { OrderMenu } from "../components/SortMenu";
 import { Page, Topbar } from "../components/shell";
@@ -249,11 +250,12 @@ function GenreView({ drive, name }: { drive: string; name: string }) {
 function SearchResults({ drive, q, fuzzy }: { drive: string; q: string; fuzzy: boolean }) {
   const results = useQuery({ queryKey: ["music", drive, "search", q, fuzzy], queryFn: () => api.searchMusic(drive, q, fuzzy, 12), placeholderData: (prev) => prev });
   const data = results.data;
-  if (!data) return <Empty>Searching…</Empty>;
+  if (results.error) return <Empty>{results.error.message}</Empty>;
+  if (!data) return <CardsSkeleton columns={{ gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))" }} />;
   const { totals } = data;
   const none = !totals.songs && !totals.albums && !totals.artists;
   return (
-    <>
+    <div className={dimmed(results.isPlaceholderData)}>
       <h1 className="truncate text-2xl font-semibold tracking-tight">Results for “{q}”</h1>
       <div className="mb-6 mt-1 flex h-7 items-center gap-3 text-sm text-muted">
         <p className="truncate">In Music</p>
@@ -262,7 +264,7 @@ function SearchResults({ drive, q, fuzzy }: { drive: string; q: string; fuzzy: b
       {none && (
         <Empty>
           Nothing matches “{q}”.
-          {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
+          {!fuzzy && " “Similar names” in the search box also finds those spelled a little differently."}
         </Empty>
       )}
       {data.artists.length > 0 && (
@@ -283,7 +285,7 @@ function SearchResults({ drive, q, fuzzy }: { drive: string; q: string; fuzzy: b
           <Songs drive={drive} filter={{ q, fuzzy }} source={`search “${q}”`} />
         </>
       )}
-    </>
+    </div>
   );
 }
 
@@ -363,6 +365,8 @@ export default function MusicPage() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [fuzzy, setFuzzy] = useFuzzySearch();
   const searchInput = useRef<HTMLInputElement>(null);
+  useSearchKey(searchInput, setSearchOpen);
+  const looking = useIsFetching({ queryKey: ["music", drive, "search"] }) > 0;
   const q = params.get("q") ?? "";
   const [typed, setTyped] = useState(q);
 
@@ -474,8 +478,9 @@ export default function MusicPage() {
               value={typed}
               onChange={setTyped}
               onClear={() => setTyped("")}
-              fuzzy={fuzzy}
-              onFuzzy={setFuzzy}
+              mode={fuzzy ? "similar" : "exact"}
+              onMode={(mode) => setFuzzy(mode === "similar")}
+              busy={typed !== q || (q !== "" && looking)}
               expanded={searchOpen || typed !== ""}
               onExpand={setSearchOpen}
               inputRef={searchInput}

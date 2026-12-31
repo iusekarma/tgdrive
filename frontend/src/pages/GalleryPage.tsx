@@ -23,7 +23,6 @@ import {
   UserRound,
   Users,
   UserX,
-  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -32,21 +31,23 @@ import { api, ApiError, type PhotoAlbum, type Entry, type FileFace, type Gallery
 import {
   AddToAlbumDialog, albumsKey, countText, DeleteAlbumDialog, foldersKey, hiddenKey, Picture, useHideFolder,
 } from "../components/albums";
-import { BarButton, downloadZip, SearchBox, SelectionBar } from "../components/browserBars";
+import { BarButton, downloadZip, SelectionBar } from "../components/browserBars";
 import { BulkRenameDialog, type Renamed } from "../components/BulkRenameDialog";
 import { OrderMenu } from "../components/SortMenu";
 import { ContentSearchDialog, useContentSearch } from "../components/ContentSearch";
 import { FeedLink, FeedMenuItem, FeedSettingsDialog, useFeedSettings } from "../components/feed";
 import { DeleteNodeDialog, MoveDialog, NameDialog } from "../components/fileDialogs";
 import { Menu, MENU_ROW, MenuChoice, MenuDivider, MenuHeading, MenuItem } from "../components/menu";
-import { ShowMenu } from "../components/pageBars";
-import { Bar, CardsSkeleton, Empty, Tabs, TilesSkeleton, useFolderWay } from "../components/galleryBars";
+import { PageHeader, ShowMenu } from "../components/pageBars";
+import { SearchBox, type SearchMode } from "../components/search";
+import { Bar, Tabs, useFolderWay } from "../components/galleryBars";
+import { CardsSkeleton, dimmed, Empty, TilesSkeleton } from "../components/states";
 import { FolderName } from "../components/FolderPicker";
 import { MaybeReview, MaybeStrip, useUndo } from "../components/maybeFaces";
 import { ChoosePictureDialog } from "../components/ChoosePicture";
 import { confirmShown, FrameDialog, LookAgainDialog, OtherNamesDialog, PersonPicture, useFrames, usePeople, useFaces, useRefreshPeople, WhoDialog } from "../components/people";
-import { Dock, Page, Toast } from "../components/shell";
-import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, Segmented, TileSizeToggle, useSavedTileSize, type TileSize } from "../components/ui";
+import { Dock, Notice, Page } from "../components/shell";
+import { Button, Dialog, DialogActions, ErrorNote, Segmented, TileSizeToggle, useSavedTileSize, type TileSize } from "../components/ui";
 import { Cycle } from "../components/listing";
 import { canSheet } from "../sheets";
 import { Viewer } from "../components/viewer";
@@ -135,7 +136,9 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
   // By what is in the photos (?by=content), or like one of them (?like=its id), the best match first.
   const vision = useContentSearch(drive);
   const like = params.get("like");
-  const byContent = params.get("by") === "content";
+  // A search that is on is what the URL says; the next one, as was last chosen.
+  const [preferContent, setPreferContent] = useSavedFlag("tgdrive.contentSearch");
+  const byContent = params.get("by") === "content" || (q === "" && preferContent && vision.ready);
   const ranked = like !== null || (byContent && q !== "");
   const [typed, setTyped] = useState(q);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -147,7 +150,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
     const next = typed.trim();
     if (next === q) return;
     const by: Record<string, string> = byContent ? { by: "content" } : {};
-    const timer = setTimeout(() => setParams(next ? { q: next, ...by } : by, { replace: true }), byContent ? 400 : 250);
+    const timer = setTimeout(() => setParams(next ? { q: next, ...by } : {}, { replace: true }), byContent ? 400 : 250);
     return () => clearTimeout(timer);
   }, [typed, q, byContent, setParams]);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
@@ -272,7 +275,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
   useEffect(() => {
     setSelected(new Set());
     anchor.current = null;
-  }, [drive, albumId, kind, starredOnly, rightHere, q, byContent, like]);
+  }, [drive, albumId, kind, starredOnly, rightHere, q, ranked, like]);
 
   // Fetch more as the end of what is loaded comes near.
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = gallery;
@@ -437,14 +440,14 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
             ? [{ name: "Folders", to: photoFoldersUrl(drive) }, { name: title }]
             : [];
 
-  function toggleContent() {
-    if (!byContent && !vision.ready) {
-      setDialog("content");
-      return;
-    }
-    const next = typed.trim();
-    setParams({ ...(next ? { q: next } : {}), ...(byContent ? {} : { by: "content" }) }, { replace: true });
-    searchInput.current?.focus();
+  /** Changes how to search, what is typed looked for again. */
+  function changeMode(next: SearchMode) {
+    if (next === "content" && !vision.ready) return setDialog("content");
+    setPreferContent(next === "content");
+    if (next !== "content") setFuzzy(next === "similar");
+    const words = typed.trim();
+    if (words) setParams({ q: words, ...(next === "content" ? { by: "content" } : {}) }, { replace: true });
+    else if (params.has("by")) setParams({}, { replace: true });
   }
 
   /** Shows what looks like a file, with Back to where this was. */
@@ -471,192 +474,195 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
             value={typed}
             onChange={setTyped}
             onClear={() => setTyped("")}
-            fuzzy={fuzzy}
-            onFuzzy={setFuzzy}
-            content={byContent}
-            onContent={vision.server ? toggleContent : undefined}
+            mode={byContent ? "content" : fuzzy ? "similar" : "exact"}
+            modes={vision.server ? ["exact", "similar", "content"] : undefined}
+            onMode={changeMode}
+            busy={typed.trim() !== q || ((q !== "" || like !== null) && (gallery.isPending || gallery.isPlaceholderData))}
             expanded={searchOpen || typed !== ""}
             onExpand={setSearchOpen}
             inputRef={searchInput}
           />
         </Bar>
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
-          <div className="flex flex-wrap items-end gap-x-4 gap-y-3">
-            {person && <PersonPicture drive={drive} person={person} className="h-16 w-16" />}
-            <div className="min-w-0 flex-1">
-              <h1 className="truncate text-2xl font-semibold tracking-tight">{title}</h1>
-              {person && person.other_names.length > 0 && (
+          <PageHeader
+            title={title}
+            picture={person && <PersonPicture drive={drive} person={person} className="h-16 w-16 shrink-0" />}
+            also={
+              person && person.other_names.length > 0 && (
                 <p className="truncate text-sm text-muted" title={person.other_names.join(", ")}>
                   Also {person.other_names.join(", ")}
                 </p>
+              )
+            }
+            actions={
+              <>
+                {(timeline || (folderId && folderId !== "root" && !personId) || (personId && folderId === null && !byFolder)) && (
+                  <FeedLink
+                    drive={drive}
+                    to={personId ? feedUrl(drive, within, personId, starredOnly) : feedUrl(drive, timeline ? null : folderId, null, starredOnly)}
+                    title={
+                      personId
+                        ? "The photos and videos they are in, one at a time"
+                        : timeline
+                          ? "Photos and videos one at a time"
+                          : "This folder’s photos and videos, and those of the folders in it, one at a time"
+                    }
+                  />
+                )}
+                {timeline && (
+                  <Menu label="Gallery settings">
+                    {(close) => (
+                      <>
+                        {vision.server && (
+                          <MenuItem onSelect={() => (close(), setDialog("content"))}>
+                            <ScanSearch size={16} />
+                            Search by content…
+                          </MenuItem>
+                        )}
+                        <MenuItem onSelect={() => (close(), setDialog("feed"))}>
+                          <GalleryVerticalEnd size={16} />
+                          Feed…
+                        </MenuItem>
+                      </>
+                    )}
+                  </Menu>
+                )}
+                {person && (
+                  <Menu label="Person actions">
+                    {(close) => (
+                      <>
+                        <MenuItem onSelect={() => (close(), setDialog("who"))}>
+                          <Pencil size={16} />
+                          {person.name ? "Rename…" : "Add a name…"}
+                        </MenuItem>
+                        {person.name && (
+                          <MenuItem onSelect={() => (close(), setDialog("otherNames"))}>
+                            <AtSign size={16} />
+                            Other names…
+                          </MenuItem>
+                        )}
+                        <MenuItem onSelect={() => (close(), setDialog("picture"))}>
+                          <ImageIcon size={16} />
+                          Choose their picture…
+                        </MenuItem>
+                        <MenuItem onSelect={() => (close(), setDialog("merge"))}>
+                          <Users size={16} />
+                          Same person as…
+                        </MenuItem>
+                        <MenuItem onSelect={() => (close(), void say(() => api.updatePerson(drive, person.id, { hidden: !person.hidden }), "Couldn't change that."))}>
+                          {person.hidden ? <Eye size={16} /> : <EyeOff size={16} />}
+                          {person.hidden ? "Show in People" : "Hide from People"}
+                        </MenuItem>
+                        <MenuDivider />
+                        <MenuItem onSelect={() => (close(), setDialog("regroup"))}>
+                          <RotateCcw size={16} />
+                          Forget and regroup…
+                        </MenuItem>
+                      </>
+                    )}
+                  </Menu>
+                )}
+                {folderId && !personId && (
+                  <Menu label="Folder actions">
+                    {(close) => (
+                      <>
+                        <MenuItem
+                          onSelect={() => {
+                            close();
+                            navigate(driveUrl(drive, folderId === "root" ? null : folderId));
+                          }}
+                        >
+                          <FolderInput size={16} />
+                          Open in Files
+                        </MenuItem>
+                        {folderId !== "root" && <FeedMenuItem drive={drive} folder={folderId} close={close} />}
+                        {folderId !== "root" && (
+                          <MenuItem onSelect={() => (close(), void hideFolder(folderId, !folderHidden).catch((e) => setNotice(e.message)))}>
+                            {folderHidden ? <Eye size={16} /> : <EyeOff size={16} />}
+                            {folderHidden ? "Show in Gallery" : "Hide from Gallery"}
+                          </MenuItem>
+                        )}
+                      </>
+                    )}
+                  </Menu>
+                )}
+                {albumId && album.data && (
+                  <Menu label="Album actions">
+                    {(close) => (
+                      <>
+                        <MenuItem onSelect={() => (close(), setDialog("rename"))}>
+                          <Pencil size={16} />
+                          Rename album
+                        </MenuItem>
+                        <MenuItem onSelect={() => (close(), void setCover(null))}>
+                          <ImageIcon size={16} />
+                          Use the newest as cover
+                        </MenuItem>
+                        <MenuDivider />
+                        <MenuItem danger onSelect={() => (close(), setDialog("delete"))}>
+                          <Trash2 size={16} />
+                          Delete album
+                        </MenuItem>
+                      </>
+                    )}
+                  </Menu>
+                )}
+              </>
+            }
+          >
+            <span className="truncate">
+              {folder && personId && `${folder.name} · `}
+              {foldersShown && (theirFolders.data ? `In ${theirFolders.data.folders.length.toLocaleString()} ${theirFolders.data.folders.length === 1 ? "folder" : "folders"} · ` : "")}
+              {gallery.isPending ? "Loading…" : gallery.isPlaceholderData ? "Searching…" : countText(total)}
+              {like && " like the one you chose"}
+              {q && !gallery.isPending && !gallery.isPlaceholderData && ` matching “${q}”`}
+              {kind !== "all" && ` (${kind === "image" ? "photos" : "videos"} only)`}
+              {starredOnly && " · starred"}
+              {within && (
+                <>
+                  {" in "}
+                  <FolderName drive={drive} id={within} />
+                </>
               )}
-              <p className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
-                <span className="truncate">
-                  {folder && personId && `${folder.name} · `}
-                  {foldersShown && (theirFolders.data ? `In ${theirFolders.data.folders.length.toLocaleString()} ${theirFolders.data.folders.length === 1 ? "folder" : "folders"} · ` : "")}
-                  {gallery.isPending ? "Loading…" : gallery.isPlaceholderData ? "Searching…" : countText(total)}
-                  {like && " like the one you chose"}
-                  {q && !gallery.isPending && !gallery.isPlaceholderData && ` matching “${q}”`}
-                  {kind !== "all" && ` (${kind === "image" ? "photos" : "videos"} only)`}
-                  {starredOnly && " · starred"}
-                  {within && (
-                    <>
-                      {" in "}
-                      <FolderName drive={drive} id={within} />
-                    </>
-                  )}
-                  {page && rightHere && hasInner && " right in this folder"}
-                  {folderHidden && " · hidden from Gallery"}
-                </span>
-                {within && (
-                  <Link to={personId ? personUrl(drive, personId) : albumUrl(drive, albumId ?? "")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
-                    Show all
-                  </Link>
-                )}
-                {person && !person.name && (
-                  <button type="button" onClick={() => setDialog("who")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
-                    Add a name
-                  </button>
-                )}
-                {timeline && q && !byContent && <SearchAll drive={drive} q={q} />}
-                {like && (
-                  <button type="button" onClick={() => setParams({})} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
-                    Show all
-                  </button>
-                )}
-                {(byContent || like) && !doing("vision") && vision.here?.enabled && vision.here.missing > 0 && (
-                  <button type="button" onClick={() => setDialog("content")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
-                    {vision.here.missing.toLocaleString()} not searchable yet
-                  </button>
-                )}
-                {(timeline || byContent || like) && <WorkChip tasks={work} onDetails={work[0]?.kind === "dates" ? undefined : () => setDialog("content")} />}
-                {!reading && !doing("dates") && (
-                  undated > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => void readDates()}
-                      title="Read when they were taken from the files themselves, on the server: photos' EXIF, and MP4 and MOV videos' creation time"
-                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-ink/6 px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/10"
-                    >
-                      <CalendarClock size={14} aria-hidden="true" />
-                      Read dates of {undated.toLocaleString()}
-                    </button>
-                  )
-                )}
-              </p>
-            </div>
-            {(timeline || (folderId && folderId !== "root" && !personId) || (personId && folderId === null && !byFolder)) && (
-              <FeedLink
-                drive={drive}
-                to={personId ? feedUrl(drive, within, personId, starredOnly) : feedUrl(drive, timeline ? null : folderId, null, starredOnly)}
-                title={
-                  personId
-                    ? "The photos and videos they are in, one at a time"
-                    : timeline
-                      ? "Photos and videos one at a time"
-                      : "This folder’s photos and videos, and those of the folders in it, one at a time"
-                }
-              />
+              {page && rightHere && hasInner && " right in this folder"}
+              {folderHidden && " · hidden from Gallery"}
+            </span>
+            {within && (
+              <Link to={personId ? personUrl(drive, personId) : albumUrl(drive, albumId ?? "")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+                Show all
+              </Link>
             )}
-            {timeline && (
-              <Menu label="Gallery settings">
-                {(close) => (
-                  <>
-                    {vision.server && (
-                      <MenuItem onSelect={() => (close(), setDialog("content"))}>
-                        <ScanSearch size={16} />
-                        Search by content…
-                      </MenuItem>
-                    )}
-                    <MenuItem onSelect={() => (close(), setDialog("feed"))}>
-                      <GalleryVerticalEnd size={16} />
-                      Feed…
-                    </MenuItem>
-                  </>
-                )}
-              </Menu>
+            {person && !person.name && (
+              <button type="button" onClick={() => setDialog("who")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+                Add a name
+              </button>
             )}
-            {person && (
-              <Menu label="Person actions">
-                {(close) => (
-                  <>
-                    <MenuItem onSelect={() => (close(), setDialog("who"))}>
-                      <Pencil size={16} />
-                      {person.name ? "Rename…" : "Add a name…"}
-                    </MenuItem>
-                    {person.name && (
-                      <MenuItem onSelect={() => (close(), setDialog("otherNames"))}>
-                        <AtSign size={16} />
-                        Other names…
-                      </MenuItem>
-                    )}
-                    <MenuItem onSelect={() => (close(), setDialog("picture"))}>
-                      <ImageIcon size={16} />
-                      Choose their picture…
-                    </MenuItem>
-                    <MenuItem onSelect={() => (close(), setDialog("merge"))}>
-                      <Users size={16} />
-                      Same person as…
-                    </MenuItem>
-                    <MenuItem onSelect={() => (close(), void say(() => api.updatePerson(drive, person.id, { hidden: !person.hidden }), "Couldn't change that."))}>
-                      {person.hidden ? <Eye size={16} /> : <EyeOff size={16} />}
-                      {person.hidden ? "Show in People" : "Hide from People"}
-                    </MenuItem>
-                    <MenuDivider />
-                    <MenuItem onSelect={() => (close(), setDialog("regroup"))}>
-                      <RotateCcw size={16} />
-                      Forget and regroup…
-                    </MenuItem>
-                  </>
-                )}
-              </Menu>
+            {timeline && q && !byContent && <SearchAll drive={drive} q={q} />}
+            {like && (
+              <button type="button" onClick={() => setParams({})} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+                Show all
+              </button>
             )}
-            {folderId && !personId && (
-              <Menu label="Folder actions">
-                {(close) => (
-                  <>
-                    <MenuItem
-                      onSelect={() => {
-                        close();
-                        navigate(driveUrl(drive, folderId === "root" ? null : folderId));
-                      }}
-                    >
-                      <FolderInput size={16} />
-                      Open in Files
-                    </MenuItem>
-                    {folderId !== "root" && <FeedMenuItem drive={drive} folder={folderId} close={close} />}
-                    {folderId !== "root" && (
-                      <MenuItem onSelect={() => (close(), void hideFolder(folderId, !folderHidden).catch((e) => setNotice(e.message)))}>
-                        {folderHidden ? <Eye size={16} /> : <EyeOff size={16} />}
-                        {folderHidden ? "Show in Gallery" : "Hide from Gallery"}
-                      </MenuItem>
-                    )}
-                  </>
-                )}
-              </Menu>
+            {ranked && !doing("vision") && vision.here?.enabled && vision.here.missing > 0 && (
+              <button type="button" onClick={() => setDialog("content")} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+                {vision.here.missing.toLocaleString()} not searchable yet
+              </button>
             )}
-            {albumId && album.data && (
-              <Menu label="Album actions">
-                {(close) => (
-                  <>
-                    <MenuItem onSelect={() => (close(), setDialog("rename"))}>
-                      <Pencil size={16} />
-                      Rename album
-                    </MenuItem>
-                    <MenuItem onSelect={() => (close(), void setCover(null))}>
-                      <ImageIcon size={16} />
-                      Use the newest as cover
-                    </MenuItem>
-                    <MenuDivider />
-                    <MenuItem danger onSelect={() => (close(), setDialog("delete"))}>
-                      <Trash2 size={16} />
-                      Delete album
-                    </MenuItem>
-                  </>
-                )}
-              </Menu>
+            {(timeline || ranked) && <WorkChip tasks={work} onDetails={work[0]?.kind === "dates" ? undefined : () => setDialog("content")} />}
+            {!reading && !doing("dates") && (
+              undated > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void readDates()}
+                  title="Read when they were taken from the files themselves, on the server: photos' EXIF, and MP4 and MOV videos' creation time"
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-ink/6 px-2.5 text-[13px] text-ink transition-colors hover:bg-ink/10"
+                >
+                  <CalendarClock size={14} aria-hidden="true" />
+                  Read dates of {undated.toLocaleString()}
+                </button>
+              )
             )}
-          </div>
+          </PageHeader>
 
           <Tabs drive={drive} folder={scope} person={personId} here={albumId ? "albums" : byFolder || (folderId && !page) ? "folders" : "photos"}>
             {foldersShown ? sorted.menu : (
@@ -787,7 +793,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                 {right
                   ? `Every word has to ${fuzzy ? "be close to one" : "be"} in the file’s name.`
                   : `Every word has to ${fuzzy ? "be close to one" : "be"} in the file’s name, in the name of a folder it is in, or in that of someone in it.`}
-                {!fuzzy && " Fuzzy search (≈ in the search box) also finds names spelled a little differently."}
+                {!fuzzy && " “Similar names” in the search box also finds those spelled a little differently."}
                 {timeline && !starredOnly && " Folders hidden from Gallery aren’t searched."}
               </Empty>
             ) : starredOnly ? (
@@ -824,7 +830,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
           {foldersShown && theirFolders.isPending && <CardsSkeleton columns={CARDS} />}
 
           {months.map(({ month, items }) => (
-            <section key={month} className="mt-5" aria-label={month ? monthName(month) : "Best matches"}>
+            <section key={month} className={`mt-5 ${dimmed(gallery.isPlaceholderData)}`} aria-label={month ? monthName(month) : "Best matches"}>
               <h2 className="mb-2 text-sm font-semibold">
                 {month ? monthName(month) : "Best matches first"}
                 {month && (
@@ -853,49 +859,26 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
 
         <Dock>
           {notice && (
-            <Toast>
-              <span className="min-w-0">{notice}</span>
-              <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss" className={ICON_BUTTON}>
-                <X size={16} />
-              </button>
-            </Toast>
+            <Notice onDismiss={() => setNotice(null)}>{notice}</Notice>
           )}
           {maybes.toast}
           {renamed && (
-            <Toast>
-              <span className="min-w-0 truncate">
-                Renamed {renamed.length.toLocaleString()} {renamed.length === 1 ? "item" : "items"}
-              </span>
-              <Button
-                size="sm"
-                onClick={() =>
-                  void act(() => api.renameMany(drive, renamed.map((r) => ({ id: r.id, name: r.from }))), "Couldn't undo the rename.").then((ok) => ok && setRenamed(null))
-                }
-              >
-                Undo
-              </Button>
-              <button type="button" onClick={() => setRenamed(null)} aria-label="Dismiss" className={ICON_BUTTON}>
-                <X size={16} />
-              </button>
-            </Toast>
+            <Notice
+              onUndo={() =>
+                void act(() => api.renameMany(drive, renamed.map((r) => ({ id: r.id, name: r.from }))), "Couldn't undo the rename.").then((ok) => ok && setRenamed(null))
+              }
+              onDismiss={() => setRenamed(null)}
+            >
+              Renamed {renamed.length.toLocaleString()} {renamed.length === 1 ? "item" : "items"}
+            </Notice>
           )}
           {trashed && (
-            <Toast>
-              <span className="min-w-0 truncate">
-                Moved {trashed.length === 1 ? "1 item" : `${trashed.length} items`} to the trash
-              </span>
-              <Button
-                size="sm"
-                onClick={() =>
-                  void act(() => api.restore(drive, trashed), "Couldn't take that out of the trash.").then(() => setTrashed(null))
-                }
-              >
-                Undo
-              </Button>
-              <button type="button" onClick={() => setTrashed(null)} aria-label="Dismiss" className={ICON_BUTTON}>
-                <X size={16} />
-              </button>
-            </Toast>
+            <Notice
+              onUndo={() => void act(() => api.restore(drive, trashed), "Couldn't take that out of the trash.").then(() => setTrashed(null))}
+              onDismiss={() => setTrashed(null)}
+            >
+              Moved {trashed.length === 1 ? "1 item" : `${trashed.length} items`} to the trash
+            </Notice>
           )}
           {selecting && (
             <SelectionBar
@@ -1315,10 +1298,9 @@ function FoldersView({ drive, within }: { drive: string; within: string | null }
     <Page>
       <Bar drive={drive} steps={[...way.steps, { name: "Folders" }]} />
       <main className="px-4 pb-32 pt-6 @3xl:px-8">
-        <h1 className="truncate text-2xl font-semibold tracking-tight">{within ? `Folders in ${way.name}` : "Folders"}</h1>
-        <p className="mt-1 text-sm text-muted">
-          {folders.isPending ? "Loading…" : `${shown.length} ${shown.length === 1 ? "folder" : "folders"} with photos or videos`}
-        </p>
+        <PageHeader title={within ? `Folders in ${way.name}` : "Folders"}>
+          <span className="truncate">{folders.isPending ? "Loading…" : `${shown.length} ${shown.length === 1 ? "folder" : "folders"} with photos or videos`}</span>
+        </PageHeader>
         <Tabs drive={drive} folder={within} here="folders">
           {menu}
         </Tabs>
@@ -1397,10 +1379,9 @@ function AlbumsView({ drive, within }: { drive: string; within: string | null })
       <Page>
         <Bar drive={drive} steps={[...way.steps, { name: "Albums" }]} />
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
-          <h1 className="truncate text-2xl font-semibold tracking-tight">{within ? `Albums with photos from ${way.name}` : "Albums"}</h1>
-          <p className="mt-1 text-sm text-muted">
-            {albums.isPending ? "Loading…" : `${list.length} ${list.length === 1 ? "album" : "albums"}`}
-          </p>
+          <PageHeader title={within ? `Albums with photos from ${way.name}` : "Albums"}>
+            <span className="truncate">{albums.isPending ? "Loading…" : `${list.length} ${list.length === 1 ? "album" : "albums"}`}</span>
+          </PageHeader>
           <Tabs drive={drive} folder={within} here="albums">
             {!within && (
               <Button size="sm" onClick={() => setCreating(true)}>

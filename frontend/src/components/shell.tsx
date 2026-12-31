@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Menu as MenuIcon } from "lucide-react";
+import { Menu as MenuIcon, X } from "lucide-react";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Outlet, useLocation, useNavigationType } from "react-router-dom";
 
@@ -10,7 +10,7 @@ import { useSavedFlag } from "../saved";
 import { MasterPasswordDialog } from "./driveDialogs";
 import Sidebar from "./Sidebar";
 import SnapshotBanner from "./SnapshotBanner";
-import { ICON_BUTTON } from "./ui";
+import { Button, ICON_BUTTON } from "./ui";
 import { useTasks } from "./work";
 
 const OpenDrawer = createContext<() => void>(() => undefined);
@@ -240,5 +240,29 @@ export function Toast({ children }: { children: ReactNode }) {
     >
       {children}
     </div>
+  );
+}
+
+/** Something that happened, said in the dock until it is dismissed. With `onUndo`, a way to take it back. */
+export function Notice({ children, onDismiss, onUndo, busy = false }: {
+  children: ReactNode;
+  onDismiss: () => void;
+  onUndo?: () => void;
+  busy?: boolean;
+}) {
+  return (
+    <Toast>
+      <span className="min-w-0 break-words">{children}</span>
+      <span className="flex shrink-0 items-center gap-1">
+        {onUndo && (
+          <Button size="sm" disabled={busy} onClick={onUndo}>
+            Undo
+          </Button>
+        )}
+        <button type="button" onClick={onDismiss} aria-label="Dismiss" title="Dismiss" className={ICON_BUTTON}>
+          <X size={16} aria-hidden="true" />
+        </button>
+      </span>
+    </Toast>
   );
 }

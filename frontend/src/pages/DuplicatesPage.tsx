@@ -9,7 +9,7 @@ import { HashDialog } from "../components/driveDialogs";
 import { SearchDrive } from "../components/finds";
 import { FolderDuplicates } from "../components/FolderDuplicates";
 import { Thumb } from "../components/listing";
-import { Dock, Page, Toast, Topbar } from "../components/shell";
+import { Dock, Notice, Page, Toast, Topbar } from "../components/shell";
 import { Button, ErrorNote, ICON_BUTTON, Segmented } from "../components/ui";
 import { Viewer } from "../components/viewer";
 import { Offer, useWork, WorkChip } from "../components/work";
@@ -340,17 +340,9 @@ function FileDuplicates({
           </Toast>
         ) : (
           trashed && (
-            <Toast>
-              <span>{files(trashed.length)} moved to the trash</span>
-              <span className="flex items-center">
-                <Button size="sm" disabled={busy} onClick={() => void undo(trashed)}>
-                  Undo
-                </Button>
-                <Button size="sm" onClick={() => setTrashed(null)}>
-                  Dismiss
-                </Button>
-              </span>
-            </Toast>
+            <Notice busy={busy} onUndo={() => void undo(trashed)} onDismiss={() => setTrashed(null)}>
+              {files(trashed.length)} moved to the trash
+            </Notice>
           )
         )}
       </Dock>

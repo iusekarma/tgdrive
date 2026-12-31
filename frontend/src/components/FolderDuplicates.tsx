@@ -6,7 +6,7 @@ import { Link } from "react-router-dom";
 import { api, type DuplicateScope, type Entry, type FolderPair, type MergeDone, type PairedFolder, type PlannedFile, type PlannedFiles } from "../api";
 import { driveUrl, formatSize, previewKind } from "../format";
 import { Thumb } from "./listing";
-import { Dock, Toast } from "./shell";
+import { Dock, Notice } from "./shell";
 import { Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 import { Viewer } from "./viewer";
 
@@ -100,17 +100,9 @@ export function FolderDuplicates({ drive, scope, note }: { drive: string; scope:
       </main>
       <Dock>
         {done && (
-          <Toast>
-            <span>{done.text}</span>
-            <span className="flex items-center">
-              <Button size="sm" disabled={busy} onClick={() => void undo(done.result)}>
-                Undo
-              </Button>
-              <Button size="sm" onClick={() => setDone(null)}>
-                Dismiss
-              </Button>
-            </span>
-          </Toast>
+          <Notice busy={busy} onUndo={() => void undo(done.result)} onDismiss={() => setDone(null)}>
+            {done.text}
+          </Notice>
         )}
       </Dock>
       {merging && (

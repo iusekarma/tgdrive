@@ -8,8 +8,9 @@ import { peopleUrl, personUrl } from "../format";
 import { everyFace, facesText, FaceViewer, useFoundFaces } from "./foundFaces";
 import { Bar, useFolderWay } from "./galleryBars";
 import { assignAll, FacePicture, peopleKey, useFaces, unsayAll, usePeople, useRefreshPeople, whyMaybe } from "./people";
-import { Dock, Page, Toast } from "./shell";
-import { Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, useSubmit } from "./ui";
+import { PageHeader } from "./pageBars";
+import { Dock, Notice, Page } from "./shell";
+import { Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 
 // The blurry faces that are only maybe someone's: a few above their photos, to
 // say yes or no to, and all of them on a page of their own.
@@ -32,15 +33,13 @@ export function useUndo() {
     setAll((was) => [...was, { text, undo }]);
   };
   const toast = last && (
-    <Toast>
-      <span className="min-w-0">{error ?? last.text}</span>
-      <Button size="sm" disabled={busy} onClick={() => void run(async () => (await last.undo(), setAll((was) => was.filter((s) => s !== last))))}>
-        Undo
-      </Button>
-      <button type="button" onClick={() => setAll([])} aria-label="Dismiss" className={ICON_BUTTON}>
-        <X size={16} />
-      </button>
-    </Toast>
+    <Notice
+      busy={busy}
+      onUndo={() => void run(async () => (await last.undo(), setAll((was) => was.filter((s) => s !== last))))}
+      onDismiss={() => setAll([])}
+    >
+      {error ?? last.text}
+    </Notice>
   );
   return { said, toast };
 }
@@ -194,34 +193,30 @@ export function MaybeReview() {
           steps={[...way.steps, { name: "People", to: peopleUrl(drive, folder) }, { name, to: back }, { name: "Maybe" }]}
         />
         <main className="px-4 pb-32 pt-6 @3xl:px-8">
-          <div className="flex flex-wrap items-end gap-x-2 gap-y-3">
-            <div className="min-w-0 flex-1 basis-72">
-              <h1 className="truncate text-2xl font-semibold tracking-tight">Maybe {person?.name ?? "them"}</h1>
-              <p className="mt-1 flex h-7 items-center gap-3 text-sm text-muted" aria-live="polite">
-                {person && faces.text}
-                <Link to={back} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
-                  Back to their photos
-                </Link>
-                {reading > 0 && <span className="truncate">Reading {reading === 1 ? "1 photo" : `${reading.toLocaleString()} photos`}…</span>}
-              </p>
-            </div>
-            {faces.total > 0 && (
-              <Button size="sm" disabled={faces.gathering} title="Every face here (Ctrl+A)" onClick={() => void faces.selectAll()}>
-                Select all
-              </Button>
-            )}
-          </div>
+          <PageHeader
+            title={`Maybe ${person?.name ?? "them"}`}
+            actions={
+              <>
+                {faces.total > 0 && (
+                  <Button size="sm" disabled={faces.gathering} title="Every face here (Ctrl+A)" onClick={() => void faces.selectAll()}>
+                    Select all
+                  </Button>
+                )}
+              </>
+            }
+          >
+            {person && faces.text}
+            <Link to={back} className="shrink-0 text-[13px] text-accent underline underline-offset-2">
+              Back to their photos
+            </Link>
+            {reading > 0 && <span className="truncate">Reading {reading === 1 ? "1 photo" : `${reading.toLocaleString()} photos`}…</span>}
+          </PageHeader>
           <ErrorNote>{people.error?.message ?? (people.isSuccess && !person ? "This person is no longer here. Their photos may be with someone else now." : null)}</ErrorNote>
           {faces.list}
         </main>
         <Dock>
           {notice && (
-            <Toast>
-              <span className="min-w-0">{notice}</span>
-              <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss" className={ICON_BUTTON}>
-                <X size={16} />
-              </button>
-            </Toast>
+            <Notice onDismiss={() => setNotice(null)}>{notice}</Notice>
           )}
           {undo.toast}
           {faces.bar}

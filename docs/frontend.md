@@ -130,7 +130,7 @@ From the `lg` breakpoint up the panel scrolls inside the window; below it the
 window scrolls and the sidebar is a drawer (a modal `<dialog>`). `Page` is the
 scrolling part, `Topbar` sticks to its top, and `Dock` floats over its foot,
 above the uploads panel, which shares its height as `--uploads`. `Toast` is one
-message in the dock. The master password dialog lives here too. Above it all,
+message in the dock, and `Notice` one with Undo and Dismiss. The master password dialog lives here too. Above it all,
 `SnapshotBanner` polls `GET /api/snapshot` every minute and, while another
 server has stored a newer snapshot, shows "Not backed up" with what to run.
 Below the
@@ -151,10 +151,30 @@ the row of tabs under it, which sticks and holds the page's controls at its end;
 it stays on an album's, a person's or an artist's page too, with the tab they are
 under on. `ShowMenu` holds those controls where there is no room for them.
 
+`PageHeader` is what a page starts with: a picture where there is one, the title, a line of
+a fixed height about it, and its actions. Its height doesn't depend on what is in the line,
+so the tabs stay put from page to page.
+
 Shared by them all too: `OrderMenu` (`components/SortMenu.tsx`), what a list is
 sorted by; `SelectionFrame` and `BarButton` (`components/browserBars.tsx`), the
 bar while something is selected, with `SelectionBar` in it for files, in Gallery as
 well; and `DriveGate`, below.
+
+## components/search.tsx
+
+`SearchBox`, the search box in the top bar of Files, Gallery and Music. While it has the focus, a
+row under it has the ways to search (`SearchMode`): **Exact names**, **Similar names** (`fuzzy=true`;
+matching is the server's, see `fuzzy.py`) and, in Files and Gallery, **Content**. `/` in the
+empty box goes to the next. The choice is one for all the boxes, kept in `localStorage`: `tgdrive.fuzzySearch`
+(`useFuzzySearch`), and `tgdrive.contentSearch` for Gallery, where the URL's `?by=content` says what
+a search that is on is by. While `busy` (from the first letter typed until its results are in) the
+magnifier is a spinner; what was found before stays, dimmed (`dimmed` in `states.tsx`).
+`PlainSearchBox` is the one for picking a folder (`folderSearch.tsx`), and `useSearchKey` gives a page `/`.
+
+## components/states.tsx
+
+What a page shows in place of its things: `Empty`, that there are none, and `TilesSkeleton` and
+`CardsSkeleton` while they load.
 
 ## activity.ts
 
@@ -595,7 +615,7 @@ to what matches (`q` on `GET /gallery`), still by date and with the other filter
 in the file browser, the search lives in the URL (`?q=`), debounced by 250 ms; the last
 results stay up while the next load.
 
-The button in the search box searches by what is in the photos instead
+**Content**, among the ways to search, looks for what is in the photos instead
 (`?by=content`, `content` on `GET /gallery`), and **Find similar**, in the viewer and
 in the selection menu, by a file (`?like=<id>`). Both show one section, best match
 first, and a video opens at the moment found (`startOf`). `ContentSearchDialog`
@@ -656,9 +676,8 @@ The file browser for one drive and folder.
   each, then all of them, in Music for music. Gallery and Music offer that search with
   what was typed (`SearchAll`); pages without a search box (People, Duplicate files,
   Trash, Settings) have a button to it in the top bar (`SearchDrive`, which sends
-  `{search: true}` as the location's state). The ≈ button in `SearchBox` turns on fuzzy search
-  (`fuzzy=true`; matching is the server's, see `fuzzy.py`), one choice for the
-  file, Gallery and Music boxes, kept in `localStorage` (`tgdrive.fuzzySearch`, `useFuzzySearch`).
+  `{search: true}` as the location's state). How to search is chosen in the box (see `components/search.tsx`); by content, Enter goes to
+  Gallery (`?by=content`), inside the same folder, and this isn't remembered here.
 - **Starred** (`/d/:drive/starred`, `<BrowserPage starred />`): what is
   starred anywhere in the drive stands in for the folder, as search results
   do (`gathered`), each with its folder path, in the order starred unless a

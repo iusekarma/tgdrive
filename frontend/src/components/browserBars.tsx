@@ -10,8 +10,6 @@ import {
   Pencil,
   PencilRuler,
   Plus,
-  ScanSearch,
-  Search,
   SquareCheck,
   SquareDashed,
   Star,
@@ -21,7 +19,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 
 import { api, type Crumb, type Entry } from "../api";
 import { CATEGORY_LABELS, type Category } from "../filters";
@@ -34,130 +32,6 @@ import { Dialog, ICON_BUTTON, useShiftHeld } from "./ui";
 export function Breadcrumbs({ drive, path, end }: { drive: string; path: Crumb[]; end?: string }) {
   const steps = [{ name: drive, to: driveUrl(drive) }, ...path.map((c) => ({ name: c.name, to: driveUrl(drive, c.id) }))];
   return <Trail label="Folder path" steps={end ? [...steps, { name: end }] : steps} />;
-}
-
-/**
- * The search box, with a switch for fuzzy search in it. On a narrow bar it is a
- * button, until pressed or in use; then it takes the bar over (`expanded`).
- */
-export function SearchBox({
-  label,
-  value,
-  onChange,
-  onClear,
-  fuzzy,
-  onFuzzy,
-  content,
-  onContent,
-  expanded,
-  onExpand,
-  inputRef,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  onClear: () => void;
-  fuzzy: boolean;
-  onFuzzy: (fuzzy: boolean) => void;
-  /** Searching by what is in photos, not by names; the button for it is there with `onContent`. */
-  content?: boolean;
-  onContent?: () => void;
-  expanded: boolean;
-  onExpand: (expanded: boolean) => void;
-  inputRef: RefObject<HTMLInputElement | null>;
-}) {
-  return (
-    <>
-      {!expanded && (
-        <button
-          type="button"
-          aria-label={label}
-          title={`${label} (/)`}
-          onClick={() => {
-            onExpand(true);
-            requestAnimationFrame(() => inputRef.current?.focus());
-          }}
-          className={`${ICON_BUTTON} @2xl:hidden`}
-        >
-          <Search size={17} aria-hidden="true" />
-        </button>
-      )}
-      <label
-        // Moving on to the buttons inside keeps it open.
-        onBlur={(e) => value === "" && !e.currentTarget.contains(e.relatedTarget) && onExpand(false)}
-        className={`group relative @2xl:block @2xl:w-52 @2xl:flex-none @4xl:w-72 ${expanded ? "block min-w-0 flex-1" : "hidden"}`}
-      >
-        <span className="sr-only">{label}</span>
-        <Search
-          size={15}
-          className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted"
-          aria-hidden="true"
-        />
-        <input
-          ref={inputRef}
-          type="text"
-          role="searchbox"
-          aria-label={label}
-          placeholder={label}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              onClear();
-              e.currentTarget.blur();
-            }
-          }}
-          className={`h-9 w-full rounded-lg border border-line bg-transparent pl-8 ${onContent && !content ? "pr-24" : "pr-16"} text-base text-ink placeholder:text-muted hover:border-ink/25 focus:border-accent sm:text-sm`}
-        />
-        {onContent && (
-          <button
-            type="button"
-            aria-label="Search by content"
-            aria-pressed={content}
-            title={content ? "Searching by what is in the photos; click to search names" : "Search by what is in the photos, like “dog on a beach”"}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={onContent}
-            className={`absolute ${content ? "right-8" : "right-15"} top-1 inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
-              content ? "bg-accent/15 text-accent" : "text-muted hover:bg-ink/5 hover:text-ink"
-            }`}
-          >
-            <ScanSearch size={15} aria-hidden="true" />
-          </button>
-        )}
-        {!content && <button
-          type="button"
-          aria-label="Fuzzy search"
-          aria-pressed={fuzzy}
-          title={`Fuzzy search is ${fuzzy ? "on" : "off"}: ${fuzzy ? "names close to what you type match too" : "words have to be in the name as typed"}`}
-          // The cursor stays in the box.
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onFuzzy(!fuzzy)}
-          className={`absolute right-8 top-1 inline-flex h-7 w-7 items-center justify-center rounded-md text-base leading-none transition-colors ${
-            fuzzy ? "bg-accent/15 text-accent" : "text-muted hover:bg-ink/5 hover:text-ink"
-          }`}
-        >
-          <span aria-hidden="true">≈</span>
-        </button>}
-        {value ? (
-          <button
-            type="button"
-            aria-label="Clear search"
-            onClick={() => {
-              onClear();
-              onExpand(false);
-            }}
-            className="absolute right-1 top-1 inline-flex h-7 w-7 items-center justify-center rounded-md text-muted hover:text-ink"
-          >
-            <X size={14} />
-          </button>
-        ) : (
-          <kbd className="pointer-events-none absolute right-2.5 top-1/2 hidden -translate-y-1/2 rounded border border-line px-1.5 font-sans text-[11px] leading-4 text-muted group-focus-within:hidden @4xl:block">
-            /
-          </kbd>
-        )}
-      </label>
-    </>
-  );
 }
 
 type Adds = { onUpload: () => void; onUploadFolder: () => void; onImport: () => void; onNewFolder: () => void };
@@ -486,7 +360,7 @@ const SHORTCUTS: [string[], string][] = [
   [["F2"], "Rename, one or several"],
   [["Delete"], "Move to trash"],
   [["Shift", "Delete"], "Delete permanently"],
-  [["/"], "Search"],
+  [["/"], "Search; again for another way to search"],
   [["A–Z"], "Jump to a name"],
   [["[", "]"], "Previous or next file, in the viewer"],
   [["?"], "Show these shortcuts"],
