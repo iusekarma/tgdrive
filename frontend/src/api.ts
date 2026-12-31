@@ -1083,7 +1083,6 @@ export const api = {
   retryImport: (id: string) => request<void>("POST", `/imports/${id}/retry`),
   dismissImport: (id: string) => request<void>("DELETE", `/imports/${id}`),
   /** Forgets every download from a link that has stopped. */
-  dismissImports: () => request<void>("DELETE", "/imports"),
   /** For a closing tab, so other devices needn't wait for it to time out. */
   leaveUploads: (client: string) =>
     navigator.sendBeacon("/api/uploads/leave", new Blob([JSON.stringify({ client })], { type: "application/json" })),

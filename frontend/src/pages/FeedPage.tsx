@@ -422,7 +422,7 @@ function FeedOf({ address, drive, scope }: { address: string; drive: string; sco
   }
 
   return (
-    // Above everything else that floats: the uploads panel, the music player bar. They carry on underneath.
+    // Above everything else that floats, like the music player bar. It carries on underneath.
     <div className="fixed inset-0 z-50 bg-black text-white">
       {body ?? (
         <div

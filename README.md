@@ -498,10 +498,11 @@ but drive names, sizes and timestamps are readable unless you set
 **Uploads.** The web UI sends big files one at a time (the server sends
 several chunks of each at once) and small ones a few at a time, across all
 your devices:
-every device shows the same upload list, with progress, and files chosen
+the **Uploads** page in the sidebar shows the same list on every device, with downloads from links
+and torrents too, and the sidebar how far it all is. Files chosen
 on one device wait behind those another device is already sending. (The
 bytes still come from the device that has the file, so keep that tab open
-until its files are done.) It shows each file's speed, what
+until its files are done.) The page shows each file's speed, what
 is already stored in Telegram, and when the server is waiting out a Telegram
 rate limit or error. If the connection drops, or Telegram gives up for a
 while, the upload resumes from the last stored chunk (16 MB), trying again
@@ -510,12 +511,11 @@ upload is discarded after an hour without progress; a server restart keeps
 it, to resume once you unlock again. If some of the files you pick are already in the folder (same name
 and size), it asks whether to skip them and upload the rest.
 
-**Tasks.** The **Tasks** page in the sidebar lists everything going on in
-one place: uploads from every device, downloads from links and torrents,
-rewriting old chunks, reading music tags, video previews, and what is
+**Tasks.** The **Tasks** page in the sidebar lists everything else going on in
+one place: rewriting old chunks, reading music tags, video previews, and what is
 waiting to be sent to Telegram. Each task has buttons for what it can do
 (cancel, pause, resume, retry, dismiss, or **Do next** to move it to the
-front of its line). Tasks started together, such as the files of one upload or
+front of its line), as an upload has too. Those started together, such as the files of one upload or
 the previews of a folder's videos, are one row that opens to show each, with
 buttons to pause or cancel them all; pausing lets those already being worked on finish. The sidebar shows how many are going on, in red if any
 failed, and the page a job is for shows how far it is under its title: click it to

@@ -33,6 +33,7 @@ import { useTheme } from "../theme";
 import { Mark } from "./LockDial";
 import { Menu, MenuDivider, MenuHeading, MenuItem } from "./menu";
 import { ICON_BUTTON, Segmented } from "./ui";
+import { UploadsLink } from "./UploadsLink";
 import { useLockEverything } from "./VaultGate";
 import { taskCounts, useTasks } from "./work";
 
@@ -427,6 +428,7 @@ export default function Sidebar({
   const debug = useDebug();
   const inActivity = useMatch("/activity") !== null;
   const inTasks = useMatch("/tasks") !== null;
+  const inUploads = useMatch("/uploads") !== null;
   const { drive, section, folder } = usePlace();
   // The page's own listing, shared through the cache: the folders above the one being viewed.
   const listing = useQuery({
@@ -488,7 +490,7 @@ export default function Sidebar({
   }
 
   const createDrive = () => navigate("/", { state: { create: true } });
-  const home = drive === null && !inTasks && !inActivity;
+  const home = drive === null && !inUploads && !inTasks && !inActivity;
 
   if (rail) {
     return (
@@ -518,6 +520,7 @@ export default function Sidebar({
         <div className="no-scrollbar flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto">
           {drives.data?.map((d) => <RailDrive key={d.name} drive={d} section={drive === d.name ? section : null} />)}
         </div>
+        <UploadsLink rail look={(here) => `flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-colors ${state(here)}`} />
         <Link
           to="/tasks"
           title="Tasks"
@@ -628,12 +631,16 @@ export default function Sidebar({
         </ul>
       </div>
 
+      {/* The row is flex-1 in its line, not in this column. */}
+      <div className="flex shrink-0 px-3 pb-px pt-1">
+        <UploadsLink look={(here) => `${ROW} pl-2.5 ${state(here)}`} />
+      </div>
       <div className="shrink-0 px-3">
         <Link
           to="/tasks"
           aria-current={inTasks ? "page" : undefined}
           className={`${ROW} pl-2.5 ${state(inTasks)}`}
-          title="Everything being uploaded, downloaded or worked on"
+          title="Everything else being worked on"
         >
           <ListChecks size={16} className="shrink-0 opacity-70" aria-hidden="true" />
           <span className="flex-1">Tasks</span>

@@ -315,7 +315,11 @@ export default function SettingsPage() {
             </Setting>
           </Section>
           <p className="text-[13px] text-muted">
-            The master password and how tgdrive looks are in the menu at the foot of the sidebar. Work going on in every drive is in{" "}
+            The master password and how tgdrive looks are in the menu at the foot of the sidebar. What goes on in every drive is in{" "}
+            <Link to="/uploads" className="underline underline-offset-2 hover:text-ink">
+              Uploads
+            </Link>{" "}
+            and{" "}
             <Link to="/tasks" className="underline underline-offset-2 hover:text-ink">
               Tasks
             </Link>

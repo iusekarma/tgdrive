@@ -100,11 +100,14 @@ export const waitText = (wait: { reason: string; retry_in: number }) =>
 
 const tasksKey = ["tasks"];
 
+/** What Uploads lists, and so Tasks doesn't. */
+export const isUpload = (t: Task) => t.kind === "upload" || t.kind === "import" || t.kind === "torrent";
+
 /** Always going on by itself: not what someone would look for in a count. */
 const ITS_OWN: Task["kind"][] = ["pack", "thumbs", "backup"];
 
 export function taskCounts(list: TaskList | undefined): { going: number; failed: number } {
-  const tasks = list?.tasks.filter((t) => !ITS_OWN.includes(t.kind)) ?? [];
+  const tasks = list?.tasks.filter((t) => !ITS_OWN.includes(t.kind) && !isUpload(t)) ?? [];
   return {
     going: tasks.filter((t) => ["running", "waiting", "queued"].includes(t.state)).length,
     // One that stopped itself is paused, with why.
@@ -238,6 +241,51 @@ function progressText(t: Task): string | null {
   return `${p.done.toLocaleString()} of ${total} ${p.unit}`;
 }
 
+/** One of a row's buttons: only its icon where there is no room for the word. */
+export function RowButton({ Icon, label, of, title = label, disabled, always = false, role, onClick }: {
+  Icon: LucideIcon;
+  label: string;
+  /** What it is done to. */
+  of: string;
+  title?: string;
+  disabled?: boolean;
+  /** Says the word whatever the room. */
+  always?: boolean;
+  role?: "menuitem";
+  onClick: () => void;
+}) {
+  return (
+    <Button size="sm" role={role} disabled={disabled} aria-label={`${label}: ${of}`} title={title} onClick={onClick}>
+      <Icon size={14} aria-hidden="true" />
+      <span className={always ? "" : "hidden @2xl:inline"}>{label}</span>
+    </Button>
+  );
+}
+
+/** The button for a task's own action. `all`: for each of a group's. */
+export function ActionButton({ action, of, all = false, inMenu = false, disabled, onAct }: {
+  action: TaskActionName;
+  of: string;
+  all?: boolean;
+  inMenu?: boolean;
+  disabled: boolean;
+  onAct: (action: TaskActionName) => void;
+}) {
+  const { icon, label } = ACTIONS[action];
+  return (
+    <RowButton
+      Icon={icon}
+      label={all && action !== "first" ? `${label} all` : label}
+      of={of}
+      title={all && action === "pause" ? "Pause all that haven’t started. Those being worked on finish first." : undefined}
+      disabled={disabled}
+      always={inMenu}
+      role={inMenu ? "menuitem" : undefined}
+      onClick={() => onAct(action)}
+    />
+  );
+}
+
 /** A task, and a button for each action it takes. `inMenu`: in a chip's menu, where
  * the page already says which drive and what kind. */
 export function TaskRow({ task: t, busy, inMenu = false, onAct }: {
@@ -258,23 +306,9 @@ export function TaskRow({ task: t, busy, inMenu = false, onAct }: {
   ].filter(Boolean);
   const buttons = t.actions.length > 0 && (
     <div className={`flex shrink-0 items-center gap-1 ${inMenu ? "mt-2" : ""}`}>
-      {t.actions.map((a) => {
-        const { icon: ActionIcon, label } = ACTIONS[a];
-        return (
-          <Button
-            key={a}
-            size="sm"
-            role={inMenu ? "menuitem" : undefined}
-            disabled={busy}
-            aria-label={`${label} ${t.name}`}
-            title={label}
-            onClick={() => onAct(a)}
-          >
-            <ActionIcon size={14} aria-hidden="true" />
-            <span className={inMenu ? "" : "hidden @2xl:inline"}>{label}</span>
-          </Button>
-        );
-      })}
+      {t.actions.map((a) => (
+        <ActionButton key={a} action={a} of={t.name} inMenu={inMenu} disabled={busy} onAct={onAct} />
+      ))}
     </div>
   );
   return (
@@ -325,26 +359,21 @@ export function grouped(tasks: Task[]): (Task | TaskGroup)[] {
 
 const TOGETHER: TaskActionName[] = ["pause", "resume", "first", "retry", "cancel", "dismiss"];
 
-/** Tasks started together: folded to a line saying how they are, with buttons for all of them. */
-export function TaskGroupRow({ group, busy, onAct, onActAll }: {
-  group: TaskGroup;
-  busy: boolean;
-  onAct: (task: Task, action: TaskActionName) => void;
-  onActAll: (action: TaskActionName) => void;
+/** The actions that make sense for a group: those one of its tasks takes now. */
+export const together = (tasks: Task[]) => TOGETHER.filter((a) => tasks.some((t) => t.actions.includes(a)));
+
+/** Things started together: folded to a line saying how they are (`facts`), with `actions` for all of them. */
+export function GroupRow({ Icon, name, facts, actions, progress, children }: {
+  Icon: LucideIcon;
+  name: string;
+  facts: string[];
+  actions: ReactNode;
+  progress?: ReactNode;
+  /** Its rows, asked for once it is open. */
+  children: () => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const list = useId();
-  const { tasks } = group;
-  const Icon = KINDS[tasks[0].kind].icon;
-  const drives = [...new Set(tasks.map((t) => t.drive))];
-  const states = new Map<Task["state"], number>();
-  for (const t of tasks) states.set(t.state, (states.get(t.state) ?? 0) + 1);
-  const facts = [
-    drives.length === 1 ? drives[0] : null,
-    `${tasks.length.toLocaleString()} tasks`,
-    ...[...states].map(([state, n]) => `${n.toLocaleString()} ${STATES[state].toLowerCase()}`),
-  ].filter(Boolean);
-  const actions = TOGETHER.filter((a) => tasks.some((t) => t.actions.includes(a)));
   return (
     <li>
       <div className="flex items-start gap-3 px-3 py-2.5">
@@ -358,36 +387,46 @@ export function TaskGroupRow({ group, busy, onAct, onActAll }: {
           <Icon size={16} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" />
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-1 text-sm font-medium">
-              <span className="truncate" title={group.name}>{group.name}</span>
+              <span className="truncate" title={name}>{name}</span>
               <ChevronRight size={14} className={`shrink-0 text-muted transition-transform ${open ? "rotate-90" : ""}`} aria-hidden="true" />
             </span>
             <span className="block truncate text-[12px] tabular-nums text-muted">{facts.join(" · ")}</span>
+            {progress}
           </span>
         </button>
-        <div className="flex shrink-0 items-center gap-1">
-          {actions.map((a) => {
-            const { icon: ActionIcon, label } = ACTIONS[a];
-            const all = a === "first" ? label : `${label} all`;
-            return (
-              <Button
-                key={a}
-                size="sm"
-                disabled={busy}
-                aria-label={`${all}: ${group.name}`}
-                title={a === "pause" ? "Pause all that haven’t started. Those being worked on finish first." : all}
-                onClick={() => onActAll(a)}
-              >
-                <ActionIcon size={14} aria-hidden="true" />
-                <span className="hidden @2xl:inline">{all}</span>
-              </Button>
-            );
-          })}
-        </div>
+        <div className="flex shrink-0 items-center gap-1">{actions}</div>
       </div>
       <ul id={list} hidden={!open} className="divide-y divide-line border-t border-line bg-ink/3 pl-4">
-        {open && <Rows items={tasks} row={(t) => <TaskRow key={t.id} task={t} busy={busy} onAct={(a) => onAct(t, a)} />} />}
+        {open && children()}
       </ul>
     </li>
+  );
+}
+
+export function TaskGroupRow({ group, busy, onAct, onActAll }: {
+  group: TaskGroup;
+  busy: boolean;
+  onAct: (task: Task, action: TaskActionName) => void;
+  onActAll: (action: TaskActionName) => void;
+}) {
+  const { tasks } = group;
+  const drives = [...new Set(tasks.map((t) => t.drive))];
+  const states = new Map<Task["state"], number>();
+  for (const t of tasks) states.set(t.state, (states.get(t.state) ?? 0) + 1);
+  const facts = [
+    drives.length === 1 ? drives[0] : null,
+    `${tasks.length.toLocaleString()} tasks`,
+    ...[...states].map(([state, n]) => `${n.toLocaleString()} ${STATES[state].toLowerCase()}`),
+  ].filter((f) => f !== null);
+  return (
+    <GroupRow
+      Icon={KINDS[tasks[0].kind].icon}
+      name={group.name}
+      facts={facts}
+      actions={together(tasks).map((a) => <ActionButton key={a} action={a} all of={group.name} disabled={busy} onAct={onActAll} />)}
+    >
+      {() => <Rows items={tasks} row={(t) => <TaskRow key={t.id} task={t} busy={busy} onAct={(a) => onAct(t, a)} />} />}
+    </GroupRow>
   );
 }
 

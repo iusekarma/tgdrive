@@ -27,3 +27,16 @@ export function Rows<T>({ items, row }: { items: T[]; row: (item: T) => ReactNod
     </>
   );
 }
+
+/** A list with a heading, on a page of such lists. `actions`: for all that is in it. */
+export function ListSection({ title, actions, children }: { title: string; actions?: ReactNode; children: ReactNode }) {
+  return (
+    <section>
+      <div className="mb-2 flex min-h-8 items-center justify-between gap-3">
+        <h2 className="text-[13px] font-semibold text-muted">{title}</h2>
+        {actions && <div className="flex items-center gap-2">{actions}</div>}
+      </div>
+      <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface">{children}</ul>
+    </section>
+  );
+}

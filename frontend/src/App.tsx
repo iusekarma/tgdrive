@@ -18,6 +18,7 @@ import PersonFacesPage from "./pages/PersonFacesPage";
 import MusicPage from "./pages/MusicPage";
 import SettingsPage from "./pages/SettingsPage";
 import TasksPage from "./pages/TasksPage";
+import UploadsPage from "./pages/UploadsPage";
 import TrashPage from "./pages/TrashPage";
 
 export default function App() {
@@ -30,6 +31,7 @@ export default function App() {
             <Route element={<Shell />}>
               <Route path="/" element={<DrivesPage />} />
               <Route path="/activity" element={<ActivityPage />} />
+              <Route path="/uploads" element={<UploadsPage />} />
               <Route path="/tasks" element={<TasksPage />} />
               <Route element={<DriveGate />}>
                 <Route path="/d/:drive" element={<BrowserPage />} />

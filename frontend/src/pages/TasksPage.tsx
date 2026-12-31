@@ -1,24 +1,24 @@
 import { Pause, Play } from "lucide-react";
 
 import { api, type Task, type TaskActionName } from "../api";
-import { Rows } from "../components/more";
+import { ListSection, Rows } from "../components/more";
 import { Page, Topbar } from "../components/shell";
 import { Button, ErrorNote } from "../components/ui";
-import { grouped, isStopped, Offer, TaskGroupRow, TaskRow, useTaskActions, useTasks } from "../components/work";
+import { grouped, isStopped, isUpload, Offer, TaskGroupRow, TaskRow, useTaskActions, useTasks } from "../components/work";
 
 const POLL_MS = 1000;
 
-/** Everything the server and the browsers are working on, in one list:
- * uploads, downloads from links and torrents, rewriting, tag reading, video
- * previews, and what waits to go to Telegram. Each task offers what it can do;
+/** Everything the server and the browsers are working on but the uploads, which have
+ * a page of their own: rewriting, tag reading, video previews, and what waits to go to Telegram. Each task offers what it can do;
  * those started together are one row, which opens to them. */
 export default function TasksPage() {
   const query = useTasks(POLL_MS);
   const { error, busy, run, act, actTogether } = useTaskActions();
   const d = query.data;
 
-  const going = d?.tasks.filter((t) => !isStopped(t)) ?? [];
-  const stopped = d?.tasks.filter((t) => isStopped(t)) ?? [];
+  const tasks = d?.tasks.filter((t) => !isUpload(t)) ?? [];
+  const going = tasks.filter((t) => !isStopped(t));
+  const stopped = tasks.filter(isStopped);
 
   return (
     <Page>
@@ -78,24 +78,21 @@ function Section({
   actTogether: (group: string, action: TaskActionName) => Promise<void>;
 }) {
   return (
-    <section>
-      <h2 className="mb-2 text-[13px] font-semibold text-muted">{title}</h2>
+    <ListSection title={title}>
       {tasks.length === 0 ? (
-        <p className="text-sm text-muted">{empty}</p>
+        <li className="px-3 py-2.5 text-sm text-muted">{empty}</li>
       ) : (
-        <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface">
-          <Rows
-            items={grouped(tasks)}
-            row={(t) =>
-              "tasks" in t ? (
-                <TaskGroupRow key={t.id} group={t} busy={busy} onAct={(task, a) => void act(task, a)} onActAll={(a) => void actTogether(t.id, a)} />
-              ) : (
-                <TaskRow key={t.id} task={t} busy={busy} onAct={(a) => void act(t, a)} />
-              )
-            }
-          />
-        </ul>
+        <Rows
+          items={grouped(tasks)}
+          row={(t) =>
+            "tasks" in t ? (
+              <TaskGroupRow key={t.id} group={t} busy={busy} onAct={(task, a) => void act(task, a)} onActAll={(a) => void actTogether(t.id, a)} />
+            ) : (
+              <TaskRow key={t.id} task={t} busy={busy} onAct={(a) => void act(t, a)} />
+            )
+          }
+        />
       )}
-    </section>
+    </ListSection>
   );
 }

@@ -21,7 +21,7 @@ bytes that the server streams to it.
 ```mermaid
 flowchart TD
     main["main.tsx<br/>QueryClient · BrowserRouter"] --> App["App.tsx"]
-    App --> UP["UploadsProvider<br/>(components/uploads.tsx)<br/>upload queue + panel"]
+    App --> UP["UploadsProvider<br/>(components/uploads.tsx)<br/>upload queue"]
     UP --> VG["VaultGate<br/>setup / login screens"]
     VG --> SH["Shell<br/>(components/shell.tsx)<br/>sidebar + panel"]
     SH --> SB["Sidebar<br/>drives + folder tree"]
@@ -128,8 +128,7 @@ Rules that keep the layout from breaking:
 `Shell` is the layout route: the `Sidebar` and the panel the page is drawn in.
 From the `lg` breakpoint up the panel scrolls inside the window; below it the
 window scrolls and the sidebar is a drawer (a modal `<dialog>`). `Page` is the
-scrolling part, `Topbar` sticks to its top, and `Dock` floats over its foot,
-above the uploads panel, which shares its height as `--uploads`. `Toast` is one
+scrolling part, `Topbar` sticks to its top, and `Dock` floats over its foot. `Toast` is one
 message in the dock, and `Notice` one with Undo and Dismiss. The master password dialog lives here too. Above it all,
 `SnapshotBanner` polls `GET /api/snapshot` every minute and, while another
 server has stored a newer snapshot, shows "Not backed up" with what to run.
@@ -137,7 +136,7 @@ Below the
 panel is the music `PlayerBar`, while something is queued: in the layout
 from `lg` up, fixed over the foot of the window below it. It sets
 `data-player` on `<html>`, which sets `--player` (its height, for what is
-fixed over the window's foot: the uploads panel, the queue) and, below
+fixed over the window's foot, like the queue) and, below
 `lg`, `--player-over` (the room the page and the dock leave for it).
 
 ## components/pageBars.tsx
@@ -198,7 +197,7 @@ What the server is working on, shown the same way everywhere. The shell asks for
 (`useTasks("calm")`), and everything else reads that:
 
 - `TaskCount` in the sidebar: how many are going on, or in red how many failed or
-  stopped themselves (`taskCounts`; what waits to be sent on its own isn't counted).
+  stopped themselves (`taskCounts`; uploads, and what waits to be sent on its own, aren't counted).
 - `WorkChip`, in the line of a fixed height under a page's title, so it moves nothing:
   what is being done for that page and how far it is. It opens to each task's row,
   its buttons, the page's dialog about it (`onDetails`) and the Tasks page.
@@ -206,6 +205,7 @@ What the server is working on, shown the same way everywhere. The shell asks for
   the look for searching by content and its model in Gallery, faces in People, tags in
   Music, hashes in Duplicates. It has the page's own query about the job asked
   again when the task changes, and the other way round.
+- `GroupRow`, `ActionButton` and `RowButton`: what the rows of Tasks and Uploads are made of.
 - `TaskGroupRow`, on the Tasks page: tasks started together (`grouped`), folded to one line
   that says how many are in each state, with buttons for all of them.
 - `TaskRow`, on the Tasks page and in the chip's menu; `Progress`, the bar;
@@ -267,10 +267,11 @@ cached queries and refetches the vault status.
 
 ## components/uploads.tsx
 
-The upload queue, its retry logic, and the floating progress panel. The
+The upload queue and its retry logic. What shows it is `pages/UploadsPage.tsx`, the
+sidebar (`UploadsLink.tsx`) and, where that is a drawer, the button that opens it. The
 most involved part of the frontend. While anything is uploading, the tab's
 title shows the overall percentage too (`42% uploaded · tgdrive`), counted as
-the panel does (`tally()`).
+the page does (`tally()`).
 
 **Input.** `pickedFromInput()` handles the file and folder pickers (folder
 paths come from `webkitRelativePath`). `readDropped()` walks dropped
@@ -300,7 +301,7 @@ wait on the server's disk rather than on Telegram, so up to
 rows to the server's shared upload line (`POST /uploads/sync`, see
 [uploadqueue.py](backend.md#uploadqueuepy)) once a second while anything is
 going (every 3 s otherwise), sending only rows whose object changed since
-the last sync. The answer carries other tabs' rows, which the panel shows
+the last sync. The answer carries other tabs' rows, which the page shows
 in line order with a "Another tab or device" note; they can be cancelled
 from here (the owning tab sees `cancel` and stops) but not retried. `pump()`
 starts the jobs at the head of this tab's queue, in order, while
@@ -349,22 +350,21 @@ sending, 20 s while the server is storing (it moves 16 MiB at a time).
 When the server reports a `wait`, the row says why ("Telegram asked to slow
 down. Trying again in 12 s.").
 
-**Time taken.** The header counts only the time something was going
+**Time taken.** The Uploads page counts only the time something was going
 (`clock`: it stops whenever nothing is queued or uploading, and picks up
 again when more files are added), showing "4 min so far" and, once done,
-"took 6 min". The overall average speed is worked out from the same time.
+"took 6 min". The overall average speed is worked out from the same time; `clock.moved` keeps what
+uploads cleared from the list had moved.
 
 **After an upload**, `sendDetails()` makes a thumbnail and reads the
 file's details from the local copy in the background while the next file
 starts.
 
-The chevron in the panel's header folds the whole panel away into `UploadsBadge`,
-a small round button whose ring fills with the overall progress (red when
-something failed); tapping it opens the list again. The choice is remembered in
-`localStorage`. Expanded, the panel is a full-width sheet at the foot of a phone
-screen and a card in the corner on wider ones. Failed rows sit
-below the list in a section of their own (`Failures`), folded down to a count
-until opened, so the upload in progress stays in view.
+**Two contexts.** `useUploads()` starts uploads and never changes, so pages can use it
+freely. `useUploadList()` is the rows as they are now and what can be done with
+them; it changes several times a second, so only what shows them asks for it, and
+`useUploadSummary()` is what the sidebar says of it. When something starts, the page's `Dock` says
+so for a few seconds (`started`), with a way to the Uploads page.
 
 While this tab is sending anything, a `beforeunload` handler asks before
 the tab is closed. Failed jobs are kept so **Retry** resumes from where they stopped;
@@ -531,9 +531,18 @@ a run does to each file (`makeJobs`, `work`) and which files it is for
 
 `/d/:drive/debug/:nodeId` (`DebugPage.tsx`) is the one of a file or folder.
 
+## pages/UploadsPage.tsx
+
+`/uploads`, linked from the sidebar, which shows the percent stored, how many failed (red) and how many
+are unfinished. The rows are those of `useUploadList()`: this tab's uploads, other tabs', and the
+server's downloads from links and torrents, under **Failed**, **Unfinished** (the file has to be chosen again;
+the page asks for those of every open drive, `adopt`), **Going on** and **Finished**. Pausing, resuming,
+**Do next** and which files were started together come from the server's tasks, matched
+by id (`UploadRow.task`); all else is done by the upload queue itself. **Clear** takes only finished rows off the list.
+
 ## pages/TasksPage.tsx
 
-`/tasks`, linked from the sidebar: every task in one list
+`/tasks`, linked from the sidebar: every task but uploads and downloads (`isUpload`), in one list
 (`GET /api/tasks`, polled every second here; see `components/work.tsx`), those going on first, then those
 that stopped. Each row shows the task's kind, drive, state, progress and
 speed, and a button for each action the server says it takes
@@ -546,8 +555,7 @@ group's id, and the server does it to each. For that, a run of video previews st
 to the server whole (`queueSheets` in `sheets.ts`) and then followed; stopping the run cancels its group.
 
 A big upload has a task for each file, so each list draws its first 50 rows and
-a button for more (`Rows` in `components/more.tsx`; the upload panel does the same,
-and draws no rows while folded).
+a button for more (`Rows` in `components/more.tsx`), as the Uploads page does.
 
 ## pages/DuplicatesPage.tsx
 

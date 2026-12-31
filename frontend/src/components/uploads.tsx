@@ -1,16 +1,4 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  Check,
-  ChevronDown,
-  ChevronRight,
-  CircleAlert,
-  CirclePause,
-  Link2,
-  RotateCw,
-  Upload,
-  WifiOff,
-  X,
-} from "lucide-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
@@ -24,15 +12,16 @@ import {
   type UploadWait,
 } from "../api";
 import { noteActivity } from "../activity";
-import { formatDuration, formatSize } from "../format";
+import { formatSize } from "../format";
 import { infoKey } from "../fileinfo";
 import { refreshSoon } from "../refresh";
-import { useSavedFlag } from "../saved";
 import { sendSheets } from "../sheets";
 import { sendDetails } from "../thumbs";
-import { ModeDialog, RelinkDialog, usingLabel } from "./linkDialogs";
-import { Rows } from "./more";
-import { Button, Dialog, DialogActions, ICON_BUTTON } from "./ui";
+import { ModeDialog, RelinkDialog } from "./linkDialogs";
+import { Button, Dialog, DialogActions } from "./ui";
+
+// The uploads themselves: the queue, sending, trying again, and the line every
+// device shares. What shows them is pages/UploadsPage.tsx, and the sidebar.
 
 /** "interrupted": left unfinished on the server (e.g. by a closed tab) until its file is chosen again. */
 type Status =
@@ -46,9 +35,11 @@ type Status =
   | "cancelled"
   | "interrupted";
 
-type Item = {
+export type Item = {
   id: number;
   name: string;
+  /** The drive it goes to, where known: another tab doesn't say. */
+  drive?: string;
   size: number;
   /** Bytes the browser has sent, and how many of those are safe in Telegram. */
   sent: number;
@@ -66,9 +57,9 @@ type Item = {
   error?: string;
   /** The server's id for it once started. */
   upload?: string;
-  /** Those picked together, which Tasks shows together; `name` is the folder they are in, if one. */
+  /** Those picked together, which are shown together; `name` is the folder they are in, if one. */
   group?: { id: number; name: string | null };
-  /** Waiting, and passed over until resumed on the Tasks page. */
+  /** Waiting, and passed over until resumed. */
   paused?: boolean;
   /** Fetched by the server from a link: `sized` once the site has said how big it is. */
   link?: {
@@ -145,18 +136,66 @@ type Uploads = {
 
 const Context = createContext<Uploads | null>(null);
 
+/** One upload in the list. `task` is its id among the server's tasks, which pausing it and the like go by. */
+export type UploadRow = { key: string; task: string; item: Item; other: boolean };
+
+/** Time spent with something to upload, and what was moved by uploads no longer listed: for the overall speed. */
+type Clock = { spent: number; since: number | null; moved: number };
+
+type UploadList = {
+  /** In line order, those finished last: this tab's, other tabs', and the server's downloads. */
+  rows: UploadRow[];
+  clock: Clock;
+  /** What was just started, to say so. */
+  started: string | null;
+  dismissStarted: () => void;
+  cancel: (row: UploadRow) => void;
+  retry: (row: UploadRow) => void;
+  /** Goes on with an unfinished one, its file chosen again. Returns why not, if it isn't the same file. */
+  resume: (row: UploadRow, file: File) => string | null;
+  /** Takes one off the list. If it failed or was left unfinished, what is stored of it goes too. */
+  discard: (row: UploadRow) => void;
+  /** Of a download from a link: how it gets to Telegram, or a new link for it. */
+  openLink: (row: UploadRow, kind: "mode" | "relink") => void;
+  cancelAll: () => void;
+  /** Takes those done and cancelled off the list. */
+  clearFinished: () => void;
+  /** Asks the server for news now. */
+  sync: () => void;
+};
+
+const ListContext = createContext<UploadList | null>(null);
+
+/** The uploads as they are now. It changes several times a second while one goes, so only what shows them should ask. */
+export function useUploadList(): UploadList {
+  const value = useContext(ListContext);
+  if (!value) throw new Error("useUploadList must be used inside UploadsProvider");
+  return value;
+}
+
+/** What the sidebar says of them all: how far (null: nothing going on), and how many need something done. */
+export function useUploadSummary() {
+  const { rows } = useUploadList();
+  const count = (status: Status) => rows.filter((row) => row.item.status === status).length;
+  const { stored, total } = tally(rows.map((row) => row.item));
+  const busy = rows.some((row) => ACTIVE.includes(row.item.status));
+  return { percent: busy ? Math.floor(percentOf(stored, total)) : null, failed: count("error"), unfinished: count("interrupted") };
+}
+
 export function useUploads(): Uploads {
   const value = useContext(Context);
   if (!value) throw new Error("useUploads must be used inside UploadsProvider");
   return value;
 }
 
-const ACTIVE: Status[] = ["queued", "uploading", "finishing", "retrying", "offline"];
+export const ACTIVE: Status[] = ["queued", "uploading", "finishing", "retrying", "offline"];
 /** Tries in a row without getting any further before giving up (about 3 minutes of backing off). */
 const MAX_RETRIES = 8;
 /** Small files sent at once (see mayStart). */
 const SMALL_AT_ONCE = 4;
 const POLL_MS = 1000;
+/** How long it is said that an upload started. */
+const STARTED_MS = 8000;
 /** How often to report to the line every device shares: often while anything is going. */
 const SYNC_BUSY_MS = 1000;
 const SYNC_IDLE_MS = 3000;
@@ -171,9 +210,6 @@ const EMPTY_LINE: Line = { order: [], others: new Map() };
 
 /** The tab's title (as in index.html) when nothing is uploading. */
 const PAGE_TITLE = "tgdrive";
-
-/** Whether the panel is folded down to its header, remembered in this browser. */
-const MINIMIZED_KEY = "tgdrive.uploadsMinimized";
 
 /** Bytes a second since the run started; null for the first second. */
 function average(run: { at: number; from: number } | undefined, bytes: number): number | null {
@@ -354,8 +390,13 @@ export function readDropped(data: DataTransfer): Promise<{ files: Picked[]; fold
 export function UploadsProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [items, setItems] = useState<Item[]>([]);
-  // Time spent with something to upload, for the overall average speed.
-  const [clock, setClock] = useState<{ spent: number; since: number | null }>({ spent: 0, since: null });
+  const [clock, setClock] = useState<Clock>({ spent: 0, since: null, moved: 0 });
+  const [justStarted, setJustStarted] = useState<{ text: string } | null>(null);
+  useEffect(() => {
+    if (!justStarted) return;
+    const timer = setTimeout(() => setJustStarted(null), STARTED_MS);
+    return () => clearTimeout(timer);
+  }, [justStarted]);
   const queue = useRef<Job[]>([]);
   /** The jobs being sent now: one big file, or up to SMALL_AT_ONCE small ones. */
   const running = useRef(new Map<number, { job: Job; abort: () => void }>());
@@ -604,7 +645,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
           if (!file) {
             // Empty folders have no row of their own until something goes wrong.
             const name = dirs.join("/");
-            const row: Item = { id, name, size: 0, sent: 0, stored: 0, moved: 0, speed: null, status: "error", error };
+            const row: Item = { id, name, drive: batch.drive, size: 0, sent: 0, stored: 0, moved: 0, speed: null, status: "error", error };
             setItems((list) => (list.some((item) => item.id === id) ? list : [...list, row]));
             patch(id, { status: "error", error });
           } else patch(id, { status: "error", error, ...quiet });
@@ -766,6 +807,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         added.push({
           id,
           name: [...dirs, file.name].join("/"),
+          drive,
           size: file.size,
           sent: 0,
           stored: 0,
@@ -776,6 +818,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         });
       }
       setItems((list) => [...list, ...added]);
+      if (added.length > 0) setJustStarted({ text: `Uploading ${added.length === 1 ? files[0].file.name : `${added.length.toLocaleString()} files`}` });
       requestSync(); // it starts once the server has it in line
     },
     [requestSync],
@@ -821,6 +864,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       }
       const added = new Set(r.imports.map((job) => job.id));
       setImports((list) => [...list.filter((job) => !added.has(job.id)), ...r.imports]);
+      if (r.imports.length > 0) setJustStarted({ text: `Downloading ${r.imports.length === 1 ? r.imports[0].name : `${r.imports.length.toLocaleString()} links`} to your drive` });
       requestSync();
       return r.skipped;
     },
@@ -843,6 +887,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     for (const r of running.current.values()) jobs.push(r.job);
     for (const { batch } of jobs) if (batch.drive === from) batch.drive = to;
     for (const left of leftovers.current.values()) if (left.drive === from) left.drive = to;
+    setItems((list) => list.map((item) => (item.drive === from ? { ...item, drive: to } : item)));
   }, []);
 
   const adopt = useCallback((drive: string) => {
@@ -871,6 +916,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
           added.push({
             id,
             name: [...u.path.map((c) => c.name), u.name].join("/"),
+            drive,
             size: u.size,
             sent: u.stored,
             stored: u.stored,
@@ -966,45 +1012,56 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     setItems((list) => list.filter((item) => item.id !== id));
   }
 
-  function dismissAll() {
-    for (const id of [...failed.current.keys(), ...leftovers.current.keys()]) discard(id);
-    for (const [key, u] of lineRef.current.others) if (!ACTIVE.includes(u.status)) hidden.current.add(key);
-    if (importsRef.current.some((job) => !ACTIVE.includes(job.status))) {
-      setImports((list) => list.filter((job) => ACTIVE.includes(job.status)));
-      void api.dismissImports().finally(requestSync);
+  /** Another tab's row: gone from here only. */
+  function hideOther(key: string) {
+    hidden.current.add(key);
+    setLine({ ...lineRef.current });
+  }
+
+  function clearFinished() {
+    const over = rows.filter(finished);
+    const kept = rows.filter((row) => !finished(row));
+    const moved = (list: UploadRow[]) => list.reduce((sum, row) => sum + row.item.moved, 0);
+    const mine = new Set(over.filter((row) => !row.other && !row.item.link).map((row) => row.item.id));
+    for (const row of over) {
+      if (row.item.link) dismissImport(row.item.link.id);
+      else if (row.other) hidden.current.add(row.key);
     }
-    setItems([]);
-    setClock({ spent: 0, since: null });
+    setItems((list) => list.filter((item) => !mine.has(item.id)));
+    setLine({ ...lineRef.current });
+    // While something goes on, what those moved still counts for the speed; else the count starts over.
+    setClock((c) => (busy ? { ...c, moved: c.moved + moved(over) } : { spent: 0, since: null, moved: -moved(kept) }));
   }
 
   // Rows in line order: this tab's, and other tabs' (on this device or others).
-  const rows: { key: string; item: Item; other: boolean }[] = [];
+  const rows: UploadRow[] = [];
   const placed = new Set<number>();
   const byId = new Map(items.map((item) => [item.id, item]));
   for (const key of line.order) {
     const u = line.others.get(key);
     if (u) {
       const item = fromLine(u, firstMoved.current.get(key) ?? 0);
-      if (!hidden.current.has(key)) rows.push({ key, item, other: true });
+      if (!hidden.current.has(key)) rows.push({ key, task: `upload:${key}`, item, other: true });
       continue;
     }
     const item = key.startsWith(`${CLIENT}:`) ? byId.get(Number(key.slice(CLIENT.length + 1))) : undefined;
     if (item) {
-      rows.push({ key, item: pausedRef.current.has(key) ? { ...item, paused: true } : item, other: false });
+      rows.push({ key, task: `upload:${key}`, item: pausedRef.current.has(key) ? { ...item, paused: true } : item, other: false });
       placed.add(item.id);
     }
   }
-  for (const item of items) if (!placed.has(item.id)) rows.push({ key: keyOf(item.id), item, other: false });
+  for (const item of items) if (!placed.has(item.id)) rows.push({ key: keyOf(item.id), task: `upload:${keyOf(item.id)}`, item, other: false });
   for (const job of imports) {
-    rows.push({ key: `link:${job.id}`, item: fromImport(job, importMoved.current.get(job.id) ?? 0), other: false });
+    rows.push({
+      key: `link:${job.id}`,
+      task: `${job.kind === "torrent" ? "torrent" : "import"}:${job.id}`,
+      item: fromImport(job, importMoved.current.get(job.id) ?? 0),
+      other: false,
+    });
   }
-  // Finished rows sink below the rest, so what's still going stays in view at the top.
-  const finished = (row: (typeof rows)[number]) => row.item.status === "done" || row.item.status === "cancelled";
+  const finished = (row: UploadRow) => row.item.status === "done" || row.item.status === "cancelled";
   rows.sort((a, b) => Number(finished(a)) - Number(finished(b)));
   const shown = rows.map((row) => row.item);
-  // Failed rows have a section of their own, folded away, so they don't push the rest out of view.
-  const failures = rows.filter((row) => row.item.status === "error");
-  const listed = rows.filter((row) => row.item.status !== "error");
 
   const sending = items.some((item) => ACTIVE.includes(item.status));
   const busy = shown.some((item) => ACTIVE.includes(item.status));
@@ -1013,7 +1070,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     const now = Date.now();
     setClock((c) => {
       if (busy) return c.since === null ? { ...c, since: now } : c;
-      return c.since === null ? c : { spent: c.spent + now - c.since, since: null };
+      return c.since === null ? c : { ...c, spent: c.spent + now - c.since, since: null };
     });
   }, [busy]);
 
@@ -1046,41 +1103,37 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     };
   }, [uploaded]);
 
-  const [minimized, setMinimized] = useSavedFlag(MINIMIZED_KEY);
-
-  // The page's dock (its Add button, toasts) sits above this panel, or beside it on wide pages:
-  // the room it takes is shared as --uploads, from below, and --uploads-side, from the right.
-  const [panel, setPanel] = useState<HTMLElement | null>(null);
-  useEffect(() => {
-    if (!panel) return;
-    const root = document.documentElement;
-    const observer = new ResizeObserver(() => {
-      root.style.setProperty("--uploads", `${panel.offsetHeight + 8}px`);
-      root.style.setProperty("--uploads-side", `calc(${panel.offsetWidth}px + 2.25rem)`);
-    });
-    observer.observe(panel);
-    return () => {
-      observer.disconnect();
-      root.style.removeProperty("--uploads");
-      root.style.removeProperty("--uploads-side");
-    };
-  }, [panel]);
-
-  const rowFor = ({ key, item, other }: (typeof rows)[number]) => {
-    const link = item.link?.id;
-    return (
-      <UploadRow
-        key={key}
-        item={item}
-        other={other}
-        onCancel={() => (link ? cancelImport(link) : other ? cancelOther(key) : cancel(item.id))}
-        onRetry={() => (link ? retryImport(link) : retry(item.id))}
-        onResume={(file) => resume(item.id, file)}
-        onDiscard={() => (link ? dismissImport(link) : discard(item.id))}
-        onMode={() => link && setLinkDialog({ id: link, kind: "mode" })}
-        onRelink={() => link && setLinkDialog({ id: link, kind: "relink" })}
-      />
-    );
+  const linkOf = (row: UploadRow) => row.item.link?.id;
+  const list: UploadList = {
+    rows,
+    clock,
+    started: justStarted?.text ?? null,
+    dismissStarted: () => setJustStarted(null),
+    cancel(row) {
+      const link = linkOf(row);
+      if (link) cancelImport(link);
+      else if (row.other) cancelOther(row.key);
+      else cancel(row.item.id);
+    },
+    retry(row) {
+      const link = linkOf(row);
+      if (link) retryImport(link);
+      else retry(row.item.id);
+    },
+    resume: (row, file) => resume(row.item.id, file),
+    discard(row) {
+      const link = linkOf(row);
+      if (link) dismissImport(link);
+      else if (row.other) hideOther(row.key);
+      else discard(row.item.id);
+    },
+    openLink(row, kind) {
+      const link = linkOf(row);
+      if (link) setLinkDialog({ id: link, kind });
+    },
+    cancelAll,
+    clearFinished,
+    sync: requestSync,
   };
 
   const value = useMemo(
@@ -1090,45 +1143,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
 
   return (
     <Context.Provider value={value}>
-      {children}
-      {rows.length > 0 && (
-        <section
-          ref={setPanel}
-          aria-label="Uploads"
-          className={
-            minimized
-              ? "fixed right-3 bottom-[calc(var(--player,0px)+0.75rem)] z-40 transition-[bottom] duration-200 sm:right-6 sm:bottom-[calc(var(--player,0px)+1.5rem)]"
-              : // Phones: the full width of the foot of the window. Wider screens: a card in the corner.
-                "fixed inset-x-0 bottom-[var(--player,0px)] z-40 overflow-hidden rounded-t-2xl border-t border-line bg-surface shadow-xl shadow-black/25 transition-[bottom] duration-200 sm:inset-x-auto sm:right-6 sm:w-96 sm:rounded-2xl sm:border sm:bottom-[calc(var(--player,0px)+1.5rem)]"
-          }
-        >
-          {minimized ? (
-            <UploadsBadge items={shown} busy={busy} onOpen={() => setMinimized(false)} />
-          ) : (
-            <>
-              <Summary
-                items={shown}
-                clock={clock}
-                onToggle={() => setMinimized(true)}
-                onCancelAll={cancelAll}
-                onDismiss={dismissAll}
-              />
-              <div id="upload-list">
-                {listed.length > 0 && (
-                  <ul className="max-h-[min(16rem,40dvh)] overflow-y-auto">
-                    <Rows items={listed} row={rowFor} />
-                  </ul>
-                )}
-                {failures.length > 0 && (
-                  <Failures count={failures.length} divided={listed.length > 0}>
-                    <Rows items={failures} row={rowFor} />
-                  </Failures>
-                )}
-              </div>
-            </>
-          )}
-        </section>
-      )}
+      <ListContext.Provider value={list}>{children}</ListContext.Provider>
       {(() => {
         // Read from the latest sync, so what it says the server chose stays current while it's open.
         const job = linkDialog && imports.find((j) => j.id === linkDialog.id);
@@ -1152,37 +1167,6 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         />
       )}
     </Context.Provider>
-  );
-}
-
-/** The failed uploads, behind a line saying how many there are. */
-function Failures({ count, divided, children }: { count: number; divided: boolean; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className={divided ? "border-t border-line" : ""}>
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        aria-expanded={open}
-        aria-controls="failed-uploads"
-        className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-[13px] font-medium text-danger hover:bg-ink/4"
-      >
-        <CircleAlert size={16} className="shrink-0" aria-hidden="true" />
-        <span className="flex-1">{count} failed</span>
-        <ChevronRight
-          size={16}
-          className={`shrink-0 text-muted transition-transform ${open ? "rotate-90" : ""}`}
-          aria-hidden="true"
-        />
-      </button>
-      <ul
-        id="failed-uploads"
-        hidden={!open}
-        className="max-h-[min(12rem,30dvh)] overflow-y-auto border-t border-line"
-      >
-        {open && children}
-      </ul>
-    </div>
   );
 }
 
@@ -1263,6 +1247,7 @@ function fromImport(job: LinkImport, movedBefore: number): Item {
   return {
     id: 0,
     name: job.name,
+    drive: job.drive,
     size: job.size ?? job.sent,
     sent: job.sent,
     stored: job.stored,
@@ -1287,11 +1272,11 @@ function fromImport(job: LinkImport, movedBefore: number): Item {
   };
 }
 
-const percentOf = (bytes: number, total: number) => (total > 0 ? Math.min(100, (bytes / total) * 100) : 100);
+export const percentOf = (bytes: number, total: number) => (total > 0 ? Math.min(100, (bytes / total) * 100) : 100);
 
 /** How far the whole lot has got: everything uploaded or still going; not what was
  * cancelled, failed or is waiting for its file. */
-function tally(items: Item[]) {
+export function tally(items: Item[]) {
   const counted = items.filter((item) => item.status === "done" || ACTIVE.includes(item.status));
   const sum = (bytes: (item: Item) => number) => counted.reduce((n, item) => n + bytes(item), 0);
   return {
@@ -1301,403 +1286,4 @@ function tally(items: Item[]) {
     sent: sum((item) => (item.status === "done" ? item.size : item.sent)),
     stored: sum((item) => (item.status === "done" ? item.size : item.stored)),
   };
-}
-
-/** The panel's header: how far the whole lot has got, a way to stop it, and to fold the list away. */
-function Summary({
-  items,
-  clock,
-  onToggle,
-  onCancelAll,
-  onDismiss,
-}: {
-  items: Item[];
-  clock: { spent: number; since: number | null };
-  onToggle: () => void;
-  onCancelAll: () => void;
-  onDismiss: () => void;
-}) {
-  const [confirming, setConfirming] = useState(false);
-  const busy = items.some((item) => ACTIVE.includes(item.status));
-  const now = useNow(busy);
-  useEffect(() => {
-    if (!busy) setConfirming(false);
-  }, [busy]);
-
-  const { count, done, total, sent, stored } = tally(items);
-  const moved = items.reduce((sum, item) => sum + item.moved, 0);
-  const ms = clock.spent + (clock.since === null ? 0 : now - clock.since);
-  const speed = ms >= 1000 && moved > 0 ? (moved * 1000) / ms : null;
-  const left = speed && busy ? formatDuration((total - stored) / speed) + " left" : null;
-  // Only while something was going: time with nothing to upload, before more files were added, isn't counted.
-  const took = ms >= 1000 ? (busy ? `${formatDuration(ms / 1000)} so far` : `took ${formatDuration(ms / 1000)}`) : null;
-  const waiting = items.filter((item) => item.status === "interrupted").length;
-
-  let title: string;
-  if (busy) title = count > 1 ? `Uploaded ${done} of ${count} files` : "Uploading 1 file";
-  else if (waiting > 0 && count === 0) title = `${waiting} unfinished ${waiting === 1 ? "upload" : "uploads"}`;
-  else title = "Uploads finished";
-
-  return (
-    <div className="border-b border-line px-4 py-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="truncate text-sm font-medium" aria-live="polite">
-          {title}
-        </h2>
-        <div className="flex items-center gap-1">
-          {busy &&
-            (confirming ? (
-              <div className="flex items-center gap-1 text-xs">
-                <span className="text-muted">Cancel all?</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirming(false);
-                    onCancelAll();
-                  }}
-                  className="rounded-lg px-2 py-1 font-medium text-danger hover:bg-danger/10"
-                >
-                  Yes
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirming(false)}
-                  className="rounded-lg px-2 py-1 font-medium text-muted hover:bg-ink/5 hover:text-ink"
-                >
-                  No
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirming(true)}
-                className="rounded-lg px-2 py-1 text-xs font-medium text-muted hover:bg-ink/5 hover:text-ink"
-              >
-                Cancel all
-              </button>
-            ))}
-          {!busy && (
-            <button type="button" onClick={onDismiss} aria-label="Dismiss uploads" className={ICON_BUTTON}>
-              <X size={16} />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onToggle}
-            aria-expanded="true"
-            aria-controls="upload-list"
-            aria-label="Minimize uploads"
-            title="Minimize"
-            className={ICON_BUTTON}
-          >
-            <ChevronDown size={16} />
-          </button>
-        </div>
-      </div>
-      {count > 1 && (
-        <>
-          <p className="text-xs text-muted">
-            {[
-              `${formatSize(stored)} of ${formatSize(total)}`,
-              speed && `${formatSize(speed)}/s${busy ? "" : " on average"}`,
-              took,
-              left,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </p>
-          {busy && (
-            <Bar
-              sent={percentOf(sent, total)}
-              stored={percentOf(stored, total)}
-              label="Overall upload progress"
-              text={`${formatSize(stored)} of ${formatSize(total)} stored`}
-            />
-          )}
-        </>
-      )}
-    </div>
-  );
-}
-
-/** Folded away: a small round button whose ring fills as the uploads are stored. Tapped, it opens the list again. */
-function UploadsBadge({ items, busy, onOpen }: { items: Item[]; busy: boolean; onOpen: () => void }) {
-  const { total, stored } = tally(items);
-  const failed = items.some((item) => item.status === "error");
-  const unfinished = items.some((item) => item.status === "interrupted");
-  const pct = busy ? percentOf(stored, total) : 100;
-  const color = failed && !busy ? "var(--danger)" : unfinished && !busy ? "var(--muted)" : "var(--accent)";
-  const text = busy
-    ? `${Math.floor(pct)}% stored`
-    : failed
-      ? "Some uploads failed"
-      : unfinished
-        ? "Unfinished uploads"
-        : "Uploads finished";
-  return (
-    <button
-      type="button"
-      onClick={onOpen}
-      aria-label={`Show uploads: ${text}`}
-      title="Show uploads"
-      className="relative grid h-11 w-11 place-items-center rounded-full bg-surface shadow-lg shadow-black/20 transition-transform hover:scale-105 active:scale-95"
-    >
-      <span
-        className="absolute inset-0 rounded-full"
-        style={{ background: `conic-gradient(${color} ${pct}%, var(--line) 0)` }}
-        aria-hidden="true"
-      />
-      <span className="absolute inset-[3px] rounded-full bg-surface" aria-hidden="true" />
-      <span className="relative text-[11px] font-medium tabular-nums" aria-hidden="true">
-        {busy ? (
-          `${Math.floor(pct)}%`
-        ) : failed ? (
-          <CircleAlert size={18} className="text-danger" />
-        ) : unfinished ? (
-          <CirclePause size={18} className="text-muted" />
-        ) : (
-          <Check size={18} className="text-accent" />
-        )}
-      </span>
-    </button>
-  );
-}
-
-/** Sent, then the part of it already safe in Telegram. */
-function Bar({ sent, stored, label, text }: { sent: number; stored: number; label: string; text: string }) {
-  return (
-    <div
-      className="relative mt-1.5 h-1 overflow-hidden rounded-full bg-ink/10"
-      role="progressbar"
-      aria-valuenow={Math.round(stored)}
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuetext={text}
-      aria-label={label}
-    >
-      <div className="absolute inset-y-0 left-0 rounded-full bg-accent/35" style={{ width: `${sent}%` }} />
-      <div className="absolute inset-y-0 left-0 rounded-full bg-accent" style={{ width: `${stored}%` }} />
-    </div>
-  );
-}
-
-/** The current time, ticking each second while `ticking`, for countdowns. */
-function useNow(ticking: boolean): number {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!ticking) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [ticking]);
-  return now;
-}
-
-function waitText(wait: UploadWait, seconds: number): string {
-  const when = seconds > 0 ? `in ${seconds} s` : "now";
-  if (wait.reason === "rate_limited") return `Telegram asked to slow down. Trying again ${when}.`;
-  const what = wait.reason === "unreachable" ? "Can't reach Telegram." : "Telegram had an error.";
-  return `${what} Try ${wait.attempt + 1} of ${wait.attempts} ${when}.`;
-}
-
-function UploadRow({
-  item,
-  other,
-  onCancel,
-  onRetry,
-  onResume,
-  onDiscard,
-  onMode,
-  onRelink,
-}: {
-  item: Item;
-  /** Sent by another tab, maybe on another device: it can be cancelled from here, nothing more. */
-  other: boolean;
-  onCancel: () => void;
-  onRetry: () => void;
-  onResume: (file: File) => string | null;
-  onDiscard: () => void;
-  /** A download from a link: change how it gets to Telegram, or give it a new link. */
-  onMode: () => void;
-  onRelink: () => void;
-}) {
-  const now = useNow(item.until !== undefined || item.wait !== undefined);
-  const picker = useRef<HTMLInputElement>(null);
-  const [mismatch, setMismatch] = useState<string | null>(null);
-  const secondsTo = (until: number) => Math.max(0, Math.ceil((until - now) / 1000));
-  const percent = (bytes: number) => percentOf(bytes, item.size);
-  const running = ACTIVE.includes(item.status);
-  const speed = item.speed ? `${formatSize(item.speed)}/s` : null;
-
-  function detail(): string {
-    switch (item.status) {
-      case "queued":
-        return item.paused ? "Paused" : "Waiting";
-      case "uploading":
-      case "finishing": {
-        if (item.wait) return waitText(item.wait, secondsTo(item.wait.until));
-        if (item.link && !item.link.sized) {
-          if (item.link.torrent) return item.note ?? "Starting";
-          return [`${formatSize(item.sent)} downloaded`, speed].filter(Boolean).join(" · ");
-        }
-        const link = item.link;
-        if (link?.linkError) {
-          return `The link stopped working, so only what came is being stored: ${formatSize(item.stored)} of ${formatSize(item.size)}. Give a new link for the rest.`;
-        }
-        if (link && !link.torrent && link.using === "disk") {
-          const stored = `stored ${formatSize(item.stored)}`;
-          if (link.completeOnDisk) return `All of it is on the server · storing in Telegram: ${formatSize(item.stored)} of ${formatSize(item.size)}`;
-          const left = item.speed ? formatDuration((item.size - item.sent) / item.speed) + " left to download" : null;
-          return [`Downloaded ${formatSize(item.sent)} of ${formatSize(item.size)}`, speed, left, stored, item.note]
-            .filter(Boolean)
-            .join(" · ");
-        }
-        if (item.link?.torrent && item.status === "uploading") {
-          const left = item.speed ? formatDuration((item.size - item.sent) / item.speed) + " left" : null;
-          const amount = `${formatSize(item.sent)} of ${formatSize(item.size)}`;
-          return [amount, speed, left, item.note].filter(Boolean).join(" · ");
-        }
-        const finishing = item.status === "finishing";
-        const done = finishing ? item.stored : item.sent;
-        const left = item.speed ? formatDuration((item.size - item.stored) / item.speed) + " left" : null;
-        const amount = `${formatSize(done)} of ${formatSize(item.size)}`;
-        return [finishing ? `Storing in Telegram: ${amount}` : amount, speed, left].filter(Boolean).join(" · ");
-      }
-      case "retrying": {
-        const from = item.stored > 0 ? `Resuming from ${formatSize(item.stored)}` : "Trying again";
-        const seconds = item.until ? secondsTo(item.until) : 0;
-        return `${item.note ?? ""} ${from} ${seconds > 0 ? `in ${seconds} s` : "now"}.`.trim();
-      }
-      case "offline":
-        return "You're offline. The upload resumes when the connection is back.";
-      case "done":
-        return [formatSize(item.size), speed && `${speed} on average`].filter(Boolean).join(" · ");
-      case "error":
-        return item.error ?? "Upload failed.";
-      case "cancelled":
-        return "Cancelled";
-      case "interrupted":
-        return (
-          mismatch ??
-          `Stopped at ${formatSize(item.stored)} of ${formatSize(item.size)}. Choose the file again to resume.`
-        );
-    }
-  }
-
-  function picked(files: FileList | null) {
-    const file = files?.[0];
-    if (picker.current) picker.current.value = "";
-    if (file) setMismatch(onResume(file));
-  }
-
-  const trouble =
-    item.status === "retrying" ||
-    item.status === "offline" ||
-    !!item.wait ||
-    !!mismatch ||
-    !!item.link?.linkError ||
-    (!!item.link?.onDisk && !!item.note);
-  // Downloads from links say how they reach Telegram, with a way to change it, until they're stored.
-  const showMode = !!item.link && !item.link.torrent && item.status !== "done" && item.status !== "cancelled";
-  const canRelink = !!item.link && !item.link.torrent && (item.status === "error" || !!item.link.linkError);
-  const showBar =
-    ["uploading", "finishing", "retrying", "offline", "interrupted"].includes(item.status) &&
-    (!item.link || item.link.sized);
-  return (
-    <li className="px-4 py-2.5">
-      <div className="flex items-center gap-2">
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-[13px]" title={item.link?.url}>
-            {item.name}
-          </p>
-          <p
-            className={`text-xs ${item.status === "error" ? "text-danger" : trouble ? "text-brass" : "text-muted"}`}
-            aria-live={trouble ? "polite" : undefined}
-          >
-            {detail()}
-            {other && <span className="text-muted"> · Another tab or device</span>}
-            {item.link && <span className="text-muted"> · {item.link.torrent ? "Torrent" : "From a link"}</span>}
-          </p>
-          {showMode && (
-            <button
-              type="button"
-              onClick={onMode}
-              className="mt-0.5 text-xs text-muted underline-offset-2 hover:text-ink hover:underline"
-              title="How it gets to Telegram"
-            >
-              {usingLabel(item.link?.using ?? null)} · <span className="text-accent">Change</span>
-            </button>
-          )}
-        </div>
-        {canRelink && (
-          <button
-            type="button"
-            onClick={onRelink}
-            aria-label={`Give a new link for ${item.name}`}
-            title="New link"
-            className={ICON_BUTTON}
-          >
-            <Link2 size={16} />
-          </button>
-        )}
-        {item.status === "done" && <Check size={16} className="shrink-0 text-accent" aria-label="Uploaded" />}
-        {item.status === "offline" && <WifiOff size={16} className="shrink-0 text-brass" aria-hidden="true" />}
-        {item.status === "error" && (
-          <>
-            <CircleAlert size={16} className="shrink-0 text-danger" aria-hidden="true" />
-            {!other && (
-              <button
-                type="button"
-                onClick={onRetry}
-                aria-label={`Retry upload of ${item.name}`}
-                title="Retry"
-                className={ICON_BUTTON}
-              >
-                <RotateCw size={16} />
-              </button>
-            )}
-          </>
-        )}
-        {item.status === "interrupted" && (
-          <>
-            <CirclePause size={16} className="shrink-0 text-brass" aria-hidden="true" />
-            <input ref={picker} type="file" hidden onChange={(e) => picked(e.target.files)} />
-            <button
-              type="button"
-              onClick={() => picker.current?.click()}
-              aria-label={`Choose the file to resume ${item.name}`}
-              title="Resume"
-              className={ICON_BUTTON}
-            >
-              <Upload size={16} />
-            </button>
-          </>
-        )}
-        {!other && (item.status === "error" || item.status === "interrupted") && (
-          <button
-            type="button"
-            onClick={onDiscard}
-            aria-label={`Discard upload of ${item.name}`}
-            title="Discard"
-            className={ICON_BUTTON}
-          >
-            <X size={16} />
-          </button>
-        )}
-        {running && (
-          <button type="button" onClick={onCancel} aria-label={`Cancel upload of ${item.name}`} className={ICON_BUTTON}>
-            <X size={16} />
-          </button>
-        )}
-      </div>
-      {showBar && (
-        <Bar
-          sent={percent(item.sent)}
-          stored={percent(item.stored)}
-          label={`Upload progress for ${item.name}`}
-          text={`${formatSize(item.stored)} of ${formatSize(item.size)} stored`}
-        />
-      )}
-    </li>
-  );
 }

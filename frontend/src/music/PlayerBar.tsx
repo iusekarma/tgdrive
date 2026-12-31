@@ -451,7 +451,7 @@ function QueuePanel({ tab, onTab, onClose }: { tab: PanelTab; onTab: (tab: Panel
 /**
  * Along the foot of the window while something is queued: what's playing,
  * the controls, and the queue. Its height is shared as --player, for what
- * floats over the window's foot (the uploads panel) to sit above it, and as
+ * floats over the window's foot to sit above it, and as
  * --player-over on narrow screens, where it covers the page too.
  */
 export function PlayerBar() {

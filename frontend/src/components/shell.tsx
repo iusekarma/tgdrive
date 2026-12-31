@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Menu as MenuIcon, X } from "lucide-react";
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import { Outlet, useLocation, useNavigationType } from "react-router-dom";
+import { Link, Outlet, useLocation, useNavigationType } from "react-router-dom";
 
 import { api } from "../api";
 import { PlayerBar } from "../music/PlayerBar";
@@ -11,6 +11,8 @@ import { MasterPasswordDialog } from "./driveDialogs";
 import Sidebar from "./Sidebar";
 import SnapshotBanner from "./SnapshotBanner";
 import { Button, ICON_BUTTON } from "./ui";
+import { UploadRing } from "./UploadsLink";
+import { useUploadList, useUploadSummary } from "./uploads";
 import { useTasks } from "./work";
 
 const OpenDrawer = createContext<() => void>(() => undefined);
@@ -201,14 +203,25 @@ function useScrollMemory(ref: RefObject<HTMLDivElement | null>) {
   }, [ref, key, type]);
 }
 
+/** Where the sidebar is a drawer, its button says how the uploads are doing: a ring fills as they are stored, and a dot says some failed. */
+function OpenNavigation({ onClick }: { onClick: () => void }) {
+  const { percent, failed } = useUploadSummary();
+  return (
+    <button type="button" onClick={onClick} aria-label="Open navigation" className={`${ICON_BUTTON} relative lg:hidden`}>
+      <MenuIcon size={percent === null ? 19 : 15} aria-hidden="true" />
+      {percent !== null && <UploadRing percent={percent} />}
+      {percent !== null && <span className="sr-only">Uploading, {percent}%</span>}
+      {failed > 0 && <span className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-danger" title="Some uploads failed" />}
+    </button>
+  );
+}
+
 /** Sticks to the top of the page. One row, whatever is in it: 56px tall. */
 export function Topbar({ children }: { children: ReactNode }) {
   const openDrawer = useContext(OpenDrawer);
   return (
     <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-1.5 border-b border-line bg-paper px-3 @3xl:px-6">
-      <button type="button" onClick={openDrawer} aria-label="Open navigation" className={`${ICON_BUTTON} lg:hidden`}>
-        <MenuIcon size={19} aria-hidden="true" />
-      </button>
+      <OpenNavigation onClick={openDrawer} />
       {children}
     </header>
   );
@@ -216,18 +229,34 @@ export function Topbar({ children }: { children: ReactNode }) {
 
 /**
  * Floats over the foot of the page: what's selected, what's running, what just
- * happened. It takes no room, so nothing moves when it comes and goes. It sits
- * above the uploads panel, or beside it where the page is wide enough for both:
- * the panel's size is shared as --uploads and --uploads-side. Beside it, what is
- * in the dock is laid out by the width left there.
+ * happened. It takes no room, so nothing moves when it comes and goes. Any page
+ * with one also says there that an upload started.
  */
 export function Dock({ children }: { children: ReactNode }) {
   return (
     <div className="pointer-events-none sticky bottom-0 z-20 mt-auto h-0 shrink-0">
-      <div className="absolute inset-x-3 bottom-[calc(0.75rem+var(--player-over)+var(--uploads,0px))] flex flex-col items-center gap-2 transition-[bottom] duration-200 *:pointer-events-auto *:animate-rise @3xl:bottom-[calc(1.25rem+var(--player-over)+var(--uploads,0px))] @6xl:right-[var(--uploads-side,0.75rem)] @6xl:bottom-[calc(1.25rem+var(--player-over))] @6xl:[container-type:inline-size]">
+      <div className="absolute inset-x-3 bottom-[calc(0.75rem+var(--player-over))] flex flex-col items-center gap-2 transition-[bottom] duration-200 *:pointer-events-auto *:animate-rise @3xl:bottom-[calc(1.25rem+var(--player-over))]">
+        <UploadStarted />
         {children}
       </div>
     </div>
+  );
+}
+
+function UploadStarted() {
+  const { started, dismissStarted } = useUploadList();
+  if (started === null) return null;
+  return (
+    <Notice
+      onDismiss={dismissStarted}
+      action={
+        <Link to="/uploads" className="inline-flex h-8 items-center rounded-lg px-2.5 text-[13px] font-medium text-accent hover:bg-accent/10">
+          View
+        </Link>
+      }
+    >
+      {started}
+    </Notice>
   );
 }
 
@@ -244,16 +273,19 @@ export function Toast({ children }: { children: ReactNode }) {
 }
 
 /** Something that happened, said in the dock until it is dismissed. With `onUndo`, a way to take it back. */
-export function Notice({ children, onDismiss, onUndo, busy = false }: {
+export function Notice({ children, onDismiss, onUndo, action, busy = false }: {
   children: ReactNode;
   onDismiss: () => void;
   onUndo?: () => void;
+  /** Anything else to do about it. */
+  action?: ReactNode;
   busy?: boolean;
 }) {
   return (
     <Toast>
       <span className="min-w-0 break-words">{children}</span>
       <span className="flex shrink-0 items-center gap-1">
+        {action}
         {onUndo && (
           <Button size="sm" disabled={busy} onClick={onUndo}>
             Undo
