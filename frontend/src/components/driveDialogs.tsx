@@ -6,6 +6,7 @@ import { api, type HashStatus, type ReformatStatus, type WebDavStatus } from "..
 import { DRIVE_NAME, formatDate, formatSize, PASSWORD_MIN } from "../format";
 import { rewriteStatsText, useDebug } from "../debug";
 import { sheetsAfterRewrite } from "../sheets";
+import { DialogSkeleton } from "./states";
 import { Button, Dialog, DialogActions, ErrorNote, Field, useSubmit } from "./ui";
 import { JobProgress } from "./work";
 
@@ -629,7 +630,7 @@ export function WebDavDialog({
   const enabled = status.data?.enabled ?? false;
   return (
     <Dialog title={`WebDAV for ${drive}`} onClose={onClose}>
-      {status.isPending && <p className="text-sm text-muted">Loading…</p>}
+      {status.isPending && <DialogSkeleton />}
       {status.error && <ErrorNote>{status.error.message}</ErrorNote>}
       {status.data && (
         <div className="space-y-4">
@@ -759,7 +760,7 @@ export function ReformatDialog({ drive, onClose }: { drive: string; onClose: () 
 
   return (
     <Dialog title={`Storage format of ${drive}`} onClose={onClose}>
-      {status.isPending && <p className="text-sm text-muted">Loading…</p>}
+      {status.isPending && <DialogSkeleton />}
       {status.error && <ErrorNote>{status.error.message}</ErrorNote>}
       {status.data && (
         <div className="space-y-4">
@@ -859,7 +860,7 @@ export function HashDialog({ drive, onClose }: { drive: string; onClose: () => v
 
   return (
     <Dialog title={`File hashes of ${drive}`} onClose={onClose}>
-      {status.isPending && <p className="text-sm text-muted">Loading…</p>}
+      {status.isPending && <DialogSkeleton />}
       {status.error && <ErrorNote>{status.error.message}</ErrorNote>}
       {d && (
         <div className="space-y-4">

@@ -744,8 +744,23 @@ function Tile({ drive, entries, entry, index, selecting, selected, cursor, claim
   );
 }
 
-/** Rows to look at while a folder loads. */
-export function ListingSkeleton() {
+/** Rows, or tiles of the `size` chosen, to look at while a folder loads. */
+export function ListingSkeleton({ size }: { size?: TileSize }) {
+  if (size) {
+    return (
+      <ul role="status" aria-label="Loading" className={`${GRID[size]} mt-18 animate-pulse`}>
+        {Array.from({ length: 12 }, (_, i) => (
+          <li key={i} className="rounded-xl border border-line">
+            <span className="block aspect-[4/3] w-full rounded-t-[11px] bg-ink/6" />
+            <span className={`block ${size === "small" ? "px-2 py-2.5" : "px-3 py-3"}`}>
+              <span className="block h-2.5 w-3/4 rounded bg-ink/8" />
+              {size !== "small" && <span className="mt-2 block h-2 w-1/3 rounded bg-ink/6" />}
+            </span>
+          </li>
+        ))}
+      </ul>
+    );
+  }
   return (
     <div role="status" aria-label="Loading" className="animate-pulse pt-10">
       {[46, 30, 58, 38, 50, 26].map((width) => (

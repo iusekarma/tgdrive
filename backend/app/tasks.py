@@ -58,7 +58,7 @@ def _due_note(seconds: float) -> str:
 
 class Tasks:
     def __init__(self, store: Storage, uploads: UploadQueue, imports, torrents, reformat, scanner,
-                 sheets=None, backup=None, dates=None, hashes=None, vision=None, faces=None, vector_backup=None,
+                 sheets=None, backup=None, dates=None, hashes=None, vision=None, faces=None, similar=None, vector_backup=None,
                  lengths=None):
         self.store = store
         self.uploads = uploads
@@ -79,6 +79,8 @@ class Tasks:
         self.vision = vision
         #: What finds faces (vision.finding.FaceFinder).
         self.faces = faces
+        #: What finds copies of photos that aren't identical (vision.similar.SimilarPhotos).
+        self.similar = similar
         self.held = False
 
     # --- the list
@@ -135,6 +137,8 @@ class Tasks:
             runners.append(("vision", self.vision.scanner, "files"))
         if self.faces is not None:
             runners += [("faces", self.faces.rough, "files"), ("fullfaces", self.faces.full, "files")]
+        if self.similar is not None:
+            runners.append(("alike", self.similar.scanner, "photos"))
         for kind, runner, unit in runners:
             for drive_id, job in list(runner.jobs.items()):
                 st = job.status()
@@ -151,6 +155,7 @@ class Tasks:
                                         "dates": "Reading photo dates", "hashes": "Hashing files",
                                         "lengths": "Reading video lengths",
                                         "vision": "Looking at photos and videos",
+                                        "alike": "Looking for similar photos",
                                         "faces": "Looking for faces",
                                         "fullfaces": "Looking for faces in high resolution"}[kind],
                                "state": state, "actions": actions, "error": st["error"],
@@ -286,6 +291,7 @@ class Tasks:
             return
         runner = {"reformat": self.reformat, "tags": self.scanner, "dates": self.dates,
                   "hashes": self.hashes, "lengths": self.lengths, "vision": self.vision and self.vision.scanner,
+                  "alike": self.similar and self.similar.scanner,
                   "faces": self.faces and self.faces.rough, "fullfaces": self.faces and self.faces.full}.get(kind)
         if runner is not None:
             if ref not in runner.jobs or not visible(ref):
@@ -350,6 +356,8 @@ class Tasks:
             self.lengths.hold(held)
         if self.vision is not None:
             self.vision.scanner.hold(held)
+        if self.similar is not None:
+            self.similar.scanner.hold(held)
         if self.faces is not None:
             self.faces.rough.hold(held)
             self.faces.full.hold(held)

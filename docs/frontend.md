@@ -25,6 +25,7 @@ flowchart TD
     UP --> VG["VaultGate<br/>setup / login screens"]
     VG --> SH["Shell<br/>(components/shell.tsx)<br/>sidebar + panel"]
     SH --> SB["Sidebar<br/>drives + folder tree"]
+    VG --> VK["VideoKeeper<br/>the video playing, also<br/>picture in picture"]
     SH -->|"/"| DP["DrivesPage"]
     SH -->|"/d/:drive[/:folderId]"| BP["BrowserPage"]
     DP --> DD["driveDialogs.tsx<br/>Unlock · Create · Rename · Password ·<br/>MasterPassword · Delete · RecoveryKey"]
@@ -175,7 +176,10 @@ magnifier is a spinner; what was found before stays, dimmed (`dimmed` in `states
 ## components/states.tsx
 
 What a page shows in place of its things: `Empty`, that there are none, and `TilesSkeleton`,
-`CardsSkeleton` and `RowsSkeleton` while they load. Music puts them together in `LibrarySkeleton` (`music/pieces.tsx`).
+`CardsSkeleton` and `RowsSkeleton` while they load. Music puts them together in `LibrarySkeleton` (`music/pieces.tsx`),
+lists of faces have `FacesSkeleton` (`foundFaces.tsx`), and a folder `ListingSkeleton` (`listing.tsx`), rows or tiles as
+it is shown. Dialogs have `DialogSkeleton`, and `PicksSkeleton` for what there is to pick from. Every page shows one until it knows what it has: Uploads too,
+until the server has said what other tabs are sending (`known`) and each open drive was asked for unfinished ones.
 
 ## activity.ts
 
@@ -389,7 +393,20 @@ thumbnails never reach the disk cache). `slot()` limits how many run at
 once, to leave browser connections free for navigation: 3 to show
 thumbnails, 3 to make them, 5 in all, showing first. A 404 is remembered as
 "no thumbnail"; other failures are retried later. `forgetThumbnails(drive?)`
-revokes the URLs.
+revokes the URLs, and drops the full images kept too.
+
+**What is kept in memory** (`kept.ts`). `Kept` holds what was used last, up
+to a limit in bytes fetched, and lets go of what was used longest ago. All of
+it goes on a reload, and `forgetThumbnails` drops it when a drive or
+everything is locked; what a `keeper()` is still fetching then isn't kept.
+
+| Kept | Limit | |
+|---|---|---|
+| Thumbnails | 64 MB | Not dropped to make room while on screen (`hold`, by `useThumbnailVersion`), so a page showing more goes over |
+| Face pictures (`facePictures.ts`) | 32 MB | The same; fetched near the screen, in the same `slots.ts` line as thumbnails |
+| Preview sheets (`sheets.ts`) | 64 MB | |
+| Full images (`keptImages.ts`) | 50 MB | The viewer's and the feed's together; none over 16 MB as it arrived (a HEIC's JPEG) |
+| Starts of videos (`player/bytes.ts`) | 64 MB | The engine's videos only |
 
 HEIC/HEIF counts as an image (`isConvertedImage` in format.ts): the server
 makes its thumbnail, and the viewer shows `api.previewUrl`, a JPEG the
@@ -541,6 +558,8 @@ server's downloads from links and torrents, under **Failed**, **Unfinished** (th
 the page asks for those of every open drive, `adopt`), **Going on** and **Finished**. Pausing, resuming,
 **Do next** and which files were started together come from the server's tasks, matched
 by id (`UploadRow.task`); all else is done by the upload queue itself. **Clear** takes only finished rows off the list.
+That also happens by itself when new uploads or downloads start here while nothing is going on (`clearOld`), so the
+totals and the time count only the new ones. Failed and unfinished rows stay.
 
 ## pages/TasksPage.tsx
 
@@ -583,6 +602,13 @@ more files, to begin with) and whether the other's own files move there or stay,
 and shows every file that goes or moves (`POST /duplicates/folders/plan`) as
 tiles that open in the viewer. Thumbnails load as they come into view. Undo sends back what the
 merge answered with.
+
+**Similar** (`?view=similar`, `components/SimilarFiles.tsx`) lists photos and videos that are alike but not
+identical, in groups with the most to gain first. They need searching by content, which it offers to set up, and are looked
+for only when asked. Opening one shows its group in the viewer, to compare with ← and →. The best of a group (most
+pixels, then largest, then oldest) is marked; the rest can be selected at once, and one always stays. **Not alike** never
+lists those pairs again. Both can be undone. **Looser / Usual / Closer** is how alike files have to be; photos the server
+compared by their pixels (it has OpenCV) stay whatever is chosen.
 
 ## pages/GalleryPage.tsx
 
@@ -772,7 +798,7 @@ The file browser for one drive and folder.
 One person's photos (`/photos/people/:personId`) are this page too, with the
 person's actions, and **Not _name_** for the selection. **Other names…**
 (`OtherNamesDialog` in `components/people.tsx`) is for what else they go by, shown under their
-name. Where a search finds someone by one of those, it says which (`foundBy`).
+name. Each is saved as it is added or removed; **Done** also saves one typed but not added. Where a search finds someone by one of those, it says which (`foundBy`).
 The **Folders** tab there (`/photos/people/:personId/folders`, `GET /gallery/folders?person=ID`) has the
 folders they are in instead, until something is searched for, and `/folders/:folderId` after it their photos
 right in one of them. Unlike `/photos/folders/:folderId/people/:personId`, that leaves out the folders inside it,
@@ -791,7 +817,7 @@ The slides are one CSS scroll-snap column, a screen tall each. Which one is on
 screen comes from `scrollTop`, and only those two either side of it have their
 media mounted. The video on screen plays muted, unless sound was turned on
 (remembered in the browser), and loops. It is a plain `<video>`, not the
-player, and one the browser can't play offers the viewer instead. The server is
+player (so its start isn't kept in the browser), and one the browser can't play offers the viewer instead. The server is
 asked to fetch the next two videos' starts (`POST /files/{id}/ahead`). A video
 whose shape isn't known yet sends it once its metadata loads. Down the side:
 star, sound, add to album, open in the viewer, trash (with Undo), and Show in
@@ -1140,6 +1166,31 @@ of the listing (or search results) it was opened from.
   seeks. A deflated entry is unpacked whole into a blob first, with
   progress; past 256 MB, or while scrolling, only when asked.
 
+## videoHost.ts and components/VideoKeeper.tsx
+
+A video opened in the viewer plays on while you use the rest of the app, if it
+is put picture in picture. For that it isn't the viewer's: `VideoKeeper`, beside
+the routes, draws it (`VideoPreview`) through a portal into an element of its
+own, and the viewer's `VideoSlot` only holds that element. `videoHost.ts` keeps
+which video it is, and there is at most one.
+
+- **Going away**: on `enterpictureinpicture`, from the player's button or the
+  browser's menu, the element moves to a hidden corner of the page and the viewer closes.
+  The same `<video>` carries on, so nothing is loaded again.
+- **Coming back**: "Back to tab" opens a viewer over whatever page is open, with
+  the files the first one had, and puts the element in it. It has no Star or Trash, as
+  those belong to the page it was opened from. Opening the same file does the same, in the page's own viewer.
+- **Ending**: closing the window ends it. Browsers don't say which button was
+  pressed, but closing pauses the video just before, and "Back to tab" doesn't. One
+  that was already paused comes back to the tab either way. Another video,
+  locking the drive or the vault, and reloading the page end it too.
+- **Sound**: other media that starts to play aloud pauses it, and the feed is silent beside it.
+
+Chrome keeps the window open when its element leaves the page, so it is always
+closed by hand (`closeWindow`). With two viewers open, one over the other, only the top one takes keys.
+A video inside a zip isn't kept this way: it ends with its viewer.
+Subtitles are drawn over the video by the page, so the window doesn't show them.
+
 ## components/player.tsx and player/
 
 `VideoPlayer` draws its own controls: a seek bar that shows what is in
@@ -1171,7 +1222,9 @@ place: otherwise Chrome joins the new track onto decoded frames of the old one,
 up to 85 ms out.
 
 **bytes.ts.** Range requests in 1 MB blocks, growing to 16 MB when reading on
-(one Telegram chunk), keeping the last 48 MB. Seeking drops requests
+(one Telegram chunk), keeping the last 48 MB. A video's first 4 MB, and the first
+4 MB of an MP4's index if that is at the end, stay once it is closed
+(`videoStarts`), so opening it again starts at once. Seeking drops requests
 nobody is waiting for. Failures are retried three times.
 
 **fmp4.ts** writes the fragments; Mediabunny makes the header. Its own

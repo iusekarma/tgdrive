@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import type { FaceOrder } from "../api";
-import { FACE_ORDERS, useFaceOrder, useFoundFaces } from "../components/foundFaces";
+import { FACE_ORDERS, FacesSkeleton, useFaceOrder, useFoundFaces } from "../components/foundFaces";
 import { Bar, Tabs, useFolderWay } from "../components/galleryBars";
 import { useUndo } from "../components/maybeFaces";
 import { PageHeader } from "../components/pageBars";
@@ -46,7 +46,7 @@ export default function PersonFacesPage() {
             }
           >
             <span className="truncate">
-              {person && faces.text}
+              {person ? faces.text : people.isPending && "Loading…"}
               {folder && ` in ${way.name}`}
             </span>
             {folder && (
@@ -59,6 +59,7 @@ export default function PersonFacesPage() {
             <ViewControls controls={[faces.total > 1 && order({ value: sort, options: Object.entries(FACE_ORDERS) as [FaceOrder, string][], onChange: setSort })]} />
           </Tabs>
           <ErrorNote>{way.error?.message ?? people.error?.message ?? (people.isSuccess && !person ? "This person is no longer here. Their faces may be with someone else now." : null)}</ErrorNote>
+          {people.isPending && <FacesSkeleton />}
           {faces.list}
         </Main>
         <Dock>

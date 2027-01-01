@@ -1334,7 +1334,7 @@ export default function BrowserPage({ starred = false }: { starred?: boolean }) 
             </div>
           )}
 
-          {(searching ? search.isPending : starred ? starredList.isPending : listing.isPending) && <ListingSkeleton />}
+          {(searching ? search.isPending : starred ? starredList.isPending : listing.isPending) && <ListingSkeleton size={view === "grid" ? tileSize : undefined} />}
 
           {library.error && !search.error && <ErrorNote>{library.error.message}</ErrorNote>}
           {library.finds && (

@@ -90,6 +90,29 @@ class GalleryTest(unittest.TestCase):
         self.c.patch(f"{DRIVE}/nodes/{mod}", json={"name": "renamed.png"})
         self.assertIn("renamed.png", [e["name"] for e in self.gallery()["entries"]])
 
+    def test_dates_that_cant_be_true(self):
+        fine = {"modified": 1_600_000_000}
+        for taken in ("4501-01-01 00:00:00", "1601-01-01 00:00:00", "1904-01-01 00:00:00", "1970-01-01 00:00:00",
+                      time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 3 * 86400))):
+            node = self.upload(f"junk {taken[:10]}.jpg", info={"taken": taken, **fine})
+            entry = next(e for e in self.gallery()["entries"] if e["id"] == node)
+            self.assertEqual((entry["source"], entry["at"]), ("added", entry["created_at"]), taken)
+            info = self.c.get(f"{DRIVE}/files/{node}/info").json()
+            self.assertNotIn("taken", info)
+            # Other details saved later don't bring another date back.
+            self.c.put(f"{DRIVE}/files/{node}/info", json={"width": 10})
+            self.assertEqual(self.source(node), "added")
+            # Nor does it count as not read yet.
+            self.assertEqual(self.gallery()["undated"], 0)
+            # A true date read later is used.
+            self.c.put(f"{DRIVE}/files/{node}/info", json={"taken": "1965-06-01 12:00:00"})
+            self.assertEqual(self.source(node), "taken")
+        late = self.upload("late.jpg", info={"modified": 80_000_000_000})
+        self.assertEqual(self.source(late), "added")
+        # A camera some hours ahead of the server's time zone is right.
+        ahead = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 12 * 3600))
+        self.assertEqual(self.source(self.upload("ahead.jpg", info={"taken": ahead})), "taken")
+
     def test_albums(self):
         a = self.upload("a.jpg", info={"taken": "2021-01-01 10:00:00"})
         b = self.upload("b.jpg", info={"taken": "2022-01-01 10:00:00"})

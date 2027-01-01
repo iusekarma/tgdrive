@@ -11,7 +11,7 @@ import { BarButton, SelectionFrame } from "../components/browserBars";
 import { NoMatch } from "../components/finds";
 import { useListSearch } from "../components/search";
 import { PageHeader } from "../components/pageBars";
-import { FACE_ORDERS, useFaceOrder, useFoundFaces } from "../components/foundFaces";
+import { FACE_ORDERS, FacesSkeleton, useFaceOrder, useFoundFaces } from "../components/foundFaces";
 import { useUndo } from "../components/maybeFaces";
 import { confirmShown, FacesDialog, PersonPicture, useFaces, usePeople, useRefreshPeople, WhoDialog } from "../components/people";
 import { Dock, Main, Notice, Page } from "../components/shell";
@@ -108,6 +108,8 @@ export default function PeoplePage() {
   const way = useFolderWay(drive, folder);
   const name = way.name;
   const { server, here, error: failed } = useFaces(drive);
+  /** Whether faces are looked for here at all isn't known yet. */
+  const asking = !failed && (!server || (server.available && !here));
   const [sort, setSort] = useSavedChoice("tgdrive.peopleOrder", ORDERS, "files");
   const [faceOrder, setFaceOrder] = useFaceOrder();
   const people = usePeople(drive, here?.enabled === true, { alike: sort === "alike", folder });
@@ -116,7 +118,8 @@ export default function PeoplePage() {
   const refresh = useRefreshPeople(drive);
   const [params, setParams] = useSearchParams();
   const show = params.get("show");
-  const byFace = here?.enabled === true && (show === "faces" || show === "unnamed" || show === "loose" || show === "removed");
+  const facesAsked = show === "faces" || show === "unnamed" || show === "loose" || show === "removed";
+  const byFace = here?.enabled === true && facesAsked;
   const removed = byFace && show === "removed";
   const named = here?.enabled === true && show === "named";
   const shownAs: Shown = byFace || named ? (show as Shown) : "people";
@@ -253,7 +256,7 @@ export default function PeoplePage() {
             }
           >
             {!here?.enabled
-              ? server?.available && !here ? "Loading…" : "Who is in your photos and videos"
+              ? asking ? "Loading…" : "Who is in your photos and videos"
               : byFace ? `${faces.text}${removed && faces.total > 0 ? ", said not to be one" : ""}` : people.isPending ? "Loading…" : [
                 (shown.length > 0 || unsure.length === 0) && `${shown.length.toLocaleString()} ${named ? "named" : shown.length === 1 ? "person" : "people"}`,
                 unsure.length > 0 && `${unsure.length.toLocaleString()} less certain`,
@@ -330,7 +333,8 @@ export default function PeoplePage() {
             </Empty>
           )}
           {faces.list}
-          {here?.enabled && !byFace && people.isPending && <CardsSkeleton columns={columns} count={12} round lines={1} />}
+          {asking && facesAsked && <FacesSkeleton />}
+          {(asking ? !facesAsked : here?.enabled && !byFace && people.isPending) && <CardsSkeleton columns={columns} count={12} round lines={1} />}
           {shown.length > 0 && cards(shown)}
           {unsure.length > 0 && (
             <section className={shown.length > 0 ? "mt-12" : "mt-6"} aria-labelledby="unsure-people">

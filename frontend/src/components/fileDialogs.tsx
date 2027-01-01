@@ -4,6 +4,7 @@ import { useRef, useState, type FormEvent } from "react";
 
 import { api, type Entry } from "../api";
 import { FolderSearchBox, FoundFolders, useFolderSearch } from "./folderSearch";
+import { PicksSkeleton } from "./states";
 import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, Field, useListFocus, useSubmit } from "./ui";
 
 /** One text field and a confirm button: used for "New folder" and "Rename". */
@@ -176,7 +177,7 @@ export function MoveDialog({
           </ul>
         ) : (
           <>
-            {listing.isPending && <p className="p-3 text-sm text-muted">Loading…</p>}
+            {listing.isPending && <PicksSkeleton />}
             {listing.error && <p className="p-3 text-sm text-danger">{listing.error.message}</p>}
             {listing.data && folders.length === 0 && <p className="p-3 text-sm text-muted">No folders in here.</p>}
             <ul>

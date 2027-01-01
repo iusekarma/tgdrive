@@ -19,9 +19,11 @@ import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion, send
 import { byName, junk, listZip, pageType, readZipEntry, zipEntryStart, type ZipEntry } from "../zip";
 import { dropWarmVideo, warmVideo } from "../player/bytes";
 import { sidecarTag } from "../player/subtitles";
+import { showVideo, updateSubtitles, type VideoOrigin } from "../videoHost";
 import { EntryDetails, KindIcon } from "./details";
 import { fade, useIdle } from "./idle";
 import { ImageView } from "./ImageView";
+import { dropAhead, fetchAhead, readWithProgress, useLoadedFile, useObjectUrl } from "./loadedFile";
 import { Loading } from "./loading";
 import { Menu, MenuDivider, MenuHeading, MenuItem } from "./menu";
 import { VideoPlayer, type SubtitleFile } from "./player";
@@ -30,110 +32,6 @@ const DARK_BUTTON = "inline-flex rounded-lg p-2 text-white/75 hover:bg-white/10 
 const INFO_KEY = "tgdrive.viewerInfo";
 const STRIP_HIDDEN_KEY = "tgdrive.viewerStripHidden";
 const STRIP_COLLAPSED_KEY = "tgdrive.viewerStripCollapsed";
-
-/** Reads a response body, reporting the bytes read so far (at most once a frame). */
-async function readWithProgress(res: Response, onProgress: (loaded: number) => void, type?: string): Promise<Blob> {
-  const kind = type ?? res.headers.get("Content-Type") ?? "";
-  if (!res.body) return new Blob([await res.blob()], { type: kind });
-  const parts: Uint8Array[] = [];
-  let loaded = 0;
-  let frame = 0;
-  for (const reader = res.body.getReader(); ; ) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    parts.push(value);
-    loaded += value.byteLength;
-    if (!frame) {
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        onProgress(loaded);
-      });
-    }
-  }
-  cancelAnimationFrame(frame);
-  onProgress(loaded);
-  return new Blob(parts as BlobPart[], { type: kind });
-}
-
-/** One whole-file fetch, which whoever shows the file can take over while it is still arriving. */
-class WholeFetch {
-  loaded = 0;
-  blob: Blob | null = null;
-  failed = false;
-  private controller = new AbortController();
-  private listeners = new Set<() => void>();
-
-  constructor(
-    readonly url: string,
-    readonly type?: string,
-  ) {
-    const changed = () => this.listeners.forEach((fn) => fn());
-    fetch(url, { signal: this.controller.signal })
-      .then((res) => {
-        if (!res.ok) throw new Error(String(res.status));
-        return readWithProgress(res, (n) => ((this.loaded = n), changed()), type);
-      })
-      .then(
-        (blob) => ((this.blob = blob), changed()),
-        () => {
-          if (!this.controller.signal.aborted) (this.failed = true), changed();
-        },
-      );
-  }
-
-  subscribe(fn: () => void) {
-    this.listeners.add(fn);
-    return () => void this.listeners.delete(fn);
-  }
-
-  abort() {
-    this.controller.abort();
-  }
-}
-
-/** The next file, fetched before it is opened. Only one is kept. */
-let ahead: WholeFetch | null = null;
-
-function fetchAhead(url: string) {
-  if (ahead?.url === url) return;
-  dropAhead();
-  ahead = new WholeFetch(url);
-}
-
-function dropAhead() {
-  ahead?.abort();
-  ahead = null;
-}
-
-/** Fetches the file whole, so how much has arrived can be shown, and hands back an object URL. */
-function useLoadedFile(url: string, enabled: boolean, type?: string) {
-  const [loaded, setLoaded] = useState(0);
-  const [blob, setBlob] = useState<Blob | null>(null);
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    if (!enabled) return;
-    let download: WholeFetch;
-    if (ahead && ahead.url === url && ahead.type === type && !ahead.failed) {
-      download = ahead;
-      ahead = null;
-    } else {
-      download = new WholeFetch(url, type);
-    }
-    const sync = () => {
-      setLoaded(download.loaded);
-      setBlob(download.blob);
-      setFailed(download.failed);
-    };
-    sync();
-    const unsubscribe = download.subscribe(sync);
-    return () => {
-      unsubscribe();
-      download.abort();
-    };
-  }, [url, enabled, type]);
-  const src = useObjectUrl(blob);
-  return { src, blob, loaded, failed };
-}
 
 function Unplayable({ what }: { what: string }) {
   return (
@@ -233,23 +131,26 @@ function hasAhead(video: HTMLVideoElement, seconds: number): boolean {
  * frameTime() in: a second player would download the file again beside it.
  * Its seek bar shows frames from its preview sheets; once it has played a
  * while, the levels a run over many videos left out are made, so only
- * videos people watch pay for the finest. */
-function VideoPreview({
+ * videos people watch pay for the finest. Drawn by VideoKeeper, not in the
+ * viewer's own tree, so it can outlive the viewer. */
+export function VideoPreview({
   drive,
   entry,
   url,
   from,
   subtitles,
-  learn,
+  onRestart,
 }: {
   drive: string;
   entry: Entry;
   url: string;
   from?: number;
   subtitles: SubtitleFile[];
-  learn: (info: FileInfo) => void;
+  onRestart: () => void;
 }) {
   const queryClient = useQueryClient();
+  // The browser is loading the file to show it anyway, so what it finds out is kept.
+  const learn = useLearn(drive, entry.id);
   const captured = useRef(entry.thumb);
   const playedFrom = useRef<number | null>(null);
   const saved = (sent: boolean) => {
@@ -287,6 +188,7 @@ function VideoPreview({
       name={entry.name}
       from={from}
       subtitles={subtitles}
+      onRestart={onRestart}
       focus
       frameAt={sheets ? (time) => frameAt(drive, entry.id, sheets, time / sheets.span) : undefined}
       onLoadedMetadata={(video) => {
@@ -308,6 +210,60 @@ function VideoPreview({
       }}
     />
   );
+}
+
+/** Where the viewer holds its video (see videoHost.ts). */
+function VideoSlot({
+  drive,
+  entry,
+  url,
+  from,
+  subtitles,
+  origin,
+  onAway,
+  wake,
+}: {
+  drive: string;
+  entry: Entry;
+  url: string;
+  from?: number;
+  subtitles: SubtitleFile[];
+  origin: VideoOrigin;
+  /** It went picture in picture, out of the viewer. */
+  onAway: () => void;
+  wake: () => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const latest = useRef({ origin, onAway });
+  latest.current = { origin, onAway };
+  const files = subtitles.map((f) => f.id).join();
+  useLayoutEffect(
+    () =>
+      showVideo({ drive, entry, url, from, subtitles }, box.current!, {
+        get origin() {
+          return latest.current.origin;
+        },
+        onAway: () => latest.current.onAway(),
+      }),
+    [drive, entry.id],
+  );
+  const shown = useRef(files);
+  useEffect(() => {
+    if (shown.current === files) return;
+    shown.current = files;
+    updateSubtitles(subtitles);
+  }, [files]);
+  // The video isn't the viewer's child to React, so its pointer events reach the viewer only through the page.
+  useEffect(() => {
+    const el = box.current!;
+    el.addEventListener("pointermove", wake);
+    el.addEventListener("pointerdown", wake);
+    return () => {
+      el.removeEventListener("pointermove", wake);
+      el.removeEventListener("pointerdown", wake);
+    };
+  }, [wake]);
+  return <div ref={box} className="h-full w-full min-w-0" />;
 }
 
 // --- zip -------------------------------------------------------------------
@@ -834,19 +790,6 @@ const pageQuery = (drive: string, archive: Entry, item: ZipEntry) => ({
   gcTime: 30_000,
   retry: 1,
 });
-
-/** An object URL for the blob. The last one stays usable after the blob goes,
- * so a page stays on screen while the next one loads; it is revoked once replaced. */
-function useObjectUrl(blob: Blob | null | undefined): string | null {
-  const [src, setSrc] = useState<string | null>(null);
-  useEffect(() => {
-    if (blob) setSrc(URL.createObjectURL(blob));
-  }, [blob]);
-  useEffect(() => () => {
-    if (src) URL.revokeObjectURL(src);
-  }, [src]);
-  return src;
-}
 
 const Note = ({ children }: { children: ReactNode }) => (
   <p className="px-4 text-center text-sm text-white/75">{children}</p>
@@ -1632,6 +1575,7 @@ const PDF_IN_MEMORY = 200 * 1024 * 1024;
 /** The song's cover: its own picture, else the thumbnail made of it, else an icon. */
 function useCover(drive: string, entry: Entry, picture: Blob | null) {
   const [thumb, setThumb] = useState<string | null>(() => (entry.thumb ? cachedThumbnail(drive, entry.id) ?? null : null));
+  const version = useThumbnailVersion(drive, entry.id);
   useEffect(() => {
     if (!entry.thumb) return;
     let live = true;
@@ -1639,7 +1583,7 @@ function useCover(drive: string, entry: Entry, picture: Blob | null) {
     return () => {
       live = false;
     };
-  }, [drive, entry.id, entry.thumb]);
+  }, [drive, entry.id, entry.thumb, version]);
   const [own, setOwn] = useState<string | null>(null);
   useEffect(() => {
     if (!picture) return setOwn(null);
@@ -1720,6 +1664,9 @@ function Stage({
   subtitles,
   pager,
   idle,
+  wake,
+  origin,
+  onAway,
   onSettled,
 }: {
   drive: string;
@@ -1729,6 +1676,10 @@ function Stage({
   subtitles: SubtitleFile[];
   pager: RefObject<Pager | null>;
   idle: boolean;
+  wake: () => void;
+  /** What the viewer shows, to open it again on a video that went picture in picture. */
+  origin: VideoOrigin;
+  onAway: () => void;
   /** This file is in (or has a head start), so the next one can be fetched without slowing it. */
   onSettled: () => void;
 }) {
@@ -1747,6 +1698,7 @@ function Stage({
     converted ? api.previewUrl(drive, entry.id) : inlineUrl,
     kind === "image" || pdfInMemory,
     pdfInMemory ? "application/pdf" : undefined,
+    kind === "image",
   );
   const [framed, setFramed] = useState(false);
 
@@ -1794,7 +1746,20 @@ function Stage({
       />
     );
   }
-  if (kind === "video") return <VideoPreview drive={drive} entry={entry} url={inlineUrl} from={from} subtitles={subtitles} learn={learn} />;
+  if (kind === "video") {
+    return (
+      <VideoSlot
+        drive={drive}
+        entry={entry}
+        url={inlineUrl}
+        from={from}
+        subtitles={subtitles}
+        origin={origin}
+        onAway={onAway}
+        wake={wake}
+      />
+    );
+  }
   if (kind === "audio") return <AudioPreview drive={drive} entry={entry} url={inlineUrl} learn={learn} />;
   if (kind === "pdf") {
     if (file.failed) return <Unplayable what="PDF" />;
@@ -1961,6 +1926,10 @@ const typing = (target: EventTarget) =>
   target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLMediaElement;
 
 /** Full-window viewer, stepping through the files in `entries` it can show. */
+/** The viewers open, the one on top last: a video back from picture in picture can open one over another.
+ * Only that one takes the keys, or Delete would trash a file behind it. */
+const viewers: HTMLDialogElement[] = [];
+
 export function Viewer({
   drive,
   entries,
@@ -2002,8 +1971,13 @@ export function Viewer({
 
   useEffect(() => {
     const el = ref.current;
-    if (el && !el.open) el.showModal();
-    return () => el?.close();
+    if (!el) return;
+    if (!el.open) el.showModal();
+    viewers.push(el);
+    return () => {
+      viewers.splice(viewers.indexOf(el), 1);
+      el.close();
+    };
   }, []);
 
   const items = entries.filter((e) => e.kind === "file" && previewKind(e.name, e.size));
@@ -2069,6 +2043,7 @@ export function Viewer({
   // or the focused video going away, puts focus on the body), and keys would never reach it.
   // What the player handles stops before it gets here.
   function onKeyDown(e: globalThis.KeyboardEvent) {
+    if (viewers.at(-1) !== ref.current) return;
     if (e.key === "Tab") wake();
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const field = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
@@ -2219,6 +2194,9 @@ export function Viewer({
             subtitles={subtitles}
             pager={pager}
             idle={idle}
+            wake={wake}
+            origin={{ entries, nearby, pathOf }}
+            onAway={onClose}
             onSettled={() => setSettled(entry.id)}
           />
           {prev && (

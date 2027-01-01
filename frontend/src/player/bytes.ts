@@ -1,4 +1,5 @@
 /** Reads a video by byte range, keeping only the most recent part in memory. */
+import { Kept, LIMITS } from "../kept";
 
 const BLOCK = 1024 * 1024;
 /** Requests end on these boundaries: the server reads whole chunks of this size from Telegram. */
@@ -8,6 +9,12 @@ const LONGEST_RUN = ALIGN / BLOCK;
 /** Never more than this much of the file is kept. */
 const KEEP = 48 * 1024 * 1024;
 const ATTEMPTS = 4;
+/** Blocks of a video's start kept once it is closed, and as many of its index if that is at the end. */
+const START = 4;
+
+/** What it takes to start a video again without waiting, by URL. */
+type Start = { size: number; blocks: Map<number, Uint8Array<ArrayBuffer>> };
+export const videoStarts = new Kept<Start>(LIMITS.videoStarts);
 
 /** The file couldn't be fetched, as opposed to not being playable. */
 export class FetchError extends Error {}
@@ -75,11 +82,25 @@ export class HttpBytes implements Bytes {
   /** Whether reading on fetches the next run before it is needed. */
   readsOn = true;
   private indexSought = false;
+  /** The block an index at the end of the file starts in. */
+  private index: number | null = null;
+  private start: Start | null = null;
+  private keep: ReturnType<typeof videoStarts.keeper> | null = null;
 
   constructor(
     private url: string,
     readonly size: number,
-  ) {}
+    /** Its start is kept for the next time, and used if it was. */
+    keepStart = false,
+  ) {
+    if (!keepStart) return;
+    this.keep = videoStarts.keeper(url);
+    const had = videoStarts.get(url);
+    this.start = had?.size === size ? had : { size, blocks: new Map() };
+    for (const [i, block] of this.start.blocks) this.blocks.set(i, block);
+    const first = this.blocks.get(0);
+    if (first) this.seekIndex(first, first.length, new Uint8Array(0));
+  }
 
   async read(start: number, end: number) {
     const out = new Uint8Array(end - start);
@@ -215,18 +236,27 @@ export class HttpBytes implements Bytes {
     this.indexSought = true;
     if (at === null) return;
     const i = Math.floor(at / BLOCK);
+    this.index = i;
     if (!this.blocks.has(i) && !this.loading.has(i)) this.startRun(i);
   }
 
   private store(run: Run, i: number, data: Uint8Array<ArrayBuffer>) {
     run.blocks.delete(i);
     this.blocks.set(i, data);
+    this.keepBlock(i, data);
     for (const old of this.blocks.keys()) {
       if (this.blocks.size * BLOCK <= KEEP) break;
       this.blocks.delete(old);
     }
     this.loading.get(i)?.resolve(data);
     this.loading.delete(i);
+  }
+
+  private keepBlock(i: number, data: Uint8Array<ArrayBuffer>) {
+    if (!this.start || !this.keep) return;
+    if (i >= START && (this.index === null || i < this.index || i >= this.index + START)) return;
+    this.start.blocks.set(i, data);
+    this.keep(this.start, this.start.blocks.size * BLOCK);
   }
 
   abandon() {
@@ -263,7 +293,7 @@ let warm: { url: string; bytes: HttpBytes } | null = null;
 export function warmVideo(url: string, size: number, amount: number) {
   if (warm?.url === url && warm.bytes.size === size) return;
   dropWarmVideo();
-  const bytes = new HttpBytes(url, size);
+  const bytes = new HttpBytes(url, size, true);
   bytes.readsOn = false;   // no more than `amount` until it is opened
   warm = { url, bytes };
   bytes.read(0, Math.min(amount, size)).catch(() => undefined);
@@ -282,5 +312,5 @@ export function bytesFor(url: string, size: number): HttpBytes {
     bytes.readsOn = true;
     return bytes;
   }
-  return new HttpBytes(url, size);
+  return new HttpBytes(url, size, true);
 }

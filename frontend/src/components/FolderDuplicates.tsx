@@ -7,7 +7,7 @@ import { api, type DuplicateScope, type Entry, type FolderPair, type MergeDone, 
 import { driveUrl, formatSize, previewKind } from "../format";
 import { Thumb } from "./listing";
 import { Dock, Main, Notice } from "./shell";
-import { Empty, RowsSkeleton } from "./states";
+import { Empty, RowsSkeleton, TilesSkeleton } from "./states";
 import { Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 import { Viewer } from "./viewer";
 
@@ -118,7 +118,7 @@ export function FolderDuplicates({ drive, scope, note }: { drive: string; scope:
 }
 
 /** Its children once it has been scrolled to: a thumbnail not made yet can cost a download. */
-function InView({ className, children }: { className: string; children: ReactNode }) {
+export function InView({ className, children }: { className: string; children: ReactNode }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [seen, setSeen] = useState(false);
   useEffect(() => {
@@ -299,7 +299,7 @@ function MergeDialog({
         )}
         <ErrorNote>{error ?? plan.error?.message}</ErrorNote>
         {!p ? (
-          plan.isPending && <p className="text-sm text-muted">Loading…</p>
+          plan.isPending && <TilesSkeleton columns={{ gridTemplateColumns: "repeat(auto-fill, minmax(8.5rem, 1fr))" }} count={8} />
         ) : (
           <div aria-busy={old} className={`space-y-5 transition-opacity ${old ? "opacity-50" : ""}`}>
             <Tiles

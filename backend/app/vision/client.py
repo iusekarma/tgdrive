@@ -28,8 +28,8 @@ class WorkerError(Exception):
     """The model couldn't answer."""
 
 
-def missing_packages() -> list[str]:
-    return [p for p in PACKAGES if importlib.util.find_spec(p) is None]
+def missing_packages(packages: tuple[str, ...] = PACKAGES) -> list[str]:
+    return [p for p in packages if importlib.util.find_spec(p) is None]
 
 
 class Worker:
@@ -48,8 +48,9 @@ class Worker:
         return self._process is not None and self._process.returncode is None
 
     async def ask(self, files: dict[str, str], op: str, parts: list[bytes]) -> tuple[list[int], bytes]:
-        """The indexes of the parts that couldn't be read, and the vectors as
-        float32 bytes, from the model in `files`. Raises WorkerError."""
+        """The indexes of the parts that couldn't be read, and what worker.py
+        answers (vectors as float32 bytes, mostly), from the model in `files`;
+        with none, it compares pictures. Raises WorkerError."""
         async with self._lock:
             if self._timer is not None:
                 self._timer.cancel()

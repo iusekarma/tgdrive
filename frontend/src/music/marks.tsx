@@ -3,6 +3,7 @@ import { Heart, ListPlus, Plus, Star } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { api, type StarTargets } from "../api";
+import { PicksSkeleton } from "../components/states";
 import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, Field, ICON_BUTTON, useSubmit } from "../components/ui";
 import { Cover } from "./Cover";
 import { plural } from "./pieces";
@@ -165,6 +166,11 @@ export function AddToPlaylistDialog({ drive, songs, onClose }: { drive: string; 
                 Make
               </Button>
             </form>
+            {lists.isPending && (
+              <div className="-mx-2 mt-5">
+                <PicksSkeleton picture="square" />
+              </div>
+            )}
             {manual.length > 0 && (
               <ul className="-mx-2 mt-5 max-h-80 overflow-y-auto">
                 {manual.map((p) => (
@@ -188,7 +194,7 @@ export function AddToPlaylistDialog({ drive, songs, onClose }: { drive: string; 
             )}
           </div>
           <div className="mt-3">
-            <ErrorNote>{error}</ErrorNote>
+            <ErrorNote>{error ?? lists.error?.message}</ErrorNote>
           </div>
           <DialogActions>
             <Button onClick={onClose}>Cancel</Button>

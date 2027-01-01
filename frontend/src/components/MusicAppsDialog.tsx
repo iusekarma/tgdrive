@@ -5,6 +5,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { api, type MusicAccess, type MusicAccessList } from "../api";
 import { formatDate, formatDateTime } from "../format";
 import { checkNewPassword, CopyButton, CopyRow, NewPasswordFields } from "./driveDialogs";
+import { DialogSkeleton } from "./states";
 import { Button, Dialog, DialogActions, ErrorNote, Field, useSubmit } from "./ui";
 
 type Screen =
@@ -267,7 +268,7 @@ export function MusicAppsDialog({
   const data = access.data;
   return (
     <Dialog title={`Music apps for ${drive}`} onClose={onClose}>
-      {access.isPending && <p className="text-sm text-muted">Loading…</p>}
+      {access.isPending && <DialogSkeleton />}
       {access.error && <ErrorNote>{access.error.message}</ErrorNote>}
       {data && (
         <div className="space-y-5">

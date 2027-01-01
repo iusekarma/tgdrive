@@ -396,6 +396,16 @@ export type Duplicates = { total: number; copies: number; wasted: number; groups
 /** Where duplicates are looked for: in a folder and those in it, or (null) the whole drive. `elsewhere`: with
  * the copies the folder's files have in the rest of the drive. */
 export type DuplicateScope = { folder: string | null; elsewhere: boolean };
+/** One of a group of files that are alike. */
+export type SimilarEntry = SearchResult & { width: number | null; height: number | null; duration: number | null };
+/** The best one first. `checked`: one picture, by their pixels; else they look alike. `pairs`: those found alike. */
+export type SimilarGroup = { wasted: number; checked: boolean; pairs: [string, string][]; entries: SimilarEntry[] };
+/** `ready`: the drive can be searched by content, which this needs. `checks`: photos are compared by their pixels too.
+ * `listing`: what looks alike is being worked out. */
+export type Similar = {
+  available: boolean; lacking: string[]; checks: boolean; ready: boolean; listing: boolean; error: string | null;
+  job: ReformatJob | null; task: string; total: number; wasted: number; groups: SimilarGroup[];
+};
 const scopeQuery = (limit: number, { folder, elsewhere }: DuplicateScope) =>
   new URLSearchParams({ limit: `${limit}`, ...(folder ? { folder, elsewhere: `${elsewhere}` } : {}) }).toString();
 /** One of two folders with files in common; an empty `path` is the top of the drive. `copies` of its
@@ -834,7 +844,7 @@ export type TaskActionName = "cancel" | "pause" | "resume" | "retry" | "dismiss"
 /** One task, whatever runs it. `actions` are those it takes now; "first" moves it to the front of its line, "now" does what waits for its time. */
 export type Task = {
   id: string;
-  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "lengths" | "vision" | "faces" | "fullfaces" | "model" | "cover" | "preview" | "pack" | "thumbs" | "backup"
+  kind: "upload" | "import" | "torrent" | "reformat" | "tags" | "dates" | "hashes" | "lengths" | "vision" | "alike" | "faces" | "fullfaces" | "model" | "cover" | "preview" | "pack" | "thumbs" | "backup"
     /** What this tab itself is making (runs.ts); the server doesn't know of these. */
     | "makethumbs" | "makepreviews" | "readsongs";
   /** The drive it is in; null for uploads from browsers and the server's own work. */
@@ -1172,6 +1182,8 @@ export const api = {
   /** Takes that back: they are faces of no one yet. */
   restoreFaces: (drive: string, faces: string[]) => request<void>("POST", `${drivePath(drive)}/faces/restore`, { faces }),
   rejectFaces: (drive: string, faces: string[]) => request<void>("POST", `${drivePath(drive)}/faces/reject`, { faces }),
+  /** What every URL of something in the drive starts with. */
+  driveBase: (drive: string) => `/api${drivePath(drive)}/`,
   facePictureUrl: (drive: string, face: string, sharp = false) => `/api${drivePath(drive)}/faces/${face}/picture${sharp ? "?sharp=true" : ""}`,
   /** With `person`, only those they are in, with how many of their photos; with `within`, only those in that folder, at any depth. */
   galleryFolders: (drive: string, person: string | null = null, within: string | null = null) =>
@@ -1323,6 +1335,16 @@ export const api = {
   /** Refused, with nothing moved, if no copy of one of them would be left. */
   trashDuplicates: (drive: string, ids: string[]) =>
     request<void>("POST", `${drivePath(drive)}/duplicates/trash`, { ids }),
+  /** `closeness`: from -1, looser, to 1. */
+  similarFiles: (drive: string, limit: number, closeness: number, scope: DuplicateScope) =>
+    request<Similar>("GET", `${drivePath(drive)}/similar?${scopeQuery(limit, scope)}&closeness=${closeness}`),
+  findSimilar: (drive: string) => request<unknown>("POST", `${drivePath(drive)}/similar/look`),
+  /** Refused, with nothing moved, if that would leave none of a group. */
+  trashSimilar: (drive: string, ids: string[], closeness: number) =>
+    request<void>("POST", `${drivePath(drive)}/similar/trash?closeness=${closeness}`, { ids }),
+  /** `ids` aren't like `others`, or (not `apart`) may be after all. */
+  setApart: (drive: string, ids: string[], others: string[], apart: boolean) =>
+    request<void>("POST", `${drivePath(drive)}/similar/apart`, { ids, others, apart }),
   /** The `limit` pairs of folders that share the most. */
   duplicateFolders: (drive: string, limit: number, scope: DuplicateScope) =>
     request<DuplicateFolders>("GET", `${drivePath(drive)}/duplicates/folders?${scopeQuery(limit, scope)}`),

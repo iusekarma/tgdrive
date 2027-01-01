@@ -24,6 +24,8 @@ ARG ARIA2=false
 # 150 MB. TGDRIVE_VISION=true in the .env next to compose.yaml, or
 # --build-arg VISION=true. The model itself is downloaded from the web UI.
 ARG VISION=false
+# With VISION: compares similar photos by their pixels too, not only by their looks. 165 MB more.
+ARG OPENCV=false
 RUN packages=""; \
     if [ "$FFMPEG" = "true" ]; then packages="$packages ffmpeg"; fi; \
     if [ "$ARIA2" = "true" ]; then packages="$packages aria2"; fi; \
@@ -45,7 +47,8 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.14.0,source=/uv,target=/bin/uv \
     --mount=type=cache,target=/root/.cache/uv \
     set -e; export UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1; \
     uv pip install --system -r requirements.txt; \
-    if [ "$VISION" = "true" ]; then uv pip install --system -r requirements-search.txt; fi
+    if [ "$VISION" = "true" ]; then uv pip install --system -r requirements-search.txt; \
+        if [ "$OPENCV" = "true" ]; then uv pip install --system "opencv-python-headless>=4.10"; fi; fi
 
 COPY backend/app ./app
 COPY --from=ui /src/dist ./static

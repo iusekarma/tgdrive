@@ -222,6 +222,8 @@ export function HistoryView({ drive }: { drive: string }) {
         )}
         <OrderMenu value={order} onChange={setOrder} options={[["newest", "Newest first"], ["oldest", "Oldest first"]]} />
       </div>
+      {history.isPending && <LibrarySkeleton of="songs" />}
+      <ErrorNote>{history.error?.message}</ErrorNote>
       {history.data && plays.length === 0 && (
         <Empty title={day ? "Nothing was listened to that day" : "Nothing listened to yet"} Icon={Music}>{!day && "A song counts once enough of it has been heard: 40 seconds or 40 % unless the library settings say otherwise."}</Empty>
       )}

@@ -62,7 +62,9 @@ export function ChoosePictureDialog({ drive, person, onClose, onDone }: {
       <p className="text-pretty text-sm text-muted">
         The photo you choose is read in full once, in the background, for a sharper picture{frames ? "; for a face in a video you are asked first" : ""}. A face with a “?” is {person.name ? `${person.name}’s` : "theirs"} for sure once you choose it.
       </p>
+      {query.isPending && <span role="status" className="sr-only">Loading…</span>}
       <ul className="-mx-2 mt-3 grid max-h-[50vh] gap-3 overflow-y-auto p-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(80px, 1fr))" }}>
+        {query.isPending && Array.from({ length: 12 }, (_, i) => <li key={i} aria-hidden="true" className="aspect-square animate-pulse rounded-full bg-ink/6" />)}
         {faces.map((f) => {
           const on = picked ? picked.id === f.id : person.chosen && person.cover === f.id;
           return (

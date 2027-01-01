@@ -84,7 +84,9 @@ async def colours(self, files, op, parts):
     return [], np.stack(out).astype(np.float32).tobytes()
 
 
-class VisionApi(unittest.TestCase):
+class VisionBase(unittest.TestCase):
+    """A server with a model that only knows colours; no tests of its own."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -148,6 +150,8 @@ class VisionApi(unittest.TestCase):
     def ids(self, **params):
         return [e["id"] for e in self.find(**params)["entries"]]
 
+
+class VisionApi(VisionBase):
     def test_from_nothing_to_a_search(self):
         """Files there before it is turned on are found, once the model is downloaded."""
         red, blue = self.upload("a.png", picture("red")), self.upload("b.png", picture("blue"))

@@ -21,6 +21,7 @@ from typing import AsyncIterator, Awaitable, Callable, Iterable, Protocol
 
 from . import crypto, db, thumbs
 from .chunkcache import DiskCache
+from .dates import believable
 from .fuzzy import Fuzzy, fold
 from .transport import BACKGROUND, UPLOAD, BlobRef, Transport, Wait, labelled, on_wait, prioritized
 
@@ -3585,6 +3586,8 @@ class Storage:
         blob = crypto.encrypt_thumbnail(file_key, node_id, webp)
         self._write_thumb(self._thumb_path(node_id), blob)
         self._made(node_id, "thumb")
+        with self.conn:   # compared by the one before (vision/similar.py)
+            self.conn.execute("DELETE FROM alike WHERE (a = ?1 OR b = ?1) AND NOT chosen", (node_id,))
         old = self._forget_thumb_row(node_id)
         self._queue_thumb(node_id, len(blob))
         self._trim_thumbnails()
@@ -3936,7 +3939,12 @@ class Storage:
     def info(self, drive: Drive, node_id: str) -> dict:
         """What is known about a file beyond its name and size (dimensions,
         duration, when it was taken...), sealed with the file's key.
-        Browsers send most of it; see set_info."""
+        Browsers send most of it; see set_info. Dates that can't be true are
+        left out (see dates.py)."""
+        return believable(self.stored_info(drive, node_id), self._node(drive, node_id)["created_at"])
+
+    def stored_info(self, drive: Drive, node_id: str) -> dict:
+        """info() as it is kept, impossible dates included: what to change and save."""
         file_key = self._file_key(drive, node_id)
         blob = self._node(drive, node_id)["info_enc"]
         return json.loads(crypto.decrypt_info(file_key, node_id, blob)) if blob else {}
@@ -3953,10 +3961,9 @@ class Storage:
         return found
 
     def set_info(self, drive: Drive, node_id: str, fields: dict) -> dict:
-        """Merges `fields` into the file's details and returns them all."""
-        merged = {**self.info(drive, node_id), **fields}
-        self.replace_info(drive, node_id, merged)
-        return merged
+        """Merges `fields` into the file's details and returns them all, as info() does."""
+        self.replace_info(drive, node_id, {**self.stored_info(drive, node_id), **fields})
+        return self.info(drive, node_id)
 
     def replace_info(self, drive: Drive, node_id: str, info: dict) -> None:
         """Replaces the file's details with `info`, all of them."""

@@ -244,6 +244,13 @@ function GenreView({ drive, name }: { drive: string; name: string }) {
     <>
       <PageHeader title={name}>Genre</PageHeader>
       <div className="h-5" />
+      <ErrorNote>{albums.error?.message}</ErrorNote>
+      {albums.isPending && (
+        <>
+          <Heading>Albums</Heading>
+          <LibrarySkeleton of="covers" />
+        </>
+      )}
       {albums.data && albums.data.albums.length > 0 && (
         <>
           <Heading>Albums</Heading>
@@ -428,7 +435,7 @@ export default function MusicPage() {
 
   let body: ReactNode;
   if (overview.error) body = <ErrorNote>{overview.error.message}</ErrorNote>;
-  else if (!data) body = <LibrarySkeleton of="covers" />;
+  else if (!data) body = <LibrarySkeleton of={q ? "covers" : view === "favourites" || (detail && view !== "genres" && view !== "year") ? "one" : ["songs", "queues", "history", "stats", "year"].includes(view ?? "") ? "songs" : "covers"} />;
   else if (!data.settings) body = <Setup onSetUp={() => setSetup(true)} />;
   else if (q) body = <SearchResults drive={drive} q={q} fuzzy={fuzzy} />;
   else if (detail && view === "albums") body = <AlbumView drive={drive} id={id} />;

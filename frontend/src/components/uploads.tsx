@@ -125,7 +125,7 @@ type Uploads = {
   /** Points queued uploads at a drive's new name. */
   renameDrive: (from: string, to: string) => void;
   /** Shows the drive's unfinished uploads that this tab isn't already sending. */
-  adopt: (drive: string) => void;
+  adopt: (drive: string) => Promise<void>;
   /** Has the server download links or curl commands into the folder. Returns why any line was left out. */
   importLinks: (drive: string, parent: string | null, text: string) => Promise<string[]>;
   /** Has the server download a .torrent file's contents into the folder. */
@@ -145,6 +145,8 @@ type Clock = { spent: number; since: number | null; moved: number };
 type UploadList = {
   /** In line order, those finished last: this tab's, other tabs', and the server's downloads. */
   rows: UploadRow[];
+  /** The server has said what it and other tabs are at; until then, no rows doesn't mean there are none. */
+  known: boolean;
   clock: Clock;
   /** What was just started, to say so. */
   started: string | null;
@@ -434,6 +436,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   /** Downloads the server is doing from links, from every device. */
   const [imports, setImports] = useState<LinkImport[]>([]);
   const [torrents, setTorrents] = useState(false);
+  const [known, setKnown] = useState(false);
   /** The download whose dialog is open: how it gets to Telegram, or a new link for it. */
   const [linkDialog, setLinkDialog] = useState<{ id: string; kind: "mode" | "relink" } | null>(null);
   const importsRef = useRef(imports);
@@ -732,6 +735,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       importsRef.current = links;
       setImports(links);
       setTorrents(r.torrents === true);
+      setKnown(true);
       for (const id of stop) {
         const item = itemsRef.current.find((i) => i.id === id);
         if (item && ACTIVE.includes(item.status)) cancelRef.current(id);
@@ -754,6 +758,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       lineRef.current = EMPTY_LINE;
       pausedRef.current.clear();
       setLine(EMPTY_LINE);
+      setKnown(false);
       reported.current.clear();
       firstMoved.current.clear();
       setImports([]); // they show file names
@@ -792,6 +797,9 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     if (syncWanted > 0 && unlocked) void syncNow();
   }, [syncWanted, unlocked, syncNow]);
 
+  /** Takes the finished rows off the list if nothing is going on: called when new ones start, which then get a list of their own. */
+  const clearOld = useRef<() => void>(() => undefined);
+
   const add = useCallback(
     (drive: string, parent: string | null, files: Picked[], emptyFolders: string[][]) => {
       const batch: Batch = { drive, parent, folders: new Map() };
@@ -817,6 +825,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
           group,
         });
       }
+      if (added.length > 0) clearOld.current();
       setItems((list) => [...list, ...added]);
       if (added.length > 0) setJustStarted({ text: `Uploading ${added.length === 1 ? files[0].file.name : `${added.length.toLocaleString()} files`}` });
       requestSync(); // it starts once the server has it in line
@@ -862,6 +871,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         importStatus.current.set(job.id, job.status);
         importMoved.current.set(job.id, 0);
       }
+      if (r.imports.length > 0) clearOld.current();
       const added = new Set(r.imports.map((job) => job.id));
       setImports((list) => [...list.filter((job) => !added.has(job.id)), ...r.imports]);
       if (r.imports.length > 0) setJustStarted({ text: `Downloading ${r.imports.length === 1 ? r.imports[0].name : `${r.imports.length.toLocaleString()} links`} to your drive` });
@@ -891,7 +901,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const adopt = useCallback((drive: string) => {
-    void api.unfinishedUploads(drive).then(
+    return api.unfinishedUploads(drive).then(
       (found) => {
         // Read once the answer is in, so an upload started meanwhile isn't shown twice.
         const known = new Set<string>();
@@ -1065,6 +1075,9 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
 
   const sending = items.some((item) => ACTIVE.includes(item.status));
   const busy = shown.some((item) => ACTIVE.includes(item.status));
+  clearOld.current = () => {
+    if (!busy) clearFinished();
+  };
 
   useEffect(() => {
     const now = Date.now();
@@ -1106,6 +1119,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   const linkOf = (row: UploadRow) => row.item.link?.id;
   const list: UploadList = {
     rows,
+    known,
     clock,
     started: justStarted?.text ?? null,
     dismissStarted: () => setJustStarted(null),

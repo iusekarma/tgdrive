@@ -405,6 +405,8 @@ export interface VideoPlayerProps {
   frameAt?: (time: number) => Frame | null;
   /** Where to start, in seconds. */
   from?: number;
+  /** It starts again in a new element, or gave up: picture in picture ends with the old one. */
+  onRestart?: () => void;
 }
 
 /** Fills the space it's given from the start, so nothing jumps once the video's size is known. */
@@ -414,8 +416,11 @@ export function VideoPlayer(props: VideoPlayerProps) {
   const [failed, setFailed] = useState(false);
   // What was playing when one way of playing failed is where the next starts.
   const resume = useRef(props.from ?? 0);
+  const restarted = useRef(props.onRestart);
+  restarted.current = props.onRestart;
   const giveUp = useCallback((time: number) => {
     resume.current = time;
+    restarted.current?.();
     setMode((m) => {
       if (m !== "engine") setFailed(true);
       return "native";

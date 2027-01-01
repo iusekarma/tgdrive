@@ -4,6 +4,7 @@ import DriveGate from "./components/DriveGate";
 import Shell from "./components/shell";
 import { UploadsProvider } from "./components/uploads";
 import VaultGate from "./components/VaultGate";
+import VideoKeeper from "./components/VideoKeeper";
 import { PlayerProvider } from "./music/player";
 import BrowserPage from "./pages/BrowserPage";
 import ActivityPage from "./pages/ActivityPage";
@@ -66,6 +67,7 @@ export default function App() {
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
+          <VideoKeeper />
         </PlayerProvider>
       </VaultGate>
     </UploadsProvider>

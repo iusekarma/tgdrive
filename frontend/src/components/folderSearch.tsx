@@ -5,7 +5,7 @@ import { useEffect, useState, type RefObject } from "react";
 import { api, type SearchResult } from "../api";
 import { useFuzzySearch } from "../saved";
 import { PlainSearchBox } from "./search";
-import { dimmed } from "./states";
+import { dimmed, PicksSkeleton } from "./states";
 
 export type FolderSearch = ReturnType<typeof useFolderSearch>;
 
@@ -84,7 +84,7 @@ export function FolderSearchBox({ search, list }: { search: FolderSearch; list: 
 /** What was found, or how the search is going, as items for a <ul>. */
 export function FoundFolders({ drive, search }: { drive: string; search: FolderSearch }) {
   if (search.error) return <li className="p-2 text-sm text-danger">{search.error.message}</li>;
-  if (search.found.length === 0) return <li className="p-2 text-sm text-muted">{search.settled ? "No folders found." : "Searching…"}</li>;
+  if (search.found.length === 0) return search.settled ? <li className="p-2 text-sm text-muted">No folders found.</li> : <li><PicksSkeleton /></li>;
   return (
     <>
       {search.found.map((f) => (

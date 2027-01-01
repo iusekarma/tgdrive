@@ -10,6 +10,7 @@ import { SearchDrive } from "../components/finds";
 import { FolderDuplicates } from "../components/FolderDuplicates";
 import { Thumb } from "../components/listing";
 import { PageHeader } from "../components/pageBars";
+import { SimilarFiles } from "../components/SimilarFiles";
 import { Dock, Main, Notice, Page, Toast, Topbar } from "../components/shell";
 import { Empty, RowsSkeleton } from "../components/states";
 import { Button, ErrorNote, ICON_BUTTON, Segmented } from "../components/ui";
@@ -24,7 +25,8 @@ const files = (n: number) => `${n.toLocaleString()} ${n === 1 ? "file" : "files"
 const locationOf = (drive: string, e: SearchResult) => [drive, ...e.path.map((c) => c.name)].join(" › ");
 
 /** A drive's files that have the same contents as another: file by file, or
- * (`?view=folders`) the folders that have files in common. In the whole drive,
+ * (`?view=folders`) the folders that have files in common; or (`?view=similar`)
+ * photos and videos that only look alike. In the whole drive,
  * or in one folder (`?folder=`), with (`&elsewhere=1`) or without the copies
  * its files have outside it. */
 export default function DuplicatesPage() {
@@ -35,7 +37,8 @@ export default function DuplicatesPage() {
 function Duplicates({ drive }: { drive: string }) {
   const queryClient = useQueryClient();
   const [params, setParams] = useSearchParams();
-  const view = params.get("view") === "folders" ? "folders" : "files";
+  const asked = params.get("view");
+  const view = asked === "folders" || asked === "similar" ? asked : "files";
   const folder = params.get("folder");
   const scope: DuplicateScope = { folder, elsewhere: folder !== null && params.get("elsewhere") === "1" };
   const listing = useQuery({
@@ -88,15 +91,16 @@ function Duplicates({ drive }: { drive: string }) {
           <Segmented
             label="Show duplicates by"
             value={view}
-            onChange={(v) => change("view", v === "folders" ? v : null)}
+            onChange={(v) => change("view", v === "files" ? null : v)}
             options={[
               { value: "files", label: "Files" },
               { value: "folders", label: "Folders" },
+              { value: "similar", label: "Similar" },
             ]}
           />
         }
       >
-        <span className="truncate">{view === "folders" ? "Folders with files in common" : "Files with the same contents"}, in {folder === null ? `all of ${drive}` : folderName}</span>
+        <span className="truncate">{view === "folders" ? "Folders with files in common" : view === "similar" ? "Photos and videos that look alike" : "Files with the same contents"}, in {folder === null ? `all of ${drive}` : folderName}</span>
       </PageHeader>
       {folder !== null && (
         <Offer>
@@ -116,12 +120,12 @@ function Duplicates({ drive }: { drive: string }) {
             />
             Include copies elsewhere in the drive
           </label>
-          <Button size="sm" onClick={() => setParams(view === "folders" ? { view } : {})}>
+          <Button size="sm" onClick={() => setParams(view === "files" ? {} : { view })}>
             Look in whole drive
           </Button>
         </Offer>
       )}
-      {(unknown > 0 || unfinished) && (
+      {view !== "similar" && (unknown > 0 || unfinished) && (
         <Offer>
           <p className="min-w-0 flex-1 basis-64">
             {unfinished
@@ -152,6 +156,8 @@ function Duplicates({ drive }: { drive: string }) {
         </Topbar>
         {view === "folders" ? (
           <FolderDuplicates key={folder} drive={drive} scope={scope} note={note} />
+        ) : view === "similar" ? (
+          <SimilarFiles key={`${folder} ${scope.elsewhere}`} drive={drive} scope={scope} note={note} />
         ) : (
           <FileDuplicates key={`${folder} ${scope.elsewhere}`} drive={drive} scope={scope} folderName={folderName} note={note} />
         )}

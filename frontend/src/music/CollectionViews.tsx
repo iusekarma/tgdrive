@@ -143,6 +143,8 @@ export function PlaylistsView({ drive }: { drive: string }) {
         </div>
       </div>
       {importError && <div className="mb-5"><ErrorNote>{importError}</ErrorNote></div>}
+      {lists.error && <div className="mb-5"><ErrorNote>{lists.error.message}</ErrorNote></div>}
+      {lists.isPending && <span role="status" className="sr-only">Loading…</span>}
       <Grid>
         <Link to={musicUrl(drive, "favourites")} className="group min-w-0" title="Favourites">
           <span className="flex aspect-square w-full items-center justify-center rounded-xl bg-accent/12 shadow-sm transition-transform group-hover:-translate-y-0.5">
@@ -151,6 +153,14 @@ export function PlaylistsView({ drive }: { drive: string }) {
           <p className="mt-2 truncate text-sm font-medium">Favourites</p>
           <p className="truncate text-xs text-muted">{starred.data ? plural(favourites.length, "song") : " "}</p>
         </Link>
+        {/* Beside Favourites, which is always there. */}
+        {lists.isPending && [0, 1, 2, 3].map((i) => (
+          <span key={i} className="block animate-pulse" aria-hidden="true">
+            <span className="block aspect-square w-full rounded-xl bg-ink/6" />
+            <span className="mt-2.5 block h-3 w-3/4 rounded bg-ink/8" />
+            <span className="mt-1.5 block h-2.5 w-1/3 rounded bg-ink/6" />
+          </span>
+        ))}
         {list.map((p) => (
           <Link key={p.id} to={playlistUrl(drive, p.id)} className="group relative min-w-0" title={p.name}>
             <Mosaic drive={drive} covers={p.covers} className="aspect-square w-full shadow-sm transition-transform group-hover:-translate-y-0.5" />
@@ -391,9 +401,11 @@ export function QueuesView({ drive }: { drive: string }) {
   return (
     <>
       <p className="mb-5 text-sm text-muted">
-        {queues.data && plural(queues.data.pages[0].total, "queue")}
-        {" · "}Playing an album, playlist or search starts a new queue; starred ones are kept.
+        {queues.data && `${plural(queues.data.pages[0].total, "queue")} · `}
+        Playing an album, playlist or search starts a new queue; starred ones are kept.
       </p>
+      {queues.isPending && <LibrarySkeleton of="songs" />}
+      <ErrorNote>{queues.error?.message}</ErrorNote>
       {queues.data && list.length === 0 && <Empty title="No queues yet" Icon={Music}>They appear here once something plays.</Empty>}
       <ol className="-mx-2">
         {list.map((q) => (

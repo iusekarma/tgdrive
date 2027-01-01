@@ -52,6 +52,11 @@ class Model:
     text_floor: float = 0.2
     #: The same for photos like another.
     like_floor: float = 0.6
+    #: How alike two photos must be to be compared by their pixels (see similar.py).
+    alike_floor: float = 0.75
+    #: How alike two files must be to be listed as similar by that alone. Of 239 photos, 0.88 found all
+    #: of their half-size copies, 86% heavily compressed and 95% cropped to 85%, and no two different ones.
+    twin_floor: float = 0.88
     #: Numbers in a face's vector.
     vector: int = 0
 

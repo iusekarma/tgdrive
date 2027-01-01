@@ -4,11 +4,13 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { Link } from "react-router-dom";
 
 import { api, ApiError, type DriveFaces, type Faces, type FileFace, type Person } from "../api";
+import { useFacePicture } from "../facePictures";
 import { formatSize, personUrl } from "../format";
 import { compareNames } from "../sorting";
 import { countText, foldersKey } from "./albums";
 import { FolderList, FolderPicker, ROOT } from "./FolderPicker";
 import { Menu, MENU_ROW, MenuDivider, MenuItem } from "./menu";
+import { DialogSkeleton, PicksSkeleton } from "./states";
 import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, ICON_BUTTON, useSubmit } from "./ui";
 import { Progress, waitText } from "./work";
 
@@ -254,17 +256,17 @@ export function FacePicture({ drive, id, maybe = false, sharp = false, title, cl
   title?: string;
   className?: string;
 }) {
-  const [failed, setFailed] = useState<string | null>(null);
-  const url = id && api.facePictureUrl(drive, id, sharp);
+  const ref = useRef<HTMLSpanElement>(null);
+  const src = useFacePicture(ref, drive, id, sharp);
   // The dashes take their room from the picture, so what is put around it (selected) stays apart from them.
   return (
-    <span title={title} className={`relative flex shrink-0 rounded-full ${maybe ? "border-2 border-dashed border-muted p-0.5" : ""} ${className}`}>
+    <span ref={ref} title={title} className={`relative flex shrink-0 rounded-full ${maybe ? "border-2 border-dashed border-muted p-0.5" : ""} ${className}`}>
       <span className="flex h-full w-full items-center justify-center overflow-hidden rounded-full bg-ink/6">
-        {url && failed !== url ? (
-          <img src={url} alt="" loading="lazy" draggable={false} onError={() => setFailed(url)} className="h-full w-full object-cover" />
-        ) : (
+        {src ? (
+          <img src={src} alt="" draggable={false} className="h-full w-full object-cover" />
+        ) : src === null ? (
           <UserRound className="h-1/2 w-1/2 text-muted" aria-hidden="true" />
-        )}
+        ) : null}
       </span>
       {maybe && (
         <span aria-hidden="true" className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-ink text-[11px] font-bold leading-none text-paper">
@@ -447,7 +449,7 @@ export function FacesDialog({ drive, folder: opened, onClose }: {
   return (
     <Dialog title="Find people in photos" onClose={onClose}>
       <ErrorNote>{failed?.message}</ErrorNote>
-      {!failed && (!server || (server.available && !here)) && <p className="text-sm text-muted">Loading…</p>}
+      {!failed && (!server || (server.available && !here)) && <DialogSkeleton />}
       {server && !server.available && (
         <div className="space-y-3 text-sm">
           {server.lacking.length > 0 ? (
@@ -604,7 +606,8 @@ export function FacesDialog({ drive, folder: opened, onClose }: {
 
 const OTHER_NAMES_MAX = 50;
 
-/** What else someone with a name goes by: a pet name, a handle. Searches find them by these too. */
+/** What else someone with a name goes by: a pet name, a handle. Searches find them by these too.
+ * Each is saved as it is added or removed. */
 export function OtherNamesDialog({ drive, person, onClose }: { drive: string; person: Person; onClose: () => void }) {
   const refresh = useRefreshPeople(drive);
   const [names, setNames] = useState(person.other_names);
@@ -613,15 +616,28 @@ export function OtherNamesDialog({ drive, person, onClose }: { drive: string; pe
   const input = useRef<HTMLInputElement>(null);
   const next = typed.trim().replace(/\s+/g, " ");
   const same = (a: string) => a.toLocaleLowerCase() === next.toLocaleLowerCase();
-  // What is typed counts without being added first.
   const all = next && !names.some(same) && !same(person.name ?? "") ? [...names, next] : names;
   const full = names.length >= OTHER_NAMES_MAX;
 
+  async function save(changed: string[]) {
+    if (changed !== names) {
+      await api.updatePerson(drive, person.id, { other_names: changed });
+      setNames(changed);
+      void refresh();
+    }
+  }
   function add(e: FormEvent) {
     e.preventDefault();
-    setNames(all);
-    setTyped("");
     input.current?.focus();
+    void run(async () => {
+      await save(all);
+      // Unless the next one is being typed already.
+      setTyped((now) => (now === typed ? "" : now));
+    });
+  }
+  function remove(name: string) {
+    input.current?.focus();
+    void run(() => save(names.filter((other) => other !== name)));
   }
   return (
     <Dialog title={`Other names for ${person.name ?? "them"}`} onClose={onClose}>
@@ -639,7 +655,8 @@ export function OtherNamesDialog({ drive, person, onClose }: { drive: string; pe
               <button
                 type="button"
                 aria-label={`Remove ${n}`}
-                onClick={() => (setNames(names.filter((other) => other !== n)), input.current?.focus())}
+                disabled={busy}
+                onClick={() => remove(n)}
                 className={ICON_BUTTON}
               >
                 <X size={14} aria-hidden="true" />
@@ -661,7 +678,7 @@ export function OtherNamesDialog({ drive, person, onClose }: { drive: string; pe
           disabled={full}
           className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-paper px-3 text-sm outline-none focus:border-accent"
         />
-        <Button type="submit" disabled={!next || full}>
+        <Button type="submit" disabled={busy || !next || full}>
           Add
         </Button>
       </form>
@@ -669,19 +686,18 @@ export function OtherNamesDialog({ drive, person, onClose }: { drive: string; pe
         <ErrorNote>{error}</ErrorNote>
       </div>
       <DialogActions>
-        <Button onClick={onClose}>Cancel</Button>
+        {/* A name typed but not added yet is saved too. */}
         <Button
           variant="primary"
           disabled={busy}
           onClick={() =>
             void run(async () => {
-              await api.updatePerson(drive, person.id, { other_names: all });
-              await refresh();
+              await save(all);
               onClose();
             })
           }
         >
-          Save
+          Done
         </Button>
       </DialogActions>
     </Dialog>
@@ -822,6 +838,11 @@ export function WhoDialog({
             </Button>
           )}
         </form>
+        {(people.isPending || near.isPending) && (
+          <div className={`-mx-2 ${onName ? "mt-5" : "mt-4"}`}>
+            <PicksSkeleton picture="round" />
+          </div>
+        )}
         {shown.length > 0 && (
           <>
             {onName && <p className="mb-2 mt-5 text-xs font-medium uppercase tracking-wide text-muted">Or someone you named</p>}

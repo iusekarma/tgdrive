@@ -11,6 +11,8 @@ services:
         # TGDRIVE_VISION=true puts in what searching photos by content, and
         # finding the people in them, needs.
         VISION: ${TGDRIVE_VISION:-false}
+        # With it, TGDRIVE_OPENCV=true compares similar photos more closely.
+        OPENCV: ${TGDRIVE_OPENCV:-false}
     image: tgdrive:latest
     container_name: tgdrive
     restart: unless-stopped

@@ -4,6 +4,7 @@ import { useRef, useState } from "react";
 
 import { api } from "../api";
 import { FolderSearchBox, FoundFolders, useFolderSearch } from "./folderSearch";
+import { PicksSkeleton } from "./states";
 import { arrowKeys, Button, ICON_BUTTON, useListFocus } from "./ui";
 
 /** The top of the drive, which has no id. */
@@ -14,7 +15,7 @@ export function FolderName({ drive, id }: { drive: string; id: string }) {
   const listing = useQuery({ queryKey: ["nodes", drive, id], queryFn: () => api.list(drive, id), enabled: id !== ROOT });
   if (id === ROOT) return <span>All of {drive}</span>;
   if (listing.error) return <span className="text-danger">A folder that no longer exists</span>;
-  if (!listing.data) return <span className="text-muted">Loading…</span>;
+  if (!listing.data) return <span role="status" aria-label="Loading" className="inline-block h-2.5 w-28 animate-pulse rounded bg-ink/8" />;
   return <span>{listing.data.path.map((c) => c.name).join(" / ")}</span>;
 }
 
@@ -88,7 +89,7 @@ export function FolderPicker({ drive, chosen, label, onPick, onCancel }: {
           <FoundFolders drive={drive} search={search} />
         ) : (
           <>
-            {listing.isPending && <li className="p-2 text-sm text-muted">Loading…</li>}
+            {listing.isPending && <li><PicksSkeleton /></li>}
             {listing.data && folders.length === 0 && <li className="p-2 text-sm text-muted">No folders in here.</li>}
             {folders.map((f) => (
               <li key={f.id}>

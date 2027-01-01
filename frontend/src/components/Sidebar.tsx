@@ -151,9 +151,10 @@ function Folders({
   const listing = useQuery({ queryKey: ["nodes", drive, parent], queryFn: () => api.list(drive, parent) });
   if (listing.isPending) {
     return (
-      <p className="py-1.5 text-xs text-muted" style={{ paddingLeft: depth * 14 + 28 }}>
-        Loading…
-      </p>
+      <div role="status" aria-label="Loading" className="animate-pulse space-y-3 py-2.5 pr-3" style={{ paddingLeft: depth * 14 + 28 }}>
+        <span className="block h-2.5 w-3/5 rounded bg-ink/8" />
+        <span className="block h-2.5 w-2/5 rounded bg-ink/8" />
+      </div>
     );
   }
   if (listing.error) return null;
@@ -615,7 +616,13 @@ export default function Sidebar({
       </div>
       {/* Its own solid background: phones may draw a scrolling area apart from the drawer behind it, and lose that one. */}
       <div className="min-h-0 flex-1 overflow-y-auto bg-shell px-3 pb-4">
-        {drives.isPending && <p className="px-2.5 py-1 text-sm text-muted">Loading…</p>}
+        {drives.isPending && (
+          <div role="status" aria-label="Loading" className="animate-pulse space-y-5 px-2.5 py-2.5">
+            {["w-3/5", "w-2/5", "w-1/2"].map((width) => (
+              <span key={width} className={`block h-3 rounded bg-ink/8 ${width}`} />
+            ))}
+          </div>
+        )}
         <ul className="space-y-px">
           {drives.data?.map((d) => (
             <DriveRow

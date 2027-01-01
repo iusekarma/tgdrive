@@ -11,12 +11,14 @@ import { FeedOrderMenu, FeedSettingsDialog, savedFeedOrder, saveFeedOrder, useFe
 import { usePeople } from "../components/people";
 import { DeleteNodeDialog } from "../components/fileDialogs";
 import { FolderName } from "../components/FolderPicker";
+import { useLoadedFile } from "../components/loadedFile";
 import { Loading } from "../components/loading";
 import { Menu, MenuItem } from "../components/menu";
 import { Viewer } from "../components/viewer";
 import { driveUrl, isConvertedImage, isTransportStream, photosUrl } from "../format";
 import { useSavedFlag } from "../saved";
 import { cachedThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
+import { useReturnedVideo, useVideoAway } from "../videoHost";
 
 /** How many are fetched at a time. */
 const PAGE = 20;
@@ -69,12 +71,13 @@ function FeedPhoto({ drive, entry, active, near }: { drive: string; entry: FeedE
   const thumb = useThumb(drive, entry.id);
   const [loaded, setLoaded] = useState(false);
   const wanted = active || (near && entry.size <= PHOTO_AHEAD_LIMIT);
-  const src = isConvertedImage(entry.name) ? api.previewUrl(drive, entry.id) : api.fileUrl(drive, entry.id, true);
+  const url = isConvertedImage(entry.name) ? api.previewUrl(drive, entry.id) : api.fileUrl(drive, entry.id, true);
+  const { src } = useLoadedFile(url, wanted, undefined, true);
   return (
     <>
       <Backdrop thumb={thumb} />
       {thumb && !loaded && <img src={thumb} alt="" className="absolute inset-0 h-full w-full object-contain" />}
-      {wanted && (
+      {wanted && src && (
         <img
           src={src}
           alt={entry.name}
@@ -230,6 +233,9 @@ function FeedOf({ address, drive, scope }: { address: string; drive: string; sco
   const totalThen = useRef(held?.total ?? 0);
   const [paused, setPaused] = useState(false);
   const [sound, setSound] = useSavedFlag("tgdrive.feedSound");
+  // Silent beside a video playing picture in picture; still while that one is back in a viewer over the feed.
+  const away = useVideoAway();
+  const returned = useReturnedVideo() !== null;
   const [dialog, setDialog] = useState<"settings" | "album" | "delete" | "view" | null>(null);
   /** What was just taken out of the feed, and how to put it back. */
   const [undo, setUndo] = useState<{ message: string; id: string; failed: string; run: () => Promise<unknown> } | null>(null);
@@ -445,9 +451,9 @@ function FeedOf({ address, drive, scope }: { address: string; drive: string; sco
                   <FeedVideo
                     drive={drive}
                     entry={e}
-                    active={i === at && !dialog}
+                    active={i === at && !dialog && !returned}
                     near={Math.abs(i - at) <= 1}
-                    sound={sound}
+                    sound={sound && !away}
                     paused={paused}
                     onTap={() => setPaused((p) => !p)}
                     onOpen={() => setDialog("view")}

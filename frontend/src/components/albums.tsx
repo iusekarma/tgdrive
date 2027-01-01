@@ -7,6 +7,7 @@ import { api, type PhotoAlbum } from "../api";
 import { photoFolderUrl } from "../format";
 import { cachedThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
 import { MenuItem } from "./menu";
+import { PicksSkeleton } from "./states";
 import { arrowKeys, Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 
 // Albums: a picture that loads once it nears the screen, and the dialogs for
@@ -124,6 +125,11 @@ export function AddToAlbumDialog({
             Create
           </Button>
         </form>
+        {albums.isPending && (
+          <div className="-mx-2 mt-5">
+            <PicksSkeleton picture="square" />
+          </div>
+        )}
         {albums.data && albums.data.albums.length > 0 && (
           <>
             <p className="mb-2 mt-5 text-xs font-medium uppercase tracking-wide text-muted">Or add to</p>

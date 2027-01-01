@@ -24,6 +24,13 @@ or, when it was started with the models for faces:
        a face, and its vector, all zeros if it is too small to know anyone by),
        then the face cut out, CUT by CUT pixels of RGB
 
+or, when it was started with no models, to compare pictures by their pixels:
+
+    {"op": "same", "sizes": [...]}    each part a thumbnail
+    -> {"ok": true, "bad": [...], "sizes": [n]}, a byte for each part after the
+       first: 1 if it is the first one's picture at another size, quality or
+       crop, 0 if it isn't, 2 if either can't be read
+
     -> {"ok": false, "error": "..."}
 """
 from __future__ import annotations
@@ -271,6 +278,98 @@ def answer_faces(faces: Faces, op: str, parts: list[bytes]) -> tuple[dict, bytes
     return {"ok": True, "bad": bad}, b"".join(out)
 
 
+# --- the same picture ----------------------------------------------------------
+
+# From prototypes/photo_search.py, where it was measured. OpenCV is imported
+# where it is used: only this needs it, and the models do without.
+
+class Picture:
+    """A thumbnail in grey, with the points it can be lined up by."""
+
+    def __init__(self, thumb: bytes):
+        import cv2
+        with Image.open(BytesIO(thumb)) as im:
+            self.grey = np.asarray(im.convert("L"))
+        self.points, self.features = cv2.SIFT_create(600, contrastThreshold=0.02).detectAndCompute(self.grey, None)
+        self.blank = float(self.grey.std()) < 6
+
+
+def same_picture(a: Picture, b: Picture) -> bool:
+    """Whether one is the other resized, recompressed or cropped."""
+    import cv2
+    if a.features is None or b.features is None or min(len(a.points), len(b.points)) < 8:
+        return _same_whole(a, b)
+    pairs = [m[0] for m in cv2.BFMatcher().knnMatch(a.features, b.features, k=2)
+             if len(m) == 2 and m[0].distance < 0.75 * m[1].distance]
+    if len(pairs) < 8:
+        return _same_whole(a, b)
+    move, fits = cv2.estimateAffinePartial2D(
+        np.float32([a.points[m.queryIdx].pt for m in pairs]),
+        np.float32([b.points[m.trainIdx].pt for m in pairs]), ransacReprojThreshold=2)
+    if move is None or fits.sum() < 8:
+        return _same_whole(a, b)
+    # Shrink the finer one onto the coarser: enlarging would only add blur.
+    if np.hypot(move[0, 0], move[1, 0]) > 1:
+        a, b, move = b, a, cv2.invertAffineTransform(move)
+    size = b.grey.shape[1], b.grey.shape[0]
+    laid = cv2.warpAffine(a.grey, move, size, flags=cv2.INTER_AREA)
+    over = cv2.warpAffine(np.full_like(a.grey, 255), move, size) > 250
+    area = a.grey.size * abs(np.linalg.det(move[:, :2]))
+    # A crop lies wholly inside the other; two shots side by side only overlap.
+    if over.sum() < 0.85 * min(area, b.grey.size) or over.sum() < 400:
+        return False
+    return _alike(laid, b.grey, over)
+
+
+def _same_whole(a: Picture, b: Picture) -> bool:
+    """For pictures with too little in them to line up: the same shape and the same all over."""
+    import cv2
+    (ha, wa), (hb, wb) = a.grey.shape, b.grey.shape
+    if abs(wa / ha - wb / hb) > 0.02 * wb / hb:
+        return False
+    resized = cv2.resize(a.grey, (wb, hb), interpolation=cv2.INTER_AREA).astype(np.float32)
+    return float(np.abs(resized - b.grey).mean()) < 4 and (
+        a.blank and b.blank or _alike(resized, b.grey, np.ones_like(b.grey, bool)))
+
+
+def _alike(a: np.ndarray, b: np.ndarray, where: np.ndarray) -> bool:
+    """Whether they match all over and in nearly every part, so someone having moved shows."""
+    import cv2
+    a, b = (cv2.GaussianBlur(x.astype(np.float32), (0, 0), 1.5) for x in (a, b))
+    if _correlation(a[where], b[where]) < 0.93:
+        return False
+    ys, xs = np.nonzero(where)
+    rows, cols = np.linspace(ys.min(), ys.max() + 1, 6, dtype=int), np.linspace(xs.min(), xs.max() + 1, 6, dtype=int)
+    parts = []
+    for top, bottom in zip(rows, rows[1:]):
+        for left, right in zip(cols, cols[1:]):
+            inside = where[top:bottom, left:right]
+            pa, pb = a[top:bottom, left:right][inside], b[top:bottom, left:right][inside]
+            if pa.size >= 16 and min(pa.std(), pb.std()) > 6:   # a flat part has nothing to compare
+                parts.append(_correlation(pa, pb))
+    return not parts or float(np.percentile(parts, 10)) > 0.8
+
+
+def _correlation(a: np.ndarray, b: np.ndarray) -> float:
+    a, b = a - a.mean(), b - b.mean()
+    return float((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-6))
+
+
+def answer_same(_: None, op: str, parts: list[bytes]) -> tuple[dict, bytes]:
+    if op != "same":
+        return {"ok": False, "error": f"no such request: {op}"}, b""
+    pictures, bad = [], []
+    for i, part in enumerate(parts):
+        try:
+            pictures.append(Picture(part))
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):   # what Pillow raises for a bad one
+            pictures.append(None)
+            bad.append(i)
+    first, *others = pictures
+    return {"ok": True, "bad": bad}, bytes(
+        2 if first is None or other is None else same_picture(first, other) for other in others)
+
+
 def answer(clip: Clip, op: str, parts: list[bytes]) -> tuple[dict, bytes]:
     if op == "text":
         return {"ok": True, "bad": []}, clip.text(parts[0].decode("utf-8")).tobytes()
@@ -298,7 +397,11 @@ def main() -> None:
     if hasattr(os, "nice"):
         os.nice(5)   # what someone is watching or uploading goes first
     config = json.loads(sys.argv[1])
-    if "find" in config["files"]:
+    if not config["files"]:
+        import cv2
+        cv2.setNumThreads(1)   # comparing mustn't take every core while someone watches a video
+        model, reply_to = None, answer_same
+    elif "find" in config["files"]:
         try:   # iPhones' photos, if the server can read them
             import pillow_heif
             pillow_heif.register_heif_opener()

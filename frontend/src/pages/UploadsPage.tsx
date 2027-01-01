@@ -7,7 +7,7 @@ import { usingLabel } from "../components/linkDialogs";
 import { ListSection, Rows } from "../components/more";
 import { PageHeader, Trail } from "../components/pageBars";
 import { Main, Page, Topbar } from "../components/shell";
-import { Empty } from "../components/states";
+import { Empty, RowsSkeleton } from "../components/states";
 import { Button, Dialog, DialogActions, ErrorNote } from "../components/ui";
 import { ACTIVE, percentOf, tally, useUploadList, useUploads, type Item, type UploadRow } from "../components/uploads";
 import { ActionButton, GroupRow, RowButton, together, useTaskActions, useTasks } from "../components/work";
@@ -32,9 +32,16 @@ export default function UploadsPage() {
   // Those left unfinished in any drive that is open.
   const drives = useQuery({ queryKey: ["drives"], queryFn: api.drives });
   const open = drives.data?.filter((d) => d.unlocked).map((d) => d.name).join("\n");
+  const [looked, setLooked] = useState(false);
   useEffect(() => {
-    if (open) for (const drive of open.split("\n")) adopt(drive);
+    if (open === undefined) return;
+    let over = false;
+    void Promise.all(open.split("\n").filter(Boolean).map(adopt)).then(() => !over && setLooked(true));
+    return () => {
+      over = true;
+    };
   }, [open, adopt]);
+  const loading = rows.length === 0 && !(list.known && (looked || drives.isError));
 
   const going = rows.filter((r) => ACTIVE.includes(r.item.status));
   const failed = rows.filter((r) => r.item.status === "error");
@@ -63,12 +70,13 @@ export default function UploadsPage() {
             )
           }
         >
-          <span className="truncate">{headline(rows)}</span>
+          <span className="truncate">{loading ? "Loading…" : headline(rows)}</span>
         </PageHeader>
         <Overall />
         <div className="mt-5 space-y-6">
           <ErrorNote>{error}</ErrorNote>
-          {rows.length === 0 && (
+          {loading && <RowsSkeleton count={4} />}
+          {rows.length === 0 && !loading && (
             <Empty title="Nothing to upload" Icon={Upload}>
               Drop files or folders on a folder’s page, or add links there. How far they are shows here, and they go on while you look at other pages.
             </Empty>

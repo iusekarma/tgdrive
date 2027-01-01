@@ -1,6 +1,7 @@
 # Plan: copies that aren't identical
 
-Status: proposed on 2026-12-30, not agreed yet. Written against commit `4251d8a`.
+Status: agreed on 2027-01-01. Built: photos compared by their pixels (stages 1 and 2), and the page (stage 4). Left:
+videos compared by their pixels (stage 3), and measuring on real photos. Written against commit `4251d8a`.
 Delete this file once it is done and the docs describe the result.
 
 ## Why
@@ -33,7 +34,7 @@ pixels decides.
 - **The risk:** with a patch 15% wide changed in the middle, 96 of 100 were still called the same.
   Near-identical shots will be called copies sometimes.
 
-## Decided (proposed)
+## Decided
 
 - **Only suggested, never automatic.** Nothing is selected or trashed without the user, and the
   page doesn't offer "select all but one" across every group, as the exact page does.
@@ -56,7 +57,19 @@ thumbnails / sheet      ->  worker: line up by points, compare pixels  ->  same 
 kept "same" pairs       ->  groups  ->  Duplicates page, "Similar" view
 ```
 
-## Stage 1: the pixel check in the worker
+## As built, where it differs
+
+- OpenCV takes about 165 MB installed, not 60 (version 4 as well as 5).
+- The check is in `worker.py` itself. It runs in a process of its own, with no model loaded, so searching doesn't wait for it.
+- `alike` has no `model`: the answer comes from the pixels, whichever model picked the pair. It has `chosen` instead, for
+  pairs a person set apart. Those can't be worked out again, so they do go in the snapshot.
+- A pair is on the shortlist if either is in the other's top 20, not both, as in the prototype that was measured.
+- Progress is counted in photos, not pairs.
+- **OpenCV is optional** (decided by the user on 2027-01-01). Without it, photos and videos that look alike by their vectors are
+  listed, for a person to compare. Videos are listed that way with it too, until stage 3. It isn't in `requirements-search.txt`.
+- Not all but the best of every group at once, but of one group at a time; "Not alike" is for a whole group, and can be undone.
+
+## Stage 1: the pixel check in the worker (built)
 
 - Add `opencv-python-headless` to `requirements-search.txt`, not `requirements.txt`: only a server with
   content search needs it. Check how much it adds to the Docker image (around 60 MB is expected).
@@ -68,7 +81,7 @@ kept "same" pairs       ->  groups  ->  Duplicates page, "Similar" view
 - `cv2.setNumThreads(1)`, as the prototype did: the worker already runs at a lower priority, and
   comparing must not take every core while someone watches a video.
 
-## Stage 2: photos, as a job
+## Stage 2: photos, as a job (built)
 
 **Kept.** A new table, recomputable, so left out of the snapshot as the vectors' own backup is:
 
@@ -98,7 +111,7 @@ A file whose contents change (a rewrite keeps the contents) or that gets a new t
 **The job**, a scanner in the tasks list like the others ("Looking for similar copies"), started from the
 Duplicates page and not on its own at first. Progress is pairs checked. Pausing, cancelling and a restart work as for the
 other jobs: what was checked is kept, the rest is shortlisted again next time. After a first full run, files indexed
-since are only compared with the rest, so it stays quick; whether to run that part on its own after indexing is an open question.
+since are only compared with the rest, so it stays quick.
 
 Thumbnails are read with `Storage.thumbnail`. Many share a Telegram message, so fetch them in the order of
 their packs, and keep at most a few hundred decoded at once.
@@ -114,7 +127,7 @@ The prototype ran ffmpeg on the video itself. Here, use what is kept instead:
   The same rule as the prototype: the same at 60% of the moments where either isn't blank, and at least two.
 - A video without a sheet, or without a length, is left out and counted as such.
 
-## Stage 4: the page
+## Stage 4: the page (built)
 
 `pages/DuplicatesPage.tsx` gets a third view beside files and Folders: **Similar** (`?view=similar`).
 
@@ -141,11 +154,9 @@ On the user's own photos before calling it done, with some bursts, screenshots a
 - Time and memory for the job on the largest drive.
 - The thresholds for each model in the catalog, as vectors from different models aren't on the same scale.
 
-## Open questions
+## Answered on 2027-01-01
 
-1. **Without content search?** A perceptual hash (a few bytes a photo, no model) finds resized and compressed copies,
-   but few crops. It could run for every drive, with crops found only when content search is on. Not in this plan as it stands.
-2. **Run after indexing**, or only when asked on the Duplicates page?
-3. **Screenshots and documents**: many look alike to CLIP and to the pixel check (white page, same app). Leave them out
-   by default, or let the Measure stage decide?
+1. **Content search is required.** No perceptual hash for drives without it.
+2. **It runs only when asked** on the Duplicates page, at first. Not after indexing.
+3. **Screenshots and documents** are left in for now: decided in the Measure stage, on the user's own photos.
 4. **Mirrored copies and trimmed videos** stay out of scope unless they turn out to be common.

@@ -255,6 +255,21 @@ CREATE TABLE IF NOT EXISTS vectors (
     vectors_enc BLOB
 );
 
+-- Pairs of photos or videos that are alike (see vision/similar.py), a < b.
+-- same: 1 if they are one picture, at another size, quality or crop, 0 if not,
+-- by their pixels; 2 if they only look alike, by `score`. chosen: a person
+-- said they aren't alike, whatever was found. The others can be found again, so
+-- snapshots leave them out.
+CREATE TABLE IF NOT EXISTS alike (
+    a      TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    b      TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    same   INTEGER NOT NULL,
+    chosen INTEGER NOT NULL DEFAULT 0,
+    score  REAL,
+    PRIMARY KEY (a, b)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_alike_b ON alike(b);
+
 -- The vectors are backed up apart from the rest of the database (see
 -- Storage.backup_vectors). changed_at: when the first change not in that backup
 -- was made, NULL when there is none. The rest describes the last one stored.
@@ -508,6 +523,8 @@ def connect(path: str) -> sqlite3.Connection:
         conn.execute("ALTER TABLE faces ADD COLUMN merged INTEGER NOT NULL DEFAULT 0")
     if "not_face" not in [r["name"] for r in conn.execute("PRAGMA table_info(faces)")]:
         conn.execute("ALTER TABLE faces ADD COLUMN not_face INTEGER NOT NULL DEFAULT 0")
+    if "score" not in [r["name"] for r in conn.execute("PRAGMA table_info(alike)")]:
+        conn.execute("ALTER TABLE alike ADD COLUMN score REAL")   # from when all pairs were compared by their pixels
     if "other_names_enc" not in [r["name"] for r in conn.execute("PRAGMA table_info(people)")]:
         conn.execute("ALTER TABLE people ADD COLUMN other_names_enc BLOB")   # from when people had one name
     conn.commit()
@@ -544,7 +561,8 @@ def snapshot(conn: sqlite3.Connection) -> bytes:
     """Consistent, compacted copy of the live database, gzipped. Files not in
     Telegram yet go in as unfinished, so a restore elsewhere removes them
     rather than listing files it can't read; the server's own downloads are
-    left out, as what they need is on this server's disk. So are the vectors
+    left out, as what they need is on this server's disk. So are the pairs of
+    photos compared, other than those a person decided on, and the vectors
     once they have a backup of their own, which it then points at."""
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "snapshot.db")
@@ -574,9 +592,10 @@ def snapshot_trim(out: str) -> bytes:
             copy.execute(f"UPDATE nodes SET state = 'uploading' WHERE {UNSENT}")
             copy.execute("DELETE FROM jobs")
             apart = copy.execute("SELECT 1 FROM vector_parts WHERE live = 1").fetchone() is not None
+            pairs = copy.execute("DELETE FROM alike WHERE NOT chosen").rowcount
             if apart:
                 copy.execute("DELETE FROM vectors")
-        if apart:
+        if apart or pairs:
             copy.execute("VACUUM")   # or their pages would stay in the file
     finally:
         copy.close()

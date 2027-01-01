@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, type DriveVision, type Vision, type VisionModel } from "../api";
 import { formatSize } from "../format";
 import { useMinimumMatch } from "../saved";
+import { DialogSkeleton } from "./states";
 import { Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 import { Progress, waitText } from "./work";
 
@@ -142,7 +143,7 @@ export function ContentSearchDialog({ drive, onClose }: { drive: string; onClose
   return (
     <Dialog title="Search photos by what’s in them" onClose={onClose}>
       <ErrorNote>{failed?.message}</ErrorNote>
-      {!server && !failed && <p className="text-sm text-muted">Loading…</p>}
+      {!failed && (!server || (server.available && !here)) && <DialogSkeleton />}
       {server && !server.available && (
         <div className="space-y-3 text-sm">
           {server.lacking.length > 0 ? (

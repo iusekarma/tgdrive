@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, ApiError, type FaceOrder, type FoundFace, type FoundFile, type Person, type WhichFaces } from "../api";
 import { useSavedChoice } from "../saved";
 import { BarButton, SelectionFrame } from "./browserBars";
-import { Empty } from "./states";
+import { CardsSkeleton, Empty } from "./states";
 import { assignAll, faceName, FacePicture, FACES_AT_ONCE as AT_ONCE, LookAgainDialog, peopleKey, putBack, rejectAll, removeAll, restoreAll, unsayAll, useRefreshPeople, WhoDialog, whyMaybe, withWhy } from "./people";
 import { ErrorNote } from "./ui";
 import { Viewer } from "./viewer";
@@ -50,6 +50,11 @@ export function FaceViewer({ drive, files, face, onClose }: { drive: string; fil
     />
   );
 }
+
+const COLUMNS = { gridTemplateColumns: "repeat(auto-fill, minmax(80px, 1fr))" };
+
+/** Faces to look at while the list of them loads. */
+export const FacesSkeleton = () => <CardsSkeleton columns={COLUMNS} count={24} round lines={1} />;
 
 /** Whose a face is, in a few words. */
 function whose(face: FoundFace): string {
@@ -284,12 +289,13 @@ export function useFoundFaces({ drive, folder, loose = false, unnamed = false, r
   const list = enabled && (
     <>
       <ErrorNote>{query.error?.message}</ErrorNote>
+      {query.isPending && <FacesSkeleton />}
       {query.isSuccess && faces.length === 0 && (
         <Empty title={maybe ? "Nothing left to check" : removed ? "Nothing removed" : loose ? "No ungrouped faces" : unnamed ? "Every face has a name" : "No faces found"} Icon={ScanFace}>
           {maybe ? `Blurry faces that may be ${maybe.name ?? "theirs"} show up here.` : removed ? "What you say is not a face shows up here, to put back if it was one." : loose ? "Faces that aren’t anyone’s yet show up here." : unnamed ? "Faces without a name show up here, grouped or not." : "Faces show up here as photos are looked at."}
         </Empty>
       )}
-      <ul className="mt-5 grid gap-x-4 gap-y-5" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(80px, 1fr))" }}>
+      <ul className="mt-5 grid gap-x-4 gap-y-5" style={COLUMNS}>
         {faces.map((f) => (
           <FaceCard key={f.id} drive={drive} face={f} removed={removed} selected={selected.has(f.id)} selecting={selecting} onToggle={(range) => toggle(f.id, range)} onOpen={() => setViewing(f)} />
         ))}

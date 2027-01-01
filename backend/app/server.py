@@ -66,6 +66,7 @@ from .vision.sharp import SharpFrames
 from .vision.models import FACES, Models
 from .vision.people import OTHER_NAMES_MAX, People, Person
 from .vision.search import VisionSearch
+from .vision.similar import SimilarPhotos
 from .webdav import router as webdav_router
 from .zipstream import Member, ZipStream
 
@@ -301,6 +302,14 @@ class NodesMove(BaseModel):
 
 class NodesDelete(BaseModel):
     ids: NodeIds
+
+
+class SetApart(BaseModel):
+    # Every one is paired with every other.
+    ids: Annotated[list[str], Field(min_length=1, max_length=200)]
+    others: Annotated[list[str], Field(min_length=1, max_length=200)] | None = None
+    #: False takes it back.
+    apart: bool = True
 
 
 class FoldersMerge(BaseModel):
@@ -1007,6 +1016,7 @@ async def delete_drive(name: str, body: Unlock, request: Request, session: Sessi
     request.app.state.dates.cancel(drive)
     request.app.state.hashes.cancel(drive)
     request.app.state.lengths.cancel(drive)
+    request.app.state.similar.scanner.cancel(drive)
     request.app.state.vision.cancel(drive)
     request.app.state.faces.cancel(drive)
     _changed(request)
@@ -1642,13 +1652,14 @@ async def drive_vision(request: Request, drive: Drive = Depends(unlocked_drive),
 
 
 @router.put("/drives/{name}/vision")
-async def set_drive_vision(body: VisionDrive, drive: Drive = Depends(unlocked_drive),
+async def set_drive_vision(body: VisionDrive, request: Request, drive: Drive = Depends(unlocked_drive),
                            vision: VisionSearch = Depends(get_vision)):
     """Turns it on in the drive, which looks at every photo and video in it
     and each new one, or off, which deletes all that was made of them."""
     if body.enabled:
         vision.enable(drive)
     else:
+        request.app.state.similar.forget(drive)
         vision.disable(drive)
     return vision.drive_status(drive)
 
@@ -2422,6 +2433,71 @@ async def trash_duplicates(body: NodesDelete, request: Request, drive: Drive = D
     return Response(status_code=204)
 
 
+async def get_similar(request: Request) -> SimilarPhotos:
+    return request.app.state.similar
+
+
+Closeness = Annotated[float, Query(ge=-1, le=1)]
+
+
+@router.get("/drives/{name}/similar")
+async def list_similar(limit: Annotated[int, Query(ge=1, le=10_000)] = 100, closeness: Closeness = 0,
+                       folder: str | None = None, elsewhere: bool = False,
+                       drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store),
+                       gallery: Gallery = Depends(get_gallery), similar: SimilarPhotos = Depends(get_similar)):
+    """Photos and videos that are alike, as found so far (see POST
+    /similar/look), those with the most to gain first. In a `checked` group they
+    are one picture at another size, quality or crop, by their pixels; in any
+    other they look alike, at least as much as `closeness` asks: from -1,
+    looser, to 1. Photos are checked if the server `checks` (OpenCV is
+    installed), videos never. The best of each group is its first entry, and
+    `pairs` are those found alike. `total` counts every group and `wasted` the
+    bytes of all but the best. A checked group of many is given as its pairs, so
+    a file can be in several. `lacking` names what the server hasn't got to
+    search by content, `ready` is false while that is off in the drive, `listing`
+    is true while what looks alike is worked out, and `job` is the checking.
+    `folder` and `elsewhere` are as for /duplicates."""
+    groups = similar.groups(drive, closeness, folder, elsewhere)
+    items = {i.id: i for i in gallery.items(drive)}
+    return {**similar.status(drive), "total": len(groups), "wasted": sum(g.wasted for g in groups), "groups": [
+        {"wasted": g.wasted, "checked": g.checked, "pairs": g.pairs, "entries": [
+            {**asdict(store.stat(drive, i)), "path": [{"id": p.id, "name": p.name} for p in store.path(drive, i)[:-1]],
+             "width": items[i].width or None, "height": items[i].height or None, "duration": items[i].duration}
+            for i in g.ids]}
+        for g in groups[:limit]]}
+
+
+@router.post("/drives/{name}/similar/look", status_code=202)
+async def look_for_similar(drive: Drive = Depends(unlocked_drive), similar: SimilarPhotos = Depends(get_similar)):
+    """Lists photos and videos that look alike afresh and, where the server
+    checks photos, compares those that weren't yet, or goes on with it. 409 if
+    the drive can't be searched by content."""
+    similar.look(drive)
+    return similar.status(drive)
+
+
+@router.post("/drives/{name}/similar/trash", status_code=204)
+async def trash_similar(body: NodesDelete, request: Request, closeness: Closeness = 0,
+                        drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store),
+                        similar: SimilarPhotos = Depends(get_similar)):
+    """Puts similar files in the trash. 409, and nothing is moved, if that
+    would leave none of a group, as GET /similar with that `closeness` has them."""
+    similar.check_trash(drive, body.ids, closeness)
+    store.trash(drive, body.ids)
+    _changed(request)
+    return Response(status_code=204)
+
+
+@router.post("/drives/{name}/similar/apart", status_code=204)
+async def set_similar_apart(body: SetApart, request: Request, drive: Drive = Depends(unlocked_drive),
+                            similar: SimilarPhotos = Depends(get_similar)):
+    """Says that the files `ids` aren't like each other or, if given, like
+    `others`: they aren't listed together again. `apart` false takes that back."""
+    similar.set_apart(drive, body.ids, body.others, body.apart)
+    _changed(request)
+    return Response(status_code=204)
+
+
 @router.get("/drives/{name}/duplicates/folders")
 async def list_duplicate_folders(limit: Annotated[int, Query(ge=1, le=1000)] = 50, folder: str | None = None,
                                  elsewhere: bool = False, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
@@ -2732,7 +2808,7 @@ async def delete_sheets(node_id: str, request: Request, drive: Drive = Depends(u
     if sheets is not None:
         sheets.cancel(drive, node_id)   # it would carry on with the old plan
     await store.remove_sheets(drive, node_id)
-    info = store.info(drive, node_id)
+    info = store.stored_info(drive, node_id)
     if "sheets" in info:
         del info["sheets"]
         store.replace_info(drive, node_id, info)
@@ -4038,6 +4114,7 @@ async def lifespan(app: FastAPI):
         store, app.state.gallery, Models(cfg.model_dir), Worker(cfg.vision_threads), on=cfg.vision != "off",
         changed=functools.partial(backup.mark_dirty, cfg.music_backup_debounce),
         vectors_changed=vector_backup.mark_dirty)
+    app.state.similar = SimilarPhotos(app.state.vision, Worker(1))
     app.state.faces = FaceFinder(
         store, app.state.gallery,
         FaceReader(Models(cfg.model_dir, catalogue=FACES), Worker(cfg.vision_threads), on=cfg.vision != "off"),
@@ -4084,6 +4161,7 @@ async def lifespan(app: FastAPI):
     app.state.tasks = Tasks(store, app.state.uploads, app.state.imports, app.state.torrents, app.state.reformat,
                             app.state.scanner, app.state.server_sheets, backup, dates=app.state.dates,
                             hashes=app.state.hashes, vision=app.state.vision, faces=app.state.faces,
+                            similar=app.state.similar,
                             vector_backup=vector_backup, lengths=app.state.lengths)
     try:
         yield
@@ -4100,6 +4178,7 @@ async def lifespan(app: FastAPI):
         if app.state.server_sheets is not None:
             await app.state.server_sheets.stop()
         await app.state.sharp.stop()
+        await app.state.similar.stop()
         await app.state.vision.stop()
         await app.state.faces.stop()
         await app.state.scanner.stop()

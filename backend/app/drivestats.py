@@ -16,6 +16,7 @@ import time
 from collections import Counter
 
 from . import crypto
+from .dates import believable
 from .storage import Drive, Storage
 from .thumbs import FACES_LEVEL
 
@@ -204,7 +205,7 @@ def _work_out(store: Storage, drive: Drive, nodes, chunks, thumb_rows, sheet_row
         if r["info_enc"]:
             try:
                 key = drive.keys.unwrap_file_key(r["id"], r["wrapped_key"])
-                info = json.loads(crypto.decrypt_info(key, r["id"], r["info_enc"]))
+                info = believable(json.loads(crypto.decrypt_info(key, r["id"], r["info_enc"])), r["created_at"])
             except Exception:   # counted: the rest still shows
                 info_unreadable += 1
         ext = name.rpartition(".")[2].lower() if "." in name else ""

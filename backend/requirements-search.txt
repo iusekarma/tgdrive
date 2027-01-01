@@ -1,5 +1,7 @@
 # For searching photos by what is in them (see app/vision). Optional: without
 # these the rest of the app works, and Gallery says what is missing.
 numpy>=2.0
+# Optional, 165 MB more: with opencv-python-headless>=4.10 installed too, similar photos are
+# compared by their pixels, not only listed as looking alike (vision/similar.py).
 onnxruntime>=1.20
 tokenizers>=0.21

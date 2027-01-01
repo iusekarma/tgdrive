@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 import { api, type Entry, type FileInfo, type SheetsInfo, type SheetsJob } from "./api";
 import { isTransportStream, previewKind } from "./format";
 import { canDecodeFrames, frameTime as thumbnailTime, openDecoded, whileShown, type FrameSource } from "./frames";
+import { Kept, LIMITS } from "./kept";
 import { nearestKeyframe, readKeyframes, type Keyframes } from "./keyframes";
 import { FrameSender } from "./sharpframes";
 
@@ -225,7 +226,7 @@ function nearest(base: number, levels: number, fraction: number): [number, numbe
 export type Frame = { img: HTMLImageElement; x: number; y: number; w: number; h: number };
 
 type Loaded = { img: HTMLImageElement; url: string } | null;
-const loaded = new Map<string, Loaded>();
+const loaded = new Kept<Loaded>(LIMITS.sheets, (sheet) => sheet && URL.revokeObjectURL(sheet.url));
 const loading = new Set<string>();
 /** Parts that failed (not a 404: Telegram, say) and when, so a scrub doesn't ask again on every move. */
 const failed = new Map<string, number>();
@@ -259,18 +260,19 @@ function load(drive: string, id: string, level: number, part: number) {
   void (async () => {
     try {
       const res = await fetch(api.sheetUrl(drive, id, level, part));
-      if (res.status === 404) return void loaded.set(k, null);
+      if (res.status === 404) return void loaded.set(k, null, 0);
       if (!res.ok) return void failed.set(k, Date.now());
-      const url = URL.createObjectURL(await res.blob());
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
       const img = new Image();
       img.src = url;
       try {
         await img.decode();
       } catch {
         URL.revokeObjectURL(url);
-        return void loaded.set(k, null);
+        return void loaded.set(k, null, 0);
       }
-      loaded.set(k, { img, url });
+      loaded.set(k, { img, url }, blob.size);
     } catch {
       failed.set(k, Date.now());
     } finally {
@@ -300,11 +302,7 @@ export function frameAt(drive: string, id: string, sheets: SheetsInfo, fraction:
 /** Forgets the sheets in memory: of one file, one drive, or all. */
 export function forgetSheets(drive?: string, id?: string) {
   const prefix = drive === undefined ? "" : id === undefined ? `${drive}\n` : `${drive}\n${id}\n`;
-  for (const [k, sheet] of [...loaded]) {
-    if (!k.startsWith(prefix)) continue;
-    if (sheet) URL.revokeObjectURL(sheet.url);
-    loaded.delete(k);
-  }
+  loaded.forget(prefix);
   for (const k of [...failed.keys()]) if (k.startsWith(prefix)) failed.delete(k);
   changed();
 }

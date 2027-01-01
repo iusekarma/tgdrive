@@ -4,17 +4,18 @@ import { api, type Entry, type FileInfo } from "./api";
 import { readExif, seconds } from "./fileinfo";
 import { previewKind } from "./format";
 import { canDecodeFrames, frameTime, openDecoded, whileShown } from "./frames";
+import { faces } from "./facePictures";
+import { Kept, LIMITS } from "./kept";
+import { images } from "./keptImages";
 import { firstPage, UndrawablePage } from "./pdf/page";
+import { videoStarts } from "./player/bytes";
 import { forgetSheets } from "./sheets";
+import { PARALLEL, slot, type Lane } from "./slots";
 import { comicPages, listZip, pageType, readZipEntry, ZipError, type ZipSource } from "./zip";
 
 /** Matches the server: larger images are not fetched from Telegram just to thumbnail them. */
 const SERVER_SOURCE_MAX = 50 * 1024 * 1024;
 const SIZE = 320;
-/** Thumbnails that are still being made hold a connection, and the browser has
- * six. At most this many for showing and for making them, and in all. */
-const PARALLEL = { show: 3, make: 3 };
-const PARALLEL_ALL = 5;
 /** How many files makeThumbnail() can usefully work on at once. */
 export const MAKE_PARALLEL = PARALLEL.make;
 
@@ -30,8 +31,8 @@ export function hasThumbnail(entry: Entry): boolean {
 // --- loading -----------------------------------------------------------------
 
 // Object URLs for this tab only. The server sends thumbnails with no-store,
-// so decrypted previews never land in the browser's disk cache.
-const cache = new Map<string, string | null>();
+// so decrypted previews never land in the browser's disk cache. (See kept.ts.)
+const cache = new Kept<string | null>(LIMITS.thumbnails, (url) => url && URL.revokeObjectURL(url));
 const pending = new Map<string, Promise<string | null>>();
 // Thumbnails this tab is making from a just-uploaded file. Asking the server
 // meanwhile would have it fetch the whole file back from Telegram to make one.
@@ -39,34 +40,7 @@ const making = new Map<string, Promise<void>>();
 // Audio files found to have no cover art, so they aren't fetched again to look.
 const coverless = new Set<string>();
 
-type Lane = keyof typeof PARALLEL;
-const active: Record<Lane, number> = { show: 0, make: 0 };
-const waiting: Record<Lane, (() => void)[]> = { show: [], make: [] };
-
 const key = (drive: string, id: string) => `${drive}\n${id}`;
-
-/** Lets in whoever there is room for; showing goes before making. */
-function admit() {
-  for (const lane of ["show", "make"] as const) {
-    while (waiting[lane].length && active[lane] < PARALLEL[lane] && active.show + active.make < PARALLEL_ALL) {
-      active[lane] += 1;
-      waiting[lane].shift()?.();
-    }
-  }
-}
-
-async function slot<T>(lane: Lane, work: () => Promise<T>): Promise<T> {
-  await new Promise<void>((resolve) => {
-    waiting[lane].push(resolve);
-    admit();
-  });
-  try {
-    return await work();
-  } finally {
-    active[lane] -= 1;
-    admit();
-  }
-}
 
 export function cachedThumbnail(drive: string, id: string): string | null | undefined {
   return cache.get(key(drive, id));
@@ -81,12 +55,17 @@ function changed(k: string) {
   for (const listener of listeners) listener();
 }
 
-/** Changes when this file's thumbnail is replaced, so whatever shows it loads it again. */
+/** Changes when this file's thumbnail is replaced, so whatever shows it loads it again.
+ * Whatever shows one uses this: the thumbnail isn't dropped to make room meanwhile. */
 export function useThumbnailVersion(drive: string, id: string): number {
   return useSyncExternalStore(
     (listener) => {
+      const release = cache.hold(key(drive, id));
       listeners.add(listener);
-      return () => listeners.delete(listener);
+      return () => {
+        listeners.delete(listener);
+        release();
+      };
     },
     () => versions.get(key(drive, id)) ?? 0,
   );
@@ -101,14 +80,14 @@ export async function loadThumbnail(drive: string, id: string, lane: Lane = "sho
   if (!job) {
     job = slot(lane, async () => {
       const res = await fetch(api.thumbnailUrl(drive, id));
-      if (res.ok) return URL.createObjectURL(await res.blob());
-      return res.status === 404 ? null : undefined;
+      return res.ok ? await res.blob() : res.status === 404 ? null : undefined;
     })
       .catch(() => undefined)
-      .then((url) => {
+      .then((image) => {
         pending.delete(k);
+        const url = image && URL.createObjectURL(image);
         // 404 means "none" and is remembered; other failures are retried next time.
-        if (url !== undefined) cache.set(k, url);
+        if (url !== undefined) cache.set(k, url, image?.size ?? 0);
         return url ?? null;
       });
     pending.set(k, job);
@@ -118,24 +97,17 @@ export async function loadThumbnail(drive: string, id: string, lane: Lane = "sho
 
 function remember(drive: string, id: string, image: Blob) {
   const k = key(drive, id);
-  const old = cache.get(k);
-  if (old) URL.revokeObjectURL(old);
-  cache.set(k, URL.createObjectURL(image));
+  cache.set(k, URL.createObjectURL(image), image.size);
   changed(k);
 }
 
-function forget(k: string) {
-  const old = cache.get(k);
-  if (old) URL.revokeObjectURL(old);
-  cache.delete(k);
-}
-
-/** Drop decrypted thumbnails (and video preview sheets) from memory, for one drive or all of them. */
+/** Drop everything decrypted that is kept in memory, for one drive or all of them:
+ * thumbnails, faces, video preview sheets, full images and the starts of videos. */
 export function forgetThumbnails(drive?: string) {
-  for (const k of [...cache.keys()]) {
-    if (drive === undefined || k.startsWith(`${drive}\n`)) forget(k);
-  }
+  cache.forget(drive === undefined ? "" : `${drive}\n`);
   forgetSheets(drive);
+  const urls = drive === undefined ? "" : api.driveBase(drive);
+  for (const kept of [faces, images, videoStarts]) kept.forget(urls);
 }
 
 // --- making them in the browser ----------------------------------------------
@@ -449,7 +421,7 @@ export async function regenerateThumbnail(
   } catch {
     return false;
   }
-  forget(k);
+  cache.delete(k);
   try {
     return await makeThumbnail(drive, { ...entry, thumb: false, thumb_failed: false }, new AbortController().signal, onInfo);
   } finally {
@@ -497,7 +469,7 @@ export async function makeThumbnail(
       } catch {
         return false;
       }
-      forget(key(drive, entry.id));
+      cache.delete(key(drive, entry.id));
     }
     return (await loadThumbnail(drive, entry.id, "make")) !== null;
   }

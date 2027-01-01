@@ -6,7 +6,8 @@ and groups the files: each one's id, kind, date and folder. Names, sizes and
 thumbnails are read again for the page asked for, so they are never stale.
 
 A file's date is when it was taken (EXIF, from its details), failing that
-its own last-modified time, failing that when it was uploaded. `taken` is
+its own last-modified time, failing that when it was uploaded; one with a
+date that can't be true goes by when it was uploaded (see dates.py). `taken` is
 camera-local with no time zone; it is kept as if it were UTC, so the day and
 hour shown are the camera's, and the page shows it in UTC (see `local`).
 
@@ -34,7 +35,6 @@ stays in its albums and shows again when restored; deleting it takes it out.
 """
 from __future__ import annotations
 
-import calendar
 import hashlib
 import json
 import os
@@ -44,9 +44,9 @@ import time
 import uuid
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from datetime import datetime
 
 from . import crypto
+from .dates import believable, taken_seconds
 from .fuzzy import Fuzzy, fold
 from .storage import Drive, Entry, NotFound, Storage, StorageError
 from .videosheets import frames_made, is_video
@@ -91,13 +91,6 @@ class Item:
     height: int = 0
     #: Bytes.
     size: int = 0
-
-
-def _taken(text: str) -> int | None:
-    try:
-        return calendar.timegm(datetime.strptime(text, "%Y-%m-%d %H:%M:%S").timetuple())
-    except (TypeError, ValueError):
-        return None
 
 
 class Gallery:
@@ -158,10 +151,10 @@ class Gallery:
                 if r["info_enc"]:
                     try:
                         key = drive.keys.unwrap_file_key(r["id"], r["wrapped_key"])
-                        info = json.loads(crypto.decrypt_info(key, r["id"], r["info_enc"]))
+                        info = believable(json.loads(crypto.decrypt_info(key, r["id"], r["info_enc"])), r["created_at"])
                     except Exception:   # unreadable details only cost the better date
                         info = {}
-                    taken = _taken(info.get("taken"))
+                    taken = taken_seconds(info.get("taken"))
                     if taken is not None:
                         at, source = taken, "taken"
                     elif isinstance(info.get("modified"), int):

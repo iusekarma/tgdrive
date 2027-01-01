@@ -488,7 +488,8 @@ on failure.
 
 | Method | Does |
 |---|---|
-| `info(drive, id)` | The file's details (`width`, `height`, `duration`, `modified`, `taken`, `camera`, and a song's `title`, `artist`, `album`, `album_artist`, `track`, `disc`, `year`, `genre`; any may be missing), decrypted from `nodes.info_enc` |
+| `info(drive, id)` | The file's details (`width`, `height`, `duration`, `modified`, `taken`, `camera`, and a song's `title`, `artist`, `album`, `album_artist`, `track`, `disc`, `year`, `genre`; any may be missing), decrypted from `nodes.info_enc`, without dates that can't be true (see [gallery.py](#gallerypy)) |
+| `stored_info(drive, id)` | The same as it is kept, such dates included: what `set_info` merges into |
 | `files_under(drive, parent)` | Every file in the folder (or the drive) and its subfolders, no folders (`GET /tree`) |
 | `infos(drive, ids)` | `info()` for many files, `{id: details}`, leaving out folders, unfinished uploads and unknown ids (`POST /files/info`) |
 | `set_info(drive, id, fields)` | Merges `fields` in, seals the JSON with the file key (AAD `tgdrive/info\|<id>`) and saves it |
@@ -681,7 +682,11 @@ cached list is shared) before paging, months included. `media_kind()` tells phot
 photo and video not in the trash or under a folder in it. It is built from
 one query over the drive's nodes, decrypting names and, for files that have
 details, their details to find the date: when it was taken (EXIF), else its
-own last-modified time, else when it was uploaded. A time taken has no time
+own last-modified time, else when it was uploaded. Some files carry a date
+that can't be true, as the year 4501: more than a day after the file was
+added, before 1900, or a clock's zero (1 January 1904 or 1970). `dates.py`
+leaves those out wherever details are read, and the file goes by when it was
+added; the stored details keep them. A time taken has no time
 zone, so it is kept as if it were UTC and shown in UTC (`local` in the
 API), which keeps the camera's day and hour. The index is cached per drive
 until `Storage.version` moves, as the music index is; the details being
@@ -762,6 +767,18 @@ server (`vision`), as vectors of different models can't be compared.
 - **`search.py`**: `VisionSearch`, and `VectorScanner`, the background job
   (a `TagScanner`, so it pauses, resumes and is held as the others are).
 
+- **`similar.py`**: `SimilarPhotos`, which lists photos and videos that are alike for a person to compare. It runs only
+  when asked (`POST /drives/{name}/similar/look`), and keeps what it finds in `alike`. Files with the same content hash
+  count as one. How alike two files are is how much of each is in the other: for each vector of one, the one most like it in the
+  other, on average, and the lower of both ways. They are listed from `Model.twin_floor` (0.88) on, moved by up to 0.06 by the
+  `closeness` asked for. Of 239 public photos with the LAION model, 0.88 found every half-size copy, 86% of those heavily
+  compressed, 95% cropped to 85% of each side and 83% to 70%, mirrored ones too, and no two different photos.
+  At 0.82 more crops are found, and a few different photos. 50,000 photos take about a minute and a half. A burst of shots is alike too.
+  **With OpenCV installed** (`checks`), photos are told apart better: vectors only make a shortlist (up to 20 others each, from
+  `Model.alike_floor`), and each pair's thumbnails are lined up and compared by their pixels (`same_picture` in `worker.py`,
+  about 25 ms a pair, in a process of its own on one core, with no model). `PairScanner` is that job, in Tasks as `alike`. Its answers are
+  kept, so only new photos are compared the next time; a new thumbnail forgets its photo's. Videos are listed by their looks either way.
+  A pair a person set apart (`chosen`) is never listed again, and is all of the table that snapshots have.
 - **`faces.py`**: `FaceReader`, which finds the faces in pictures and gives
   each a vector to know the person by. Only the reading is there;
   the rest is in the two below. It has a worker process and a model of its own (`models.FACES`: YuNet, which finds
@@ -1803,6 +1820,7 @@ runs against `LocalTransport` in a temporary folder.
 | `test_grouping.py` | Putting faces together: strangers alike by chance, passers-by, new faces, two that are one, blurry faces only suggested, less certain people, starting over once after the rules change, names and corrections kept to, changes meanwhile |
 | `test_vectorbackup.py` | The vectors' own backup: left out of the snapshot only once they have one, restoring, old parts kept until the next snapshot, one that fails halfway, a snapshot or a change meanwhile, missing or damaged parts, restarts, older snapshots |
 | `test_people.py` | Faces and people kept: a better look, sure and maybe, what is said by hand, merging, only the drive's own, sealing, pictures of faces, turning it off, deleted files, snapshots and older databases |
+| `test_similar.py` | Resized, compressed and cropped copies told from other photos and from one with something changed, in the real process; the shortlist; only new pairs compared; files with the same contents as one; the last of a group never trashed; pairs set apart, in the snapshot too; a new thumbnail; the task; files listed by their looks alone, and how close they have to be. Needs OpenCV, or is skipped |
 | `test_duplicates.py` | Copies posted by sends that seemed to fail (a lost answer, a gateway error, every try failing) found and deleted, others' messages left alone, nothing looked into when the connection never opened; a check during a backup not taking its new snapshot for another server's, and only a newer pin counting |
 | `test_tasks.py` | The one list of tasks: browser uploads (cancel, to the front), a failed download (retry, dismiss), tasks in a locked drive hidden; holding background work (held sends wait, others pass; tag reading waits) |
 | `test_restart.py` | Restarts: a resumable upload carries on (chunks out of order, every chunk stored, a changed chunk size), a job's upload is its own; link downloads carry on from what is stored and from the `.part` file, with their cookies, failed ones stay failed, cancelled ones go; torrents carry on storing and downloading; snapshots leave jobs out |

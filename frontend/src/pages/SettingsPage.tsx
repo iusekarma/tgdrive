@@ -68,7 +68,11 @@ function Setting({ Icon, title, state, children }: { Icon: LucideIcon; title: st
       <Icon size={17} className="shrink-0 text-muted" aria-hidden="true" />
       <div className="min-w-0 flex-1 basis-36">
         <h3 className="text-sm font-medium">{title}</h3>
-        <p className="break-words text-[13px] text-muted">{state ?? "Loading…"}</p>
+        <p className="break-words text-[13px] text-muted">
+          {state ?? (
+            <span role="status" aria-label="Loading" className="inline-block h-2.5 w-40 max-w-full animate-pulse rounded bg-ink/8" />
+          )}
+        </p>
       </div>
       {children && <div className="flex shrink-0 items-center gap-1.5 @max-md:pl-[29px]">{children}</div>}
     </li>

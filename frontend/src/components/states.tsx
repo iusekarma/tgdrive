@@ -68,3 +68,34 @@ export function RowsSkeleton({ count = 8 }: { count?: number }) {
     </ul>
   );
 }
+
+/** What a dialog says, to look at while it loads: a few lines, and its button. */
+export function DialogSkeleton() {
+  return (
+    <div role="status" aria-label="Loading" className="animate-pulse">
+      <div className="space-y-2.5 py-1">
+        {["w-full", "w-11/12", "w-3/5"].map((width) => (
+          <span key={width} className={`block h-3 rounded bg-ink/8 ${width}`} />
+        ))}
+      </div>
+      <span className="ml-auto mt-7 block h-9 w-24 rounded-lg bg-ink/6" />
+    </div>
+  );
+}
+
+/** Things to pick from in a dialog, while they load: folders, or with a `picture` (and a second line) albums or people. */
+export function PicksSkeleton({ picture, count = 4 }: { picture?: "square" | "round"; count?: number }) {
+  return (
+    <div role="status" aria-label="Loading" className="animate-pulse">
+      {Array.from({ length: count }, (_, i) => (
+        <div key={i} className={`flex items-center px-2 ${picture ? "gap-3 py-1.5" : "gap-2.5 py-2"}`}>
+          <span className={`shrink-0 ${picture ? `h-10 w-10 bg-ink/6 ${picture === "round" ? "rounded-full" : "rounded-md"}` : "h-4 w-4 rounded bg-ink/8"}`} />
+          <span className="flex-1">
+            <span className={`block h-3 rounded bg-ink/8 ${["w-2/5", "w-3/5", "w-1/3", "w-1/2"][i % 4]}`} />
+            {picture && <span className="mt-1.5 block h-2.5 w-1/5 rounded bg-ink/6" />}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}

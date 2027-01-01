@@ -197,7 +197,20 @@ export default function DrivesPage() {
           </p>
 
           <div className="mt-6">
-            {drives.isPending && <RowsSkeleton count={3} />}
+            {drives.isPending && view === "list" && <RowsSkeleton count={3} />}
+            {drives.isPending && view === "grid" && (
+              <ul role="status" aria-label="Loading" className="grid animate-pulse grid-cols-[repeat(auto-fill,minmax(16rem,1fr))] gap-3">
+                {[0, 1, 2].map((i) => (
+                  <li key={i} className="flex flex-col rounded-2xl border border-line p-4 @lg:min-h-40">
+                    <span className="block h-11 w-11 rounded-full bg-ink/6" />
+                    <span className="mt-auto block pt-4">
+                      <span className="block h-3 w-1/2 rounded bg-ink/8" />
+                      <span className="mt-2 block h-2.5 w-1/4 rounded bg-ink/6" />
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
             {drives.error && <ErrorNote>{drives.error.message}</ErrorNote>}
             {drives.data?.length === 0 && (
               <div className="flex flex-col items-center rounded-2xl border border-dashed border-line px-6 py-16 text-center">

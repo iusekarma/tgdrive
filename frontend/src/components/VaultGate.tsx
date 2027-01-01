@@ -192,7 +192,13 @@ export default function VaultGate({ children }: { children: ReactNode }) {
     void queryClient.invalidateQueries({ queryKey: ["vault"] });
   };
 
-  if (vault.isPending) return <p className="p-10 text-sm text-muted">Loading…</p>;
+  if (vault.isPending) {
+    return (
+      <div role="status" aria-label="Loading" className="flex min-h-dvh items-center justify-center">
+        <span aria-hidden="true" className="size-9 animate-spin rounded-full border-[3px] border-ink/10 border-t-ink/50" />
+      </div>
+    );
+  }
   if (vault.error) {
     return (
       <Screen title="tgdrive" intro="">
