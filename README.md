@@ -610,12 +610,12 @@ Interactive docs are served at **http://localhost:8000/api/docs**.
 | POST | `/api/drives/{name}/chunks` | The same, summed over `ids` (files, and everything under folders) |
 | GET · POST · DELETE | `/api/drives/{name}/reformat` | Old-format chunks left and the rewrite in progress / rewrite those of `ids` (files and folders) or the whole drive, saying how many it `added` / stop |
 | POST | `/api/drives/{name}/reformat/pause` · `/resume` | Pause or resume the rewrite |
-| GET | `/api/drives/{name}/duplicates` | Files with the same contents, in groups, those that waste the most first (`limit` groups), with where each is; only in `folder` and those in it, or with `elsewhere=true` also with the copies its files have in the rest of the drive |
+| GET | `/api/drives/{name}/duplicates` | Files with the same contents, in groups, those that waste the most first (`limit` groups, from `offset` on), with where each is; only in `folder` and those in it, or with `elsewhere=true` also with the copies its files have in the rest of the drive |
 | POST | `/api/drives/{name}/duplicates/trash` | Move copies (`ids`) to the trash; refused if no copy of one would be left |
-| GET | `/api/drives/{name}/duplicates/folders` | Pairs of folders with files in common, those that share the most first (`limit` pairs); `folder` and `elsewhere` as above |
+| GET | `/api/drives/{name}/duplicates/folders` | Pairs of folders with files in common, those that share the most first (`limit` pairs, from `offset` on); `folder` and `elsewhere` as above |
 | POST | `/api/drives/{name}/duplicates/folders/plan` · `/merge` | What merging the folder `source` into `target` (null: the top of the drive) would do / do it: files `target` has too go to the trash, the others move there, or stay with `{"move": false}` |
 | POST | `/api/drives/{name}/duplicates/folders/undo` | Undo a merge, given what it answered with |
-| GET | `/api/drives/{name}/similar` | Photos and videos that are alike, as found so far: groups (`limit`), the best of each first. `closeness` from -1 (looser) to 1; `folder` and `elsewhere` as above |
+| GET | `/api/drives/{name}/similar` | Photos and videos that are alike, as found so far: groups (`limit`, `offset`), the best of each first. `closeness` from -1 (looser) to 1; `folder` and `elsewhere` as above |
 | POST | `/api/drives/{name}/similar/look` | Look for them, or go on with it; needs searching by content to be on in the drive |
 | POST | `/api/drives/{name}/similar/trash` · `/apart` | Move some (`ids`) to the trash; refused if none of a group would be left / say that `ids` aren't like each other, or `others` (`apart` false: take that back) |
 | GET · POST · DELETE | `/api/drives/{name}/hashes` | Files with no content hash, those that could be copies (`twins`) and the hashing in progress / hash the possible copies, or every file with `{"all": true}` / stop |

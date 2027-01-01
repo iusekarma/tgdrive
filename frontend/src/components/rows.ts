@@ -7,7 +7,7 @@ import { useEffect, useLayoutEffect, useState, type RefObject } from "react";
 
 /** How far past the edges of the window rows are drawn, for scrolling to find them there. */
 const MARGIN = 500;
-/** Drawn before anything has been measured (replaced before it is painted). */
+/** Drawn before anything has been measured (replaced before it is painted), unless told otherwise. */
 const FIRST = 20;
 
 /** What the sticky bars above the rows, and the dock below them, cover: in rem, as they are. */
@@ -18,10 +18,11 @@ export type Range = { from: number; to: number };
 
 /**
  * The rows of `list` to draw, `to` excluded: never none of them. `stride` is
- * from the top of one row to the top of the next, `inset` how far down the first starts.
+ * from the top of one row to the top of the next, `inset` how far down the first starts,
+ * `first` how many to draw before that is known.
  */
-export function useVisibleRows(list: RefObject<HTMLElement | null>, rows: number, stride: number, inset = 0): Range {
-  const [range, setRange] = useState<Range>({ from: 0, to: FIRST });
+export function useVisibleRows(list: RefObject<HTMLElement | null>, rows: number, stride: number, inset = 0, first = FIRST): Range {
+  const [range, setRange] = useState<Range>({ from: 0, to: first });
 
   function measure() {
     const el = list.current;

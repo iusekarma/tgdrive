@@ -16,6 +16,7 @@ import { useUndo } from "../components/maybeFaces";
 import { confirmShown, FacesDialog, PersonPicture, useFaces, usePeople, useRefreshPeople, WhoDialog } from "../components/people";
 import { Dock, Main, Notice, Page } from "../components/shell";
 import { Button, ErrorNote } from "../components/ui";
+import { VisibleGrid } from "../components/VisibleGrid";
 import { choice, order, ViewControls } from "../components/viewControls";
 import { useWork, WorkChip } from "../components/work";
 import { driveUrl, peopleUrl, personUrl } from "../format";
@@ -201,11 +202,11 @@ export default function PeoplePage() {
   const grid = "mt-5 grid gap-x-5 gap-y-6";
   const columns = { gridTemplateColumns: "repeat(auto-fill, minmax(96px, 1fr))" };
   const cards = (list: Person[]) => (
-    <ul className={grid} style={columns}>
-      {list.map((p) => (
+    <VisibleGrid count={list.length} className={grid} style={columns} first={1}>
+      {(from, to) => list.slice(from, to).map((p) => (
         <Card key={p.id} drive={drive} person={p} folder={folder} selected={selected.has(p.id)} selecting={selecting} onToggle={(range) => toggle(p.id, range)} onName={() => setNaming(p)} />
       ))}
-    </ul>
+    </VisibleGrid>
   );
 
   return (
@@ -337,7 +338,7 @@ export default function PeoplePage() {
           {(asking ? !facesAsked : here?.enabled && !byFace && people.isPending) && <CardsSkeleton columns={columns} count={12} round lines={1} />}
           {shown.length > 0 && cards(shown)}
           {unsure.length > 0 && (
-            <section className={shown.length > 0 ? "mt-12" : "mt-6"} aria-labelledby="unsure-people">
+            <section className={`[overflow-anchor:none] ${shown.length > 0 ? "mt-12" : "mt-6"}`} aria-labelledby="unsure-people">
               <h2 id="unsure-people" className="text-sm font-semibold">
                 Less certain
               </h2>
@@ -358,7 +359,7 @@ export default function PeoplePage() {
             </section>
           )}
           {showHidden && hidden.length > 0 && (
-            <section className="mt-12" aria-labelledby="hidden-people">
+            <section className="mt-12 [overflow-anchor:none]" aria-labelledby="hidden-people">
               <h2 id="hidden-people" className="text-sm font-semibold">
                 Hidden
               </h2>

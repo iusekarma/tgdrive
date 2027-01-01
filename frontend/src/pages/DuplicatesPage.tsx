@@ -9,17 +9,20 @@ import { HashDialog } from "../components/driveDialogs";
 import { SearchDrive } from "../components/finds";
 import { FolderDuplicates } from "../components/FolderDuplicates";
 import { Thumb } from "../components/listing";
+import { Pages, usePage } from "../components/more";
 import { PageHeader } from "../components/pageBars";
 import { SimilarFiles } from "../components/SimilarFiles";
 import { Dock, Main, Notice, Page, Toast, Topbar } from "../components/shell";
-import { Empty, RowsSkeleton } from "../components/states";
+import { dimmed, Empty, RowsSkeleton } from "../components/states";
 import { Button, ErrorNote, ICON_BUTTON, Segmented } from "../components/ui";
 import { Viewer } from "../components/viewer";
 import { Offer, useWork, WorkChip } from "../components/work";
 import { driveUrl, formatDate, formatSize, previewKind } from "../format";
 
-/** Groups shown at first, and added by each "Show more". */
-const STEP = 100;
+/** Groups on a page. */
+const SIZE = 20;
+/** Copies of a group shown at first: there can be hundreds. */
+const FEW = 10;
 
 const files = (n: number) => `${n.toLocaleString()} ${n === 1 ? "file" : "files"}`;
 const locationOf = (drive: string, e: SearchResult) => [drive, ...e.path.map((c) => c.name)].join(" › ");
@@ -54,6 +57,7 @@ function Duplicates({ drive }: { drive: string }) {
         const next = new URLSearchParams(prev);
         if (value === null) next.delete(key);
         else next.set(key, value);
+        next.delete("page");   // it is of the list that was shown
         return next;
       },
       { replace: true },
@@ -181,14 +185,15 @@ function FileDuplicates({
   note: ReactNode;
 }) {
   const queryClient = useQueryClient();
-  const [limit, setLimit] = useState(STEP);
+  const [page, go] = usePage();
   // Under "nodes", so anything moved, renamed or deleted refreshes it.
   const found = useQuery({
-    queryKey: ["nodes", drive, "duplicates", limit, scope],
-    queryFn: () => api.duplicates(drive, limit, scope),
+    queryKey: ["nodes", drive, "duplicates", page, scope],
+    queryFn: () => api.duplicates(drive, (page - 1) * SIZE, SIZE, scope),
     placeholderData: keepPreviousData,
   });
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  // The files themselves, as they can be on other pages than the one shown.
+  const [selected, setSelected] = useState<Map<string, SearchResult>>(() => new Map());
   const [viewing, setViewing] = useState<{ entry: SearchResult; group: DuplicateGroup } | null>(null);
   const [trashed, setTrashed] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
@@ -196,22 +201,30 @@ function FileDuplicates({
 
   const d = found.data;
   const groups = d?.groups ?? [];
-  const chosen = groups.flatMap((g) => g.entries.filter((e) => selected.has(e.id)));
+  const chosen = [...selected.values()];
   const chosenSize = chosen.reduce((sum, e) => sum + e.size, 0);
 
-  function toggle(id: string) {
+  function toggle(e: SearchResult) {
     setSelected((prev) => {
-      const next = new Set(prev);
-      if (!next.delete(id)) next.add(id);
+      const next = new Map(prev);
+      if (!next.delete(e.id)) next.set(e.id, e);
+      return next;
+    });
+  }
+
+  /** Selects these of the files on this page, and no others on it. What is selected on other pages stays. */
+  function selectHere(entries: SearchResult[]) {
+    setSelected((prev) => {
+      const next = new Map(prev);
+      for (const e of groups.flatMap((g) => g.entries)) next.delete(e.id);
+      for (const e of entries) next.set(e.id, e);
       return next;
     });
   }
 
   /** Selects every copy shown but one of each: the first uploaded, or the last. */
   function selectExtras(keep: "oldest" | "newest") {
-    setSelected(
-      new Set(groups.flatMap((g) => (keep === "oldest" ? g.entries.slice(1) : g.entries.slice(0, -1)).map((e) => e.id))),
-    );
+    selectHere(groups.flatMap((g) => (keep === "oldest" ? g.entries.slice(1) : g.entries.slice(0, -1))));
   }
 
   /** Copies in the same folder as an older one. The oldest in each folder stays, so copies in different folders do too. */
@@ -228,12 +241,11 @@ function FileDuplicates({
   /** With copies from the whole drive shown: selects those in the folder, or those outside it. One of
    * each stays, so where every copy is in the folder, that is the first uploaded. */
   function selectWhere(where: "here" | "elsewhere") {
-    const ids = groups.flatMap((g) => {
+    selectHere(groups.flatMap((g) => {
       const here = g.entries.filter((e) => e.path.some((c) => c.id === scope.folder));
       if (where === "elsewhere") return g.entries.filter((e) => !here.includes(e));
       return here.length < g.entries.length ? here : here.slice(1);
-    });
-    setSelected(new Set(ids.map((e) => e.id)));
+    }));
   }
 
   async function run(what: () => Promise<void>) {
@@ -255,7 +267,7 @@ function FileDuplicates({
     run(async () => {
       const ids = chosen.map((e) => e.id);
       await api.trashDuplicates(drive, ids);
-      setSelected(new Set());
+      setSelected(new Map());
       setTrashed(ids);
     });
 
@@ -279,6 +291,7 @@ function FileDuplicates({
             <div className="flex flex-wrap items-center gap-2">
               <p className="min-w-0 flex-1 basis-64 text-sm text-muted">
                 {files(d.copies)} could go with one copy of each kept, freeing {formatSize(d.wasted)}.
+                {d.total > SIZE && " The buttons select on this page only."}
               </p>
               <Button
                 size="sm"
@@ -288,7 +301,7 @@ function FileDuplicates({
                     ? "None of the files shown have a copy in the same folder"
                     : "Keeps the oldest copy in each folder. Copies in different folders are not selected."
                 }
-                onClick={() => setSelected(new Set(sameFolder.map((e) => e.id)))}
+                onClick={() => selectHere(sameFolder)}
               >
                 Select extras in the same folder
               </Button>
@@ -312,23 +325,19 @@ function FileDuplicates({
                 </>
               )}
             </div>
-            {groups.map((g) => (
-              <Group
-                key={g.entries[0].id}
-                drive={drive}
-                group={g}
-                selected={selected}
-                onToggle={toggle}
-                onOpen={(entry) => setViewing({ entry, group: g })}
-              />
-            ))}
-            {d.total > groups.length && (
-              <div className="flex justify-center">
-                <Button disabled={found.isFetching} onClick={() => setLimit(limit + STEP)}>
-                  Show more ({(d.total - groups.length).toLocaleString()} left)
-                </Button>
-              </div>
-            )}
+            <div className={`space-y-4 ${dimmed(found.isPlaceholderData)}`}>
+              {groups.map((g) => (
+                <Group
+                  key={g.entries[0].id}
+                  drive={drive}
+                  group={g}
+                  selected={selected}
+                  onToggle={toggle}
+                  onOpen={(entry) => setViewing({ entry, group: g })}
+                />
+              ))}
+            </div>
+            <Pages page={page} size={SIZE} total={d.total} onGo={go} />
           </>
         )}
       </Main>
@@ -339,7 +348,7 @@ function FileDuplicates({
               {files(chosen.length)} selected, {formatSize(chosenSize)}
             </span>
             <span className="flex items-center gap-1.5">
-              <Button size="sm" onClick={() => setSelected(new Set())}>
+              <Button size="sm" onClick={() => setSelected(new Map())}>
                 Clear
               </Button>
               <Button size="sm" variant="danger" disabled={busy} onClick={() => void trash()}>
@@ -379,10 +388,12 @@ function Group({
 }: {
   drive: string;
   group: DuplicateGroup;
-  selected: Set<string>;
-  onToggle: (id: string) => void;
+  selected: Map<string, SearchResult>;
+  onToggle: (entry: SearchResult) => void;
   onOpen: (entry: SearchResult) => void;
 }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? group.entries : group.entries.slice(0, FEW);
   const kept = group.entries.filter((e) => !selected.has(e.id)).length;
   return (
     <section className="overflow-hidden rounded-xl border border-line bg-surface">
@@ -390,7 +401,7 @@ function Group({
         {group.entries.length} copies, {formatSize(group.size)} each
       </h2>
       <ul className="divide-y divide-line">
-        {group.entries.map((e) => {
+        {shown.map((e) => {
           const last = kept === 1 && !selected.has(e.id);
           return (
             <li key={e.id} className="flex items-center gap-3 px-3 py-2">
@@ -398,7 +409,7 @@ function Group({
                 type="checkbox"
                 checked={selected.has(e.id)}
                 disabled={last}
-                onChange={() => onToggle(e.id)}
+                onChange={() => onToggle(e)}
                 aria-label={`Select ${e.name} in ${locationOf(drive, e)}`}
                 title={last ? "The last copy is kept" : undefined}
                 className="h-4 w-4 shrink-0 accent-accent"
@@ -429,6 +440,13 @@ function Group({
           );
         })}
       </ul>
+      {group.entries.length > shown.length && (
+        <div className="flex justify-center border-t border-line py-2">
+          <Button size="sm" onClick={() => setAll(true)}>
+            Show all {group.entries.length.toLocaleString()}
+          </Button>
+        </div>
+      )}
     </section>
   );
 }

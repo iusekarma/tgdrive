@@ -406,8 +406,8 @@ export type Similar = {
   available: boolean; lacking: string[]; checks: boolean; ready: boolean; listing: boolean; error: string | null;
   job: ReformatJob | null; task: string; total: number; wasted: number; groups: SimilarGroup[];
 };
-const scopeQuery = (limit: number, { folder, elsewhere }: DuplicateScope) =>
-  new URLSearchParams({ limit: `${limit}`, ...(folder ? { folder, elsewhere: `${elsewhere}` } : {}) }).toString();
+const scopeQuery = (offset: number, limit: number, { folder, elsewhere }: DuplicateScope) =>
+  new URLSearchParams({ offset: `${offset}`, limit: `${limit}`, ...(folder ? { folder, elsewhere: `${elsewhere}` } : {}) }).toString();
 /** One of two folders with files in common; an empty `path` is the top of the drive. `copies` of its
  * files are in the other too. `direct`: its subfolders are left out, as the other is in it. `sample`: a
  * few of those only it has. */
@@ -1104,7 +1104,8 @@ export const api = {
   /** Deletes for good, skipping the trash (and from the trash too). */
   removeMany: (drive: string, ids: string[]) => request<void>("POST", `${drivePath(drive)}/nodes/delete`, { ids }),
   trashMany: (drive: string, ids: string[]) => request<void>("POST", `${drivePath(drive)}/nodes/trash`, { ids }),
-  trash: (drive: string) => request<{ days: number; entries: TrashEntry[] }>("GET", `${drivePath(drive)}/trash`),
+  trash: (drive: string, offset: number, limit: number) =>
+    request<{ days: number; total: number; entries: TrashEntry[] }>("GET", `${drivePath(drive)}/trash${query({ offset, limit })}`),
   /** Back where they were, or to the top of the drive if that folder is in the trash too. */
   restore: (drive: string, ids: string[]) => request<void>("POST", `${drivePath(drive)}/trash/restore`, { ids }),
   emptyTrash: (drive: string) => request<void>("POST", `${drivePath(drive)}/trash/empty`),
@@ -1330,14 +1331,14 @@ export const api = {
   cancelReformat: (drive: string) => request<void>("DELETE", `${drivePath(drive)}/reformat`),
 
   /** The `limit` groups that waste the most. */
-  duplicates: (drive: string, limit: number, scope: DuplicateScope) =>
-    request<Duplicates>("GET", `${drivePath(drive)}/duplicates?${scopeQuery(limit, scope)}`),
+  duplicates: (drive: string, offset: number, limit: number, scope: DuplicateScope) =>
+    request<Duplicates>("GET", `${drivePath(drive)}/duplicates?${scopeQuery(offset, limit, scope)}`),
   /** Refused, with nothing moved, if no copy of one of them would be left. */
   trashDuplicates: (drive: string, ids: string[]) =>
     request<void>("POST", `${drivePath(drive)}/duplicates/trash`, { ids }),
   /** `closeness`: from -1, looser, to 1. */
-  similarFiles: (drive: string, limit: number, closeness: number, scope: DuplicateScope) =>
-    request<Similar>("GET", `${drivePath(drive)}/similar?${scopeQuery(limit, scope)}&closeness=${closeness}`),
+  similarFiles: (drive: string, offset: number, limit: number, closeness: number, scope: DuplicateScope) =>
+    request<Similar>("GET", `${drivePath(drive)}/similar?${scopeQuery(offset, limit, scope)}&closeness=${closeness}`),
   findSimilar: (drive: string) => request<unknown>("POST", `${drivePath(drive)}/similar/look`),
   /** Refused, with nothing moved, if that would leave none of a group. */
   trashSimilar: (drive: string, ids: string[], closeness: number) =>
@@ -1346,8 +1347,8 @@ export const api = {
   setApart: (drive: string, ids: string[], others: string[], apart: boolean) =>
     request<void>("POST", `${drivePath(drive)}/similar/apart`, { ids, others, apart }),
   /** The `limit` pairs of folders that share the most. */
-  duplicateFolders: (drive: string, limit: number, scope: DuplicateScope) =>
-    request<DuplicateFolders>("GET", `${drivePath(drive)}/duplicates/folders?${scopeQuery(limit, scope)}`),
+  duplicateFolders: (drive: string, offset: number, limit: number, scope: DuplicateScope) =>
+    request<DuplicateFolders>("GET", `${drivePath(drive)}/duplicates/folders?${scopeQuery(offset, limit, scope)}`),
   planMerge: (drive: string, source: string | null, target: string | null, move: boolean) =>
     request<MergePlan>("POST", `${drivePath(drive)}/duplicates/folders/plan`, { source, target, move }),
   /** Files `target` has too go to the trash; the others move there, or without `move` stay. */

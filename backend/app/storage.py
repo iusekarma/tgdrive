@@ -1869,13 +1869,13 @@ class Storage:
             raise NotFound("that folder is in the trash")
 
     def duplicates(self, drive: Drive, limit: int | None = None, folder: str | None = None,
-                   elsewhere: bool = False) -> dict:
+                   elsewhere: bool = False, offset: int = 0) -> dict:
         """The files there is more than one of, by content hash, in `folder`
         and those in it (None: the whole drive); with `elsewhere`, also those
         in it with a copy anywhere else in the drive. `total` is how
         many different contents that is, `copies` how many files could go with
         one of each kept, and `wasted` their bytes. `groups` has the `limit`
-        that waste the most: (size, [(entry, the folders it is in)])."""
+        that waste the most, after the first `offset`: (size, [(entry, the folders it is in)])."""
         self._live_dir(drive, folder)
         groups = self._copies(drive) if folder is None else self._copies_in(
             drive, set(_Tree(self.conn, drive).under(folder)), elsewhere)
@@ -1883,7 +1883,7 @@ class Storage:
         starred = self._starred_ids(drive)
         paths: dict[str | None, list[Entry]] = {}
         shown = []
-        for rows in groups[:limit]:
+        for rows in groups[offset:None if limit is None else offset + limit]:
             files = []
             for r in rows:
                 if r["parent_id"] not in paths:
@@ -1904,14 +1904,14 @@ class Storage:
         self.trash(drive, node_ids)
 
     def folder_pairs(self, drive: Drive, limit: int | None = None, within: str | None = None,
-                     elsewhere: bool = False) -> dict:
+                     elsewhere: bool = False, offset: int = 0) -> dict:
         """Pairs of folders that have files with the same contents, those that
         share the most bytes first. Copies pair the folders they are right in;
         when several folders of the same name in two others pair up (A/disc 1
         with B/disc 1, A/disc 2 with B/disc 2), the two around them are the
         pair instead. `total` counts every pair, `common` the contents left
-        out for being in more than PAIR_FOLDERS folders. Of the first `limit`
-        pairs, `pairs` has the `size` of what both have and two `folders`:
+        out for being in more than PAIR_FOLDERS folders. Of the `limit` pairs
+        after the first `offset`, `pairs` has the `size` of what both have and two `folders`:
         `path` (empty for the top of the drive), how many `files` and their
         `size`, how many of them are `copies` of one in the other, and
         `direct` if files in its subfolders don't count, as the other folder
@@ -1973,7 +1973,7 @@ class Storage:
             return sorted(some, key=lambda e: not e.thumb)[:PAIR_SAMPLE]
 
         out = []
-        for (a, b), _ in shared.most_common(limit):
+        for (a, b), _ in shared.most_common(None if limit is None else offset + limit)[offset:]:
             files = [tree.files(tree.folders(a, b)), tree.files(tree.folders(b, a))]
             contents = [_contents(f) for f in files]
             both = contents[0].keys() & contents[1].keys()
@@ -3253,12 +3253,19 @@ class Storage:
             node_id = row["parent_id"]
         return False
 
-    def trashed(self, drive: Drive) -> list[tuple[Entry, int, list[Entry]]]:
+    def trashed_count(self, drive: Drive) -> int:
+        """How many items are in the trash, a folder and what is in it as one."""
+        return self.conn.execute("SELECT COUNT(*) FROM nodes WHERE drive_id = ? AND trashed_at IS NOT NULL "
+                                 "AND state = 'ready'", (drive.id,)).fetchone()[0]
+
+    def trashed(self, drive: Drive, limit: int | None = None, offset: int = 0) -> list[tuple[Entry, int, list[Entry]]]:
         """What is in the trash, newest first: each item, when it was trashed,
-        and the folders it was in (which may be in the trash too)."""
+        and the folders it was in (which may be in the trash too). `limit` of
+        them, if given, after the first `offset`."""
         rows = self.conn.execute(
             "SELECT * FROM nodes WHERE drive_id = ? AND trashed_at IS NOT NULL AND state = 'ready' "
-            "ORDER BY trashed_at DESC", (drive.id,)).fetchall()
+            "ORDER BY trashed_at DESC, rowid DESC LIMIT ? OFFSET ?",
+            (drive.id, -1 if limit is None else limit, offset)).fetchall()
         return [(self._entry(drive, r), r["trashed_at"], self.path(drive, r["parent_id"])) for r in rows]
 
     def restore(self, drive: Drive, node_ids: list[str]) -> None:

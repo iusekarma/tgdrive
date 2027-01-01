@@ -8,16 +8,17 @@ import { driveUrl, formatDate, formatLength, formatSize } from "../format";
 import { ContentSearchDialog } from "./ContentSearch";
 import { InView } from "./FolderDuplicates";
 import { Thumb } from "./listing";
+import { Pages, usePage } from "./more";
 import { Dock, Main, Notice, Toast } from "./shell";
 import { dimmed, Empty, RowsSkeleton } from "./states";
 import { Button, ErrorNote, ICON_BUTTON, Segmented } from "./ui";
 import { Viewer } from "./viewer";
 import { Offer, useWork, WorkChip } from "./work";
 
-/** Groups shown at first, and added by each "Show more". */
-const STEP = 50;
+/** Groups on a page. */
+const SIZE = 10;
 /** Files of a group shown at first: a burst can be long. */
-const FEW = 24;
+const FEW = 12;
 
 const files = (n: number) => `${n.toLocaleString()} ${n === 1 ? "file" : "files"}`;
 const placeOf = (drive: string, e: SimilarEntry) => [drive, ...e.path.map((c) => c.name)].join(" › ");
@@ -29,19 +30,20 @@ type Closeness = keyof typeof CLOSENESS;
  * the viewer and move to the trash. One of each group shown can't be selected. */
 export function SimilarFiles({ drive, scope, note }: { drive: string; scope: DuplicateScope; note: ReactNode }) {
   const queryClient = useQueryClient();
-  const [limit, setLimit] = useState(STEP);
+  const [page, go] = usePage();
   const [closeness, setCloseness] = useState<Closeness>("usual");
   // Under "nodes", so anything moved, renamed or deleted refreshes it.
   const found = useQuery({
-    queryKey: ["nodes", drive, "similar", limit, closeness, scope],
-    queryFn: () => api.similarFiles(drive, limit, CLOSENESS[closeness], scope),
+    queryKey: ["nodes", drive, "similar", page, closeness, scope],
+    queryFn: () => api.similarFiles(drive, (page - 1) * SIZE, SIZE, CLOSENESS[closeness], scope),
     placeholderData: keepPreviousData,
     refetchInterval: (q) => {
       const d = q.state.data;
       return d?.listing ? 1000 : d?.job && ["running", "waiting"].includes(d.job.state) ? 3000 : false;
     },
   });
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  // The files themselves, as they can be on other pages than the one shown.
+  const [selected, setSelected] = useState<Map<string, SimilarEntry>>(() => new Map());
   const [viewing, setViewing] = useState<{ entry: SimilarEntry; group: SimilarGroup } | null>(null);
   const [done, setDone] = useState<{ message: string; undo: () => Promise<unknown> } | null>(null);
   const [settingUp, setSettingUp] = useState(false);
@@ -51,8 +53,7 @@ export function SimilarFiles({ drive, scope, note }: { drive: string; scope: Dup
 
   const d = found.data;
   const groups = d?.groups ?? [];
-  // A file can be in several groups.
-  const chosen = [...new Map(groups.flatMap((g) => g.entries.filter((e) => selected.has(e.id))).map((e) => [e.id, e])).values()];
+  const chosen = [...selected.values()];
   const unfinished = !!d?.job && d.job.state !== "done";
   const work = useWork(drive, ["alike"], d?.job?.state);
   const looking = !!d?.listing || unfinished;
@@ -64,10 +65,10 @@ export function SimilarFiles({ drive, scope, note }: { drive: string; scope: Dup
     wasOpen.current = settingUp;
   }, [settingUp, drive, queryClient]);
 
-  const toggle = (id: string) =>
+  const toggle = (e: SimilarEntry) =>
     setSelected((prev) => {
-      const next = new Set(prev);
-      if (!next.delete(id)) next.add(id);
+      const next = new Map(prev);
+      if (!next.delete(e.id)) next.set(e.id, e);
       return next;
     });
 
@@ -96,7 +97,7 @@ export function SimilarFiles({ drive, scope, note }: { drive: string; scope: Dup
     run(async () => {
       const ids = chosen.map((e) => e.id);
       await api.trashSimilar(drive, ids, CLOSENESS[closeness]);
-      setSelected(new Set());
+      setSelected(new Map());
       setDone({ message: `${files(ids.length)} moved to the trash`, undo: () => api.restore(drive, ids) });
     });
 
@@ -104,7 +105,7 @@ export function SimilarFiles({ drive, scope, note }: { drive: string; scope: Dup
     run(async () => {
       // By the pairs found: a long group has far fewer of them than it has pairs of files.
       await Promise.all(byFirst(group.pairs).map(([id, others]) => api.setApart(drive, [id], others, true)));
-      setSelected((prev) => new Set([...prev].filter((id) => !group.entries.some((e) => e.id === id))));
+      setSelected((prev) => new Map([...prev].filter(([id]) => !group.entries.some((e) => e.id === id))));
       setDone({
         message: "Won’t be listed together again",
         undo: () => Promise.all(byFirst(group.pairs).map(([id, others]) => api.setApart(drive, [id], others, false))),
@@ -160,8 +161,9 @@ export function SimilarFiles({ drive, scope, note }: { drive: string; scope: Dup
                   value={closeness}
                   onChange={(v) => {
                     // Groups change with it: what was the last of one may not be in any now.
-                    setSelected(new Set());
+                    setSelected(new Map());
                     setCloseness(v);
+                    go(1, true);
                   }}
                   options={[
                     { value: "loose", label: "Looser" },
@@ -185,7 +187,7 @@ export function SimilarFiles({ drive, scope, note }: { drive: string; scope: Dup
                   onToggle={toggle}
                   onSelectRest={() =>
                     setSelected((prev) => {
-                      const next = new Set([...prev, ...g.entries.slice(1).map((e) => e.id)]);
+                      const next = new Map([...prev, ...g.entries.slice(1).map((e) => [e.id, e] as const)]);
                       next.delete(g.entries[0].id);
                       return next;
                     })
@@ -195,13 +197,7 @@ export function SimilarFiles({ drive, scope, note }: { drive: string; scope: Dup
                 />
               ))}
             </div>
-            {d.total > groups.length && (
-              <div className="flex justify-center">
-                <Button disabled={found.isFetching} onClick={() => setLimit(limit + STEP)}>
-                  Show more ({(d.total - groups.length).toLocaleString()} left)
-                </Button>
-              </div>
-            )}
+            <Pages page={page} size={SIZE} total={d.total} onGo={go} />
           </>
         )}
       </Main>
@@ -212,7 +208,7 @@ export function SimilarFiles({ drive, scope, note }: { drive: string; scope: Dup
               {files(chosen.length)} selected, {formatSize(chosen.reduce((sum, e) => sum + e.size, 0))}
             </span>
             <span className="flex items-center gap-1.5">
-              <Button size="sm" onClick={() => setSelected(new Set())}>
+              <Button size="sm" onClick={() => setSelected(new Map())}>
                 Clear
               </Button>
               <Button size="sm" variant="danger" disabled={busy} onClick={() => void trash()}>
@@ -263,8 +259,8 @@ function Group({ drive, group, busy, selected, onToggle, onSelectRest, onApart, 
   drive: string;
   group: SimilarGroup;
   busy: boolean;
-  selected: Set<string>;
-  onToggle: (id: string) => void;
+  selected: Map<string, SimilarEntry>;
+  onToggle: (entry: SimilarEntry) => void;
   onSelectRest: () => void;
   onApart: () => void;
   onOpen: (entry: SimilarEntry) => void;
@@ -301,7 +297,7 @@ function Group({ drive, group, busy, selected, onToggle, onSelectRest, onApart, 
                 type="checkbox"
                 checked={on}
                 disabled={last}
-                onChange={() => onToggle(e.id)}
+                onChange={() => onToggle(e)}
                 aria-label={`Select ${e.name} in ${placeOf(drive, e)}`}
                 title={last ? "One of them is kept" : undefined}
                 className="absolute left-2 top-2 h-5 w-5 accent-accent"

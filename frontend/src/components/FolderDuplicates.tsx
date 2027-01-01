@@ -6,13 +6,14 @@ import { Link } from "react-router-dom";
 import { api, type DuplicateScope, type Entry, type FolderPair, type MergeDone, type PairedFolder, type PlannedFile, type PlannedFiles } from "../api";
 import { driveUrl, formatSize, previewKind } from "../format";
 import { Thumb } from "./listing";
+import { Pages, usePage } from "./more";
 import { Dock, Main, Notice } from "./shell";
-import { Empty, RowsSkeleton, TilesSkeleton } from "./states";
+import { dimmed, Empty, RowsSkeleton, TilesSkeleton } from "./states";
 import { Button, Dialog, DialogActions, ErrorNote, useSubmit } from "./ui";
 import { Viewer } from "./viewer";
 
-/** Pairs shown at first, and added by each "Show more". */
-const STEP = 50;
+/** Pairs on a page. */
+const SIZE = 10;
 
 const files = (n: number) => `${n.toLocaleString()} ${n === 1 ? "file" : "files"}`;
 const idOf = (f: PairedFolder) => f.path.at(-1)?.id ?? null;
@@ -31,11 +32,11 @@ function namesOf(drive: string, pair: FolderPair): [string, string] {
  * or only clear the copies out of one. */
 export function FolderDuplicates({ drive, scope, note }: { drive: string; scope: DuplicateScope; note: ReactNode }) {
   const queryClient = useQueryClient();
-  const [limit, setLimit] = useState(STEP);
+  const [page, go] = usePage();
   // Under "nodes", so anything moved, renamed or deleted refreshes it.
   const found = useQuery({
-    queryKey: ["nodes", drive, "duplicates", "folders", limit, scope],
-    queryFn: () => api.duplicateFolders(drive, limit, scope),
+    queryKey: ["nodes", drive, "duplicates", "folders", page, scope],
+    queryFn: () => api.duplicateFolders(drive, (page - 1) * SIZE, SIZE, scope),
     placeholderData: keepPreviousData,
   });
   const [merging, setMerging] = useState<FolderPair | null>(null);
@@ -70,27 +71,23 @@ export function FolderDuplicates({ drive, scope, note }: { drive: string; scope:
             {d.total === 0 ? (
               <Empty title={`No folders with files in common${scope.folder && !scope.elsewhere ? " in here" : ""}`} Icon={Folders} />
             ) : (
-              d.pairs.map((pair) => (
-                <Pair
-                  key={pair.folders.map((f) => idOf(f) ?? "").join(" ")}
-                  drive={drive}
-                  pair={pair}
-                  onMerge={() => setMerging(pair)}
-                />
-              ))
+              <div className={`space-y-4 ${dimmed(found.isPlaceholderData)}`}>
+                {d.pairs.map((pair) => (
+                  <Pair
+                    key={pair.folders.map((f) => idOf(f) ?? "").join(" ")}
+                    drive={drive}
+                    pair={pair}
+                    onMerge={() => setMerging(pair)}
+                  />
+                ))}
+              </div>
             )}
             {d.common > 0 && (
               <p className="text-sm text-muted">
                 {files(d.common)} with copies in very many folders {d.common === 1 ? "isn't" : "aren't"} used to match folders here.
               </p>
             )}
-            {d.total > d.pairs.length && limit < 1000 && (
-              <div className="flex justify-center">
-                <Button disabled={found.isFetching} onClick={() => setLimit(Math.min(limit + STEP, 1000))}>
-                  Show more ({(d.total - d.pairs.length).toLocaleString()} left)
-                </Button>
-              </div>
-            )}
+            <Pages page={page} size={SIZE} total={d.total} onGo={go} />
           </>
         )}
       </Main>

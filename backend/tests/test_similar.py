@@ -206,6 +206,8 @@ class SimilarApi(tv.VisionBase):
         self.assertEqual({len(g) for g in groups}, {2})
         self.assertEqual({i for g in groups for i in g}, set(ids))
         self.assertEqual(len(self.similar(limit=1)["groups"]), 1)
+        paged = [g for n in range(len(groups)) for g in self.similar(limit=1, offset=n)["groups"]]
+        self.assertEqual(paged, self.similar()["groups"])
         self.post("trash", 409, ids=ids)
 
     def test_without_opencv_what_looks_alike_is_listed(self):

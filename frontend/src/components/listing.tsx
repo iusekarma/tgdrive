@@ -21,6 +21,7 @@ import type { Sort, SortKey } from "../sorting";
 import { cachedThumbnail, hasThumbnail, loadThumbnail, useThumbnailVersion } from "../thumbs";
 import { KindIcon } from "./details";
 import { scrollToRow, useVisibleRows } from "./rows";
+import { gridShape, VisibleGrid } from "./VisibleGrid";
 import { SheetFrame } from "./SheetFrame";
 import { ICON_BUTTON, type TileSize } from "./ui";
 
@@ -523,59 +524,6 @@ const GRID: Record<TileSize, string> = {
   xlarge: "grid grid-cols-[repeat(auto-fill,minmax(12rem,1fr))] gap-4 @3xl:grid-cols-[repeat(auto-fill,minmax(17rem,1fr))]",
 };
 
-/** How a grid is laid out now: its columns, how tall a tile is (they all are the
- * same), and from the top of one row to the top of the next. */
-function gridShape(grid: HTMLElement): { columns: number; height: number; stride: number } {
-  const style = getComputedStyle(grid);
-  const height = grid.firstElementChild?.getBoundingClientRect().height ?? 0;
-  return {
-    columns: style.gridTemplateColumns.split(" ").length,
-    height,
-    stride: height && height + parseFloat(style.rowGap),
-  };
-}
-
-/** A grid of which only the rows in or near view are drawn. */
-function Grid({
-  grid,
-  size,
-  count,
-  children,
-}: {
-  grid: RefObject<HTMLUListElement | null>;
-  size: TileSize;
-  count: number;
-  children: (from: number, to: number) => ReactNode;
-}) {
-  const [{ columns, stride }, setShape] = useState({ columns: 6, stride: 0 });
-
-  useLayoutEffect(() => {
-    const el = grid.current;
-    if (!el) return;
-    const measure = () => {
-      const next = gridShape(el);
-      setShape((old) => (old.columns === next.columns && old.stride === next.stride ? old : next));
-    };
-    measure();
-    // The columns follow the width, and the tiles' height follows theirs.
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [grid, size]);
-
-  const rows = Math.ceil(count / columns);
-  const { from, to } = useVisibleRows(grid, rows, stride);
-  return (
-    <ul
-      ref={grid}
-      className={`${GRID[size]} [overflow-anchor:none]`}
-      style={{ paddingTop: from * stride, paddingBottom: (rows - to) * stride }}
-    >
-      {children(from * columns, Math.min(to * columns, count))}
-    </ul>
-  );
-}
-
 /** Leading folders are small tiles, a name each; everything after them gets a picture. */
 export function GridView({ size = "large", ...props }: ListingProps & { size?: TileSize }) {
   const { handle, entries, selected } = props;
@@ -616,7 +564,7 @@ export function GridView({ size = "large", ...props }: ListingProps & { size?: T
   return (
     <div className="space-y-5 pt-3">
       {folders > 0 && (
-        <Grid key="folders" grid={folderGrid} size={size} count={folders}>
+        <VisibleGrid key="folders" grid={folderGrid} className={GRID[size]} count={folders}>
           {(from, to) =>
             entries
               .slice(from, to)
@@ -624,10 +572,10 @@ export function GridView({ size = "large", ...props }: ListingProps & { size?: T
                 <FolderTile key={entry.id} {...props} entry={entry} index={from + n} selecting={selecting} />
               ))
           }
-        </Grid>
+        </VisibleGrid>
       )}
       {folders < entries.length && (
-        <Grid key="files" grid={fileGrid} size={size} count={entries.length - folders}>
+        <VisibleGrid key="files" grid={fileGrid} className={GRID[size]} count={entries.length - folders}>
           {(from, to) =>
             entries
               .slice(folders + from, folders + to)
@@ -635,7 +583,7 @@ export function GridView({ size = "large", ...props }: ListingProps & { size?: T
                 <Tile key={entry.id} {...props} entry={entry} index={folders + from + n} selecting={selecting} size={size} />
               ))
           }
-        </Grid>
+        </VisibleGrid>
       )}
     </div>
   );

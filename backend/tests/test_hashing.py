@@ -189,6 +189,9 @@ class DuplicatesTest(Base):
         self.assertEqual([p.name for p in found["groups"][0][1][1][1]], ["docs"])
         first = s.duplicates(d, 1)
         self.assertEqual((first["total"], len(first["groups"])), (2, 1))
+        pages = [s.duplicates(d, 1, offset=n) for n in range(3)]
+        self.assertEqual([p["total"] for p in pages], [2, 2, 2])
+        self.assertEqual([g for p in pages for g in p["groups"]], found["groups"])
         s.trash(d, [folder])   # and what is in it
         self.assertEqual([[e.id for e, _ in files] for _, files in s.duplicates(d)["groups"]], [[s1, s3]])
 
@@ -364,6 +367,9 @@ class FolderPairsTest(Base):
             found = self.store.folder_pairs(self.drive)
         self.assertEqual((found["total"], found["common"]), (0, 1))
         self.assertEqual(self.store.folder_pairs(self.drive, 2)["total"], 6)
+        pages = [self.store.folder_pairs(self.drive, 4, offset=n)["pairs"] for n in (0, 4, 8)]
+        self.assertEqual([len(p) for p in pages], [4, 2, 0])
+        self.assertEqual([*pages[0], *pages[1]], self.store.folder_pairs(self.drive)["pairs"])
 
     async def test_refused(self):
         s, d = self.store, self.drive
@@ -464,6 +470,9 @@ class HashApiTest(unittest.TestCase):
                 self.assertEqual((dupes["total"], dupes["copies"], dupes["wasted"]), (1, 1, 4))
                 pair = dupes["groups"][0]["entries"]
                 self.assertEqual([(e["name"], e["path"]) for e in pair], [("a", []), ("b", [])])
+                for path, key in (("duplicates", "groups"), ("duplicates/folders", "pairs")):
+                    past = c.get(f"/api/drives/main/{path}", params={"limit": 1, "offset": 1})
+                    self.assertEqual((past.status_code, past.json()[key]), (200, []))
                 trash = "/api/drives/main/duplicates/trash"
                 self.assertEqual(c.post(trash, json={"ids": [e["id"] for e in pair]}).status_code, 409)
                 self.assertEqual(c.post(trash, json={"ids": [pair[1]["id"]]}).status_code, 204)

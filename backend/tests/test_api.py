@@ -558,6 +558,9 @@ class ApiTest(unittest.TestCase):
         self.assertEqual({e["name"] for e in items}, {"a.txt", "b.txt"})
         self.assertEqual(next(e for e in items if e["id"] == a)["path"], [{"id": docs, "name": "docs"}])
         self.assertIsNotNone(items[0]["expires_at"])
+        pages = [c.get("/api/drives/main/trash", params={"limit": 1, "offset": n}).json() for n in range(3)]
+        self.assertEqual([p["total"] for p in pages], [2, 2, 2])
+        self.assertEqual([p["entries"] for p in pages], [items[:1], items[1:], []])
 
         # Its name is free meanwhile; restoring then picks another.
         c.put("/api/drives/main/files", params={"filename": "b.txt"}, content=b"new")

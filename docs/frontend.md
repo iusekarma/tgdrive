@@ -578,16 +578,26 @@ to the server whole (`queueSheets` in `sheets.ts`) and then followed; stopping t
 A big upload has a task for each file, so each list draws its first 50 rows and
 a button for more (`Rows` in `components/more.tsx`), as the Uploads page does.
 
+## pages/TrashPage.tsx
+
+`/d/:drive/trash`: what was deleted, newest first, 50 items to a page (`["trash", drive, page]`, `?page=`, with
+`usePage` and `Pages` from `components/more.tsx`), to restore or delete for good. Items stay selected from page to
+page; **Empty trash** is for all of it.
+
 ## pages/DuplicatesPage.tsx
 
 `/d/:drive/duplicates`, from **Duplicate files** in the drive's menu and its settings: files
-with the same contents, in groups (`["nodes", drive, "duplicates", limit]`, so
+with the same contents, in groups (`["nodes", drive, "duplicates", page, scope]`, so
 any change to the drive's files refreshes it). Copies are selected one by one,
 or all but the oldest or newest of each group shown, or only the extras in the
 same folder (the oldest in each folder stays, so copies in different folders are
 left alone), and moved to the trash, with Undo. The last copy in a group can't be selected, and the server refuses
 to trash it too. When files that could be copies have no hash yet, a note
 says so and opens `HashDialog`; copies show as they are hashed.
+
+All three views show one page at a time (`usePage` and `Pages` in `components/more.tsx`, `?page=`): 20 groups
+of files, 10 pairs of folders or 10 similar groups, and only the first files of a long group until asked for all.
+Files stay selected from page to page; the buttons that select many do so on the page shown.
 
 **Find duplicates here**, in a folder's menu, opens the page for that folder and
 those in it (`?folder=`). A checkbox adds the copies its files have elsewhere in
@@ -648,7 +658,9 @@ under a heading per month
 remembered apart from the browser's (`tgdrive.galleryTileSize`). Pages of
 300 are fetched as the end of what is loaded nears (`useInfiniteQuery`),
 and each tile's thumbnail only once it nears the screen (`Picture` in
-`components/albums.tsx`), so a gallery of thousands opens at once.
+`components/albums.tsx`), so a gallery of thousands opens at once. Of what is loaded, only the rows in or near view
+are drawn, month by month (`VisibleGrid` in `components/VisibleGrid.tsx`, as the file browser's grid is), so
+scrolling far doesn't slow the page down.
 
 The Starred toggle beside All/Photos/Videos keeps only what is starred, or
 in a starred folder (`starred` on `GET /gallery`), on the timeline, a folder
@@ -844,7 +856,7 @@ side); the choice is remembered in the browser. **People here** in a folder's
 menu in Files, or the People tab of a folder in Gallery, opens it for that folder and those in it
 (`/photos/folders/:folderId/people`, and `/:personId` for their photos there). Anyone without a name can be
 given one there. Several can be selected, as photos are, and given one name or
-merged into someone there is (**Same person…**). `?show=named` leaves out those without a name. With
+merged into someone there is (**Same person…**). Only the cards in or near view are drawn (`VisibleGrid`). `?show=named` leaves out those without a name. With
 `?show=faces` it lists every face found instead, and with `?show=unnamed` those without a name, in a group or not, and with `?show=loose` those of
 no one yet (`useFoundFaces` in `components/foundFaces.tsx`), to open the photo or
 say whose they are. **Select all** there, and **Everyone here is…** on a

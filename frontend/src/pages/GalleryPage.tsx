@@ -48,6 +48,7 @@ import { Button, Dialog, DialogActions, ErrorNote, useSavedTileSize, type TileSi
 import { Cycle } from "../components/listing";
 import { canSheet } from "../sheets";
 import { Viewer } from "../components/viewer";
+import { VisibleGrid } from "../components/VisibleGrid";
 import { useWork, WorkChip } from "../components/work";
 import { SearchAll } from "../components/finds";
 import { AlbumsView, CARDS, columnsOf, FolderCard, FoldersView, useFolderMenu, useFolderOrder } from "../components/places";
@@ -778,15 +779,16 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
           {foldersShown && theirFolders.isPending && <CardsSkeleton columns={CARDS} />}
 
           {months.map(({ month, items }) => (
-            <section key={month} className={`mt-5 ${dimmed(gallery.isPlaceholderData)}`} aria-label={month ? monthName(month) : "Best matches"}>
+            // No scroll anchoring: it would move the page as the grids are measured, and Back would lose its place.
+            <section key={month} className={`mt-5 [overflow-anchor:none] ${dimmed(gallery.isPlaceholderData)}`} aria-label={month ? monthName(month) : "Best matches"}>
               <h2 className="mb-2 text-sm font-semibold">
                 {month ? monthName(month) : "Best matches first"}
                 {month && (
                   <span className="ml-2 font-normal text-muted">{(counts.get(month) ?? items.length).toLocaleString()}</span>
                 )}
               </h2>
-              <ul className="grid gap-1" style={columns}>
-                {items.map(({ entry, index }) => (
+              <VisibleGrid count={items.length} className="grid gap-1" style={columns} first={1}>
+                {(from, to) => items.slice(from, to).map(({ entry, index }) => (
                   <Tile
                     key={entry.id}
                     drive={drive}
@@ -798,7 +800,7 @@ function PhotosView({ drive, albumId, folderId, personId, byFolder, within }: {
                     onStar={() => void star([entry])}
                   />
                 ))}
-              </ul>
+              </VisibleGrid>
             </section>
           ))}
           {ranked && entries.length > 0 && !hasNextPage && <div className="mt-6 flex h-8 items-center justify-center">{showWeaker}</div>}

@@ -1,4 +1,8 @@
-import { useState, type ReactNode } from "react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router-dom";
+
+import { Button } from "./ui";
 
 /** Rows drawn at first, and how many more each time they are asked for. */
 const FIRST = 50;
@@ -38,5 +42,49 @@ export function ListSection({ title, actions, children }: { title: string; actio
       </div>
       <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-surface">{children}</ul>
     </section>
+  );
+}
+
+/** Which page of a long list is shown, from 1. In the address (`?page=`), so Back returns to it,
+ * and another page opens at its top. `replace`: as part of another change, not a step to go back from. */
+export function usePage(): [number, (page: number, replace?: boolean) => void] {
+  const [params, setParams] = useSearchParams();
+  const asked = Number(params.get("page"));
+  const page = Number.isSafeInteger(asked) && asked > 0 ? asked : 1;
+  const go = (to: number, replace = false) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (to > 1) next.set("page", `${to}`);
+        else next.delete("page");
+        return next;
+      },
+      { replace },
+    );
+  return [page, go];
+}
+
+/** The way to the other pages of a list of `total`, `size` to a page; nothing if it fits on one.
+ * Goes back to the last page when the one shown is gone. */
+export function Pages({ page, size, total, onGo }: { page: number; size: number; total: number; onGo: (page: number, replace?: boolean) => void }) {
+  const last = Math.max(1, Math.ceil(total / size));
+  useEffect(() => {
+    if (page > last) onGo(last, true);
+  });
+  if (last === 1) return null;
+  return (
+    <nav aria-label="Pages" className="flex flex-wrap items-center justify-center gap-3">
+      <Button size="sm" disabled={page <= 1} onClick={() => onGo(page - 1)}>
+        <ChevronLeft size={14} aria-hidden="true" />
+        Previous
+      </Button>
+      <span className="text-[13px] text-muted">
+        Page {Math.min(page, last).toLocaleString()} of {last.toLocaleString()}
+      </span>
+      <Button size="sm" disabled={page >= last} onClick={() => onGo(page + 1)}>
+        Next
+        <ChevronRight size={14} aria-hidden="true" />
+      </Button>
+    </nav>
   );
 }

@@ -1803,16 +1803,20 @@ async def remove_from_album(album_id: str, body: AlbumItems, request: Request, d
 
 
 @router.get("/drives/{name}/trash")
-async def list_trash(request: Request, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+async def list_trash(request: Request, limit: Annotated[int | None, Query(ge=1, le=10_000)] = None,
+                     offset: Annotated[int, Query(ge=0)] = 0, drive: Drive = Depends(unlocked_drive),
+                     store: Storage = Depends(get_store)):
     """What is in the trash, newest first, with where each item was and when
-    it is deleted for good (`expires_at`, null if never)."""
+    it is deleted for good (`expires_at`, null if never): all of it, or `limit`
+    items from `offset` on. `total` counts every item."""
     days = request.app.state.cfg.trash_days
     return {
         "days": days,
+        "total": store.trashed_count(drive),
         "entries": [
             {**asdict(e), "trashed_at": at, "expires_at": at + int(days * 86400) if days else None,
              "path": [{"id": p.id, "name": p.name} for p in path]}
-            for e, at, path in store.trashed(drive)
+            for e, at, path in store.trashed(drive, limit, offset)
         ],
     }
 
@@ -2406,17 +2410,17 @@ async def cancel_hashes(request: Request, drive: Drive = Depends(unlocked_drive)
 
 
 @router.get("/drives/{name}/duplicates")
-async def list_duplicates(limit: Annotated[int, Query(ge=1, le=10_000)] = 100, folder: str | None = None,
-                          elsewhere: bool = False, drive: Drive = Depends(unlocked_drive),
+async def list_duplicates(limit: Annotated[int, Query(ge=1, le=10_000)] = 100, offset: Annotated[int, Query(ge=0)] = 0,
+                          folder: str | None = None, elsewhere: bool = False, drive: Drive = Depends(unlocked_drive),
                           store: Storage = Depends(get_store)):
     """Files with the same contents as another in the drive, by content hash:
     `groups` of them, those that waste the most first and the first uploaded
-    first in each, with where each file is. `total` counts every group,
+    first in each, with where each file is, `limit` of them from `offset` on. `total` counts every group,
     `copies` the files that could go with one of each kept, `wasted` their
     bytes. A file with no hash yet isn't looked at (see /hashes). With
     `folder`, only files in it, subfolders included, count; with `elsewhere`
     too, those in it that have a copy anywhere in the drive, and that copy."""
-    found = store.duplicates(drive, limit, folder, elsewhere)
+    found = store.duplicates(drive, limit, folder, elsewhere, offset)
     return {**found, "groups": [
         {"size": size, "entries": [{**asdict(e), "path": [{"id": p.id, "name": p.name} for p in path]}
                                    for e, path in files]}
@@ -2441,7 +2445,8 @@ Closeness = Annotated[float, Query(ge=-1, le=1)]
 
 
 @router.get("/drives/{name}/similar")
-async def list_similar(limit: Annotated[int, Query(ge=1, le=10_000)] = 100, closeness: Closeness = 0,
+async def list_similar(limit: Annotated[int, Query(ge=1, le=10_000)] = 100, offset: Annotated[int, Query(ge=0)] = 0,
+                       closeness: Closeness = 0,
                        folder: str | None = None, elsewhere: bool = False,
                        drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store),
                        gallery: Gallery = Depends(get_gallery), similar: SimilarPhotos = Depends(get_similar)):
@@ -2456,7 +2461,7 @@ async def list_similar(limit: Annotated[int, Query(ge=1, le=10_000)] = 100, clos
     a file can be in several. `lacking` names what the server hasn't got to
     search by content, `ready` is false while that is off in the drive, `listing`
     is true while what looks alike is worked out, and `job` is the checking.
-    `folder` and `elsewhere` are as for /duplicates."""
+    `offset`, `folder` and `elsewhere` are as for /duplicates."""
     groups = similar.groups(drive, closeness, folder, elsewhere)
     items = {i.id: i for i in gallery.items(drive)}
     return {**similar.status(drive), "total": len(groups), "wasted": sum(g.wasted for g in groups), "groups": [
@@ -2464,7 +2469,7 @@ async def list_similar(limit: Annotated[int, Query(ge=1, le=10_000)] = 100, clos
             {**asdict(store.stat(drive, i)), "path": [{"id": p.id, "name": p.name} for p in store.path(drive, i)[:-1]],
              "width": items[i].width or None, "height": items[i].height or None, "duration": items[i].duration}
             for i in g.ids]}
-        for g in groups[:limit]]}
+        for g in groups[offset:offset + limit]]}
 
 
 @router.post("/drives/{name}/similar/look", status_code=202)
@@ -2499,14 +2504,15 @@ async def set_similar_apart(body: SetApart, request: Request, drive: Drive = Dep
 
 
 @router.get("/drives/{name}/duplicates/folders")
-async def list_duplicate_folders(limit: Annotated[int, Query(ge=1, le=1000)] = 50, folder: str | None = None,
-                                 elsewhere: bool = False, drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
+async def list_duplicate_folders(limit: Annotated[int, Query(ge=1, le=1000)] = 50, offset: Annotated[int, Query(ge=0)] = 0,
+                                 folder: str | None = None, elsewhere: bool = False,
+                                 drive: Drive = Depends(unlocked_drive), store: Storage = Depends(get_store)):
     """Pairs of folders with files in common, by content hash, those that
-    share the most first. `total` counts every pair; `common` the contents
+    share the most first, `limit` of them from `offset` on. `total` counts every pair; `common` the contents
     left out for being in too many folders to say anything about them. With
     `folder`, only pairs in it (or of it and one in it); with `elsewhere` too,
     those with one of the two in it."""
-    found = store.folder_pairs(drive, limit, folder, elsewhere)
+    found = store.folder_pairs(drive, limit, folder, elsewhere, offset)
     return {**found, "pairs": [
         {**pair, "folders": [{**f, "path": [{"id": p.id, "name": p.name} for p in f["path"]]} for f in pair["folders"]]}
         for pair in found["pairs"]]}

@@ -640,7 +640,7 @@ the same size as another file in the drive. `POST /hashes` queues only those,
 as a file with a size of its own can't be a copy; `{"all": true}` queues
 everything.
 
-`Storage.duplicates(drive, limit)` groups the files with the same
+`Storage.duplicates(drive, limit, offset=…)` groups the files with the same
 `content_hash`, leaving out the trash, empty files and files with no hash,
 those that waste the most first. `trash_copies` puts copies in the trash, but
 raises `Conflict` and moves nothing if one of them would have no copy left
@@ -650,7 +650,7 @@ Given a folder, `duplicates` and `folder_pairs` look only at files in it and its
 subfolders. With `elsewhere`, a file in it is also matched with its copies in the
 rest of the drive, and a pair needs only one of its folders in there.
 
-`Storage.folder_pairs(drive, limit)` finds folders with files in common.
+`Storage.folder_pairs(drive, limit, offset=…)` finds folders with files in common.
 Copies pair the folders they are right in. When two or more same-named folders
 inside two others pair up (A/disc 1 with B/disc 1, A/disc 2 with B/disc 2), or
 the two around them share files themselves, the outer two are the pair instead.
